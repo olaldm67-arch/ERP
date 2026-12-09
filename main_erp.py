@@ -1,0 +1,2064 @@
+# -*- coding: utf-8 -*-
+"""
+Модуль 4 (Точка входа): main_erp.py (Версия 7.3)
+Главное окно приложения с авторизацией пользователей, разграничением прав доступа
+(CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
+разделов и экраном «Выбор» с каскадной фильтрацией по заголовкам столбцов (как в Excel)
+и отображением заказов с пустой датой отгрузки.
+"""
+
+import re
+import threading
+from datetime import date
+import tkinter as tk
+from tkinter import ttk, messagebox
+import config_db
+
+from config_db import (
+    SRC_DB,
+    MIN_SHIP_DATE,
+    connect_db,
+    parse_db_date,
+    format_date_obj,
+    is_non_zero_flag,
+    clean_str,
+    ToolTip,
+    StatusIconsGenerator
+)
+from auth_users import (
+    UserAccount,
+    ensure_users_table,
+    load_users,
+    LoginDialog,
+    UsersAdminDialog,
+    apply_readonly_mode,
+)
+from migration_engine import force_update_ship_date_and_zayavka
+from screen_raskroy import RaskroyFrame
+from screen_raskroy_glass import RaskroyGlassFrame
+from screen_shop_tasks import ShopTasksFrame
+from screen_cnc import CNCFrame
+from screen_migration import MigrationFrame
+from screen_about import AboutFrame
+from screen_workshop import WorkshopFrame
+from construction_preview import OrderConstructionsPopup
+
+# Временная кнопка «Обновить из ACCESS» на экране «Выбор» (поставьте False для отключения)
+ENABLE_TEMP_ACCESS_BTN = True
+
+
+class WindowProductionERP(tk.Tk):
+    SUMMARY_IID = "__SUMMARY__"
+
+    DATE_FILTER_COLS = {"date_zay", "date_ship"}
+    NUM_FILTER_COLS = {"raskroi_num", "konstr", "izdel", "plosh", "ves", "sp_1k", "sp_2k", "plosh_sp"}
+    FLAG_FILTER_COLS = {"shpros", "arka", "nepryamoe", "dver", "plenka", "shtulp"}
+
+    SECTIONS = [
+        "Выбор",
+        "Добавление данных",
+        "Сводная",
+        "Наличие из 1С",
+        "Выгрузка в 1С",
+        "Раскрой",
+        "Раскрой стекла",
+        "Задания в цех",
+        "ЧПУ",
+        "ЦЕХ",
+        "О программе"
+    ]
+
+    ACTIVE_SECTIONS = {
+        "Выбор",
+        "Добавление данных",
+        "Раскрой",
+        "Раскрой стекла",
+        "Задания в цех",
+        "ЧПУ",
+        "ЦЕХ",
+        "О программе",
+    }
+
+    # Колонки данных в таблице «Выбор» (+ колонка #0 для квадратиков Статуса)
+    ORDER_COLUMNS = [
+        ("zaknum",      "№Заказа",       110, tk.W,      "№ Заказа (LIST11 / LIST1.Заказчи)"),
+        ("date_zay",    "Дата",           82, tk.CENTER, "Дата заявки (LIST11 / LIST1.дата заявки)"),
+        ("date_ship",   "Дата отгрузки",  95, tk.CENTER, "Дата отгрузки (LIST11.Дата отгрузки; пустая дата тоже отображается)"),
+        ("zayavka",     "Заявка ✎",       82, tk.CENTER, "Заявка (LIST1.заявка — двойной клик для редактирования)"),
+        ("raskroi_num", "№ Раскроя 🔍",   86, tk.CENTER, "Номер сохраненного раскроя в LIST1 (двойной клик — открыть сохраненный раскрой)"),
+        ("konstr",      "Констр",         58, tk.CENTER, "Общее количество конструкций в заказе (SUM BASE4.KOLVO)"),
+        ("izdel",       "Издел",          56, tk.CENTER, "Общее количество изделий/рам в заказе (BASE7 PROFILTYPE=1)"),
+        ("plosh",       "Площадь",        68, tk.E,      "Площадь заказа, м² (LIST11 / LIST1.мкв)"),
+        ("ves",         "Вес",            68, tk.E,      "Общий вес заказа, кг (BASE4.VES)"),
+        ("sp_1k",       "1К",             44, tk.CENTER, "Количество однокамерных стеклопакетов (BASE6)"),
+        ("sp_2k",       "2К",             44, tk.CENTER, "Количество двухкамерных стеклопакетов (BASE6)"),
+        ("shpros",      "ШП",             32, tk.CENTER, "Наличие шпросов в заказе (BASE7 / BASE6)"),
+        ("plosh_sp",    "Пл. пак.",       68, tk.E,      "Площадь стеклопакетов, м² (BASE4.PLMKVSTEKL)"),
+        ("proizvod",    "Производитель",  98, tk.W,      "Производитель профиля (LIST11 / LIST1.Проф)"),
+        ("seriya",      "Серия",         100, tk.W,      "Серия профиля (LIST11 / BASE1.SERIES)"),
+        ("color",       "Цвет",          110, tk.W,      "Цвет профиля (LIST11 / BASE1.COLORNAME)"),
+        ("arka",        "А",              28, tk.CENTER, "Арка"),
+        ("nepryamoe",   "Н",              28, tk.CENTER, "Непрямое"),
+        ("dver",        "Д",              28, tk.CENTER, "Дверь"),
+        ("plenka",      "П",              28, tk.CENTER, "Пленка"),
+        ("shtulp",      "Ш",              28, tk.CENTER, "Штульп"),
+        ("prim",        "Примечание",    180, tk.W,      "Примечание (LIST11 / LIST1.комент)"),
+    ]
+
+    def __init__(self):
+        super().__init__()
+        self.withdraw()  # Скрываем главное окно до успешной авторизации
+
+        self.title("Управление производством окон ПВХ — ERP")
+        self.geometry("1660x920")
+        self.minsize(1320, 740)
+
+        self.current_user: UserAccount | None = None
+        self.status_icons = StatusIconsGenerator()
+
+        self.all_orders = []
+        self.order_by_zaknum = {}
+        self.list1_zak_col = "Заказчи"
+        self.list1_zay_col = "заявка"
+
+        self.sort_col = "date_ship"
+        self.sort_desc = True
+        self.column_filters = {}  # {col_id: {"op": str, "value": any, "raw": str, "label": str}}
+        self._filter_popup = None
+        self._updating_selection = False
+        self._inline_entry = None
+        self._order_preview_popup = None
+        self.selected_zaknums_for_cut = []
+        self._active_section = None
+
+        # 1. Инициализация таблицы пользователей и окно входа
+        try:
+            ensure_users_table()
+        except Exception as e:
+            messagebox.showerror("Ошибка БД", f"Не удалось инициализировать таблицу пользователей в {SRC_DB}:\n{e}")
+            self.destroy()
+            return
+
+        login_dlg = LoginDialog(self, allow_cancel=True)
+        self.wait_window(login_dlg)
+        if login_dlg.result_user is None:
+            self.destroy()
+            return
+
+        self.current_user = login_dlg.result_user
+
+        # 2. Построение интерфейса и применение прав доступа
+        self._setup_styles()
+        self._build_top_nav_bar()
+        self._build_screens_container()
+        self._apply_user_permissions(switch_to_default=True)
+
+        self.deiconify()
+        self.after(150, self.load_orders_data)
+
+    def _setup_styles(self):
+        style = ttk.Style(self)
+        style.configure("Treeview", rowheight=24, font=("Segoe UI", 9))
+        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
+
+    # ================== ВЕРХНЯЯ ПАНЕЛЬ ПОЛЬЗОВАТЕЛЯ И РАЗДЕЛОВ ==================
+    def _build_top_nav_bar(self):
+        self.user_bar = tk.Frame(self, bg="#020617", height=30, padx=10, pady=3)
+        self.user_bar.pack(side=tk.TOP, fill=tk.X)
+
+        self.lbl_user_info = tk.Label(
+            self.user_bar, text="", bg="#020617", fg="#f8fafc", font=("Segoe UI", 9, "bold")
+        )
+        self.lbl_user_info.pack(side=tk.LEFT)
+
+        self.lbl_readonly_badge = tk.Label(
+            self.user_bar, text="  🔒 ТОЛЬКО ПРОСМОТР  ",
+            bg="#b45309", fg="#ffffff", font=("Segoe UI", 8, "bold"),
+        )
+
+        self.btn_switch_user = tk.Button(
+            self.user_bar, text="🔄 Сменить пользователя",
+            bg="#1e293b", fg="#e2e8f0", activebackground="#334155", activeforeground="#ffffff",
+            font=("Segoe UI", 8, "bold"), relief=tk.FLAT, padx=9, pady=2, cursor="hand2",
+            command=self.switch_user,
+        )
+        self.btn_switch_user.pack(side=tk.RIGHT, padx=(6, 0))
+
+        self.btn_users_admin = tk.Button(
+            self.user_bar, text="👥 Пользователи",
+            bg="#1d4ed8", fg="#ffffff", activebackground="#1e40af", activeforeground="#ffffff",
+            font=("Segoe UI", 8, "bold"), relief=tk.FLAT, padx=9, pady=2, cursor="hand2",
+            command=self.open_users_admin,
+        )
+
+        self.lbl_nav_status = tk.Label(
+            self.user_bar,
+            text="Выбрано заказов: 0",
+            bg="#020617",
+            fg="#38bdf8",
+            font=("Segoe UI", 9, "bold")
+        )
+        self.lbl_nav_status.pack(side=tk.RIGHT, padx=14)
+
+        self.nav_bar = tk.Frame(self, bg="#0f172a", height=44, padx=8, pady=5)
+        self.nav_bar.pack(side=tk.TOP, fill=tk.X)
+
+        self.nav_buttons = {}
+        for sec_name in self.SECTIONS:
+            is_enabled = sec_name in self.ACTIVE_SECTIONS
+            btn = tk.Button(
+                self.nav_bar,
+                text=sec_name,
+                font=("Segoe UI", 10, "bold"),
+                relief=tk.FLAT,
+                padx=11,
+                pady=5,
+                cursor="hand2" if is_enabled else "arrow",
+                command=lambda s=sec_name: self.switch_screen(s)
+            )
+            self.nav_buttons[sec_name] = btn
+
+    def _is_read_only(self) -> bool:
+        return bool(self.current_user and self.current_user.read_only and not self.current_user.is_admin)
+
+    def _apply_user_permissions(self, switch_to_default: bool = True):
+        """Применяет права текущего пользователя к меню, экранам и режиму «Только просмотр»."""
+        user = self.current_user
+        if not user:
+            return
+
+        role_tag = "Администратор" if user.is_admin else ("Только просмотр" if user.read_only else "Рабочий режим")
+        env_tag = f"{config_db.APP_ENV}: {config_db.DB_HOST}"
+        self.lbl_user_info.configure(
+            text=f"👤 Пользователь: {user.username}  ({role_tag})  |  [{env_tag}]"
+        )
+        self.title(f"Управление производством окон ПВХ [{env_tag}] — {user.username} ({role_tag})")
+
+        self.lbl_readonly_badge.pack_forget()
+        if self._is_read_only():
+            self.lbl_readonly_badge.pack(side=tk.LEFT, padx=10)
+
+        self.btn_users_admin.pack_forget()
+        if user.is_admin:
+            self.btn_users_admin.pack(side=tk.RIGHT, padx=(6, 0))
+
+        for sec_name in self.SECTIONS:
+            btn = self.nav_buttons[sec_name]
+            btn.pack_forget()
+            if user.can_access(sec_name):
+                btn.pack(side=tk.LEFT, padx=2)
+
+        ro = self._is_read_only()
+        if hasattr(self, "btn_assign_zayavka"):
+            self.btn_assign_zayavka.configure(state=tk.DISABLED if ro else tk.NORMAL)
+            self.ent_assign_zayavka.configure(state="disabled" if ro else "normal")
+        if hasattr(self, "btn_refresh_access"):
+            self.btn_refresh_access.configure(state=tk.DISABLED if ro else tk.NORMAL)
+        if hasattr(self, "btn_go_raskroy"):
+            self.btn_go_raskroy.configure(
+                state=tk.NORMAL if user.can_access("Раскрой") else tk.DISABLED
+            )
+
+        for sec_name, screen in self.screens.items():
+            if sec_name != "Выбор":
+                apply_readonly_mode(screen, ro)
+
+        if switch_to_default or (self._active_section not in self.ACTIVE_SECTIONS) or (not user.can_access(self._active_section)):
+            first_allowed = next(
+                (s for s in self.SECTIONS if s in self.ACTIVE_SECTIONS and user.can_access(s)),
+                None,
+            )
+            if first_allowed:
+                self.switch_screen(first_allowed)
+            else:
+                for f in self.screens.values():
+                    f.pack_forget()
+                messagebox.showwarning(
+                    "Нет доступных разделов",
+                    f"У пользователя «{user.username}» не открыт ни один активный раздел.\n"
+                    "Обратитесь к Администратору.",
+                )
+
+    def switch_user(self):
+        cur_name = self.current_user.username if self.current_user else None
+        dlg = LoginDialog(self, preselect_username=cur_name, allow_cancel=True)
+        self.wait_window(dlg)
+        if dlg.result_user is not None:
+            self.current_user = dlg.result_user
+            self._apply_user_permissions(switch_to_default=True)
+
+    def open_users_admin(self):
+        if not self.current_user or not self.current_user.is_admin:
+            messagebox.showerror("Доступ запрещен", "Управление пользователями доступно только Администратору.")
+            return
+        dlg = UsersAdminDialog(self, self.current_user, on_users_changed=self._refresh_current_user_from_db)
+        self.wait_window(dlg)
+
+    def _refresh_current_user_from_db(self):
+        if not self.current_user:
+            return
+        try:
+            users = load_users(only_active=False)
+            updated = next((u for u in users if u.id == self.current_user.id), None)
+            if updated:
+                self.current_user = updated
+                self._apply_user_permissions(switch_to_default=False)
+        except Exception:
+            pass
+
+    def switch_screen(self, section_name, open_saved_raskroi_num=None):
+        if self.current_user and not self.current_user.can_access(section_name):
+            messagebox.showwarning(
+                "Доступ ограничен",
+                f"У пользователя «{self.current_user.username}» нет прав для раздела «{section_name}»."
+            )
+            return
+
+        if section_name not in self.ACTIVE_SECTIONS:
+            messagebox.showinfo(
+                "Раздел в разработке",
+                f"Раздел «{section_name}» будет подключен на следующем этапе."
+            )
+            return
+
+        self._active_section = section_name
+        for s_name, btn in self.nav_buttons.items():
+            if s_name == section_name:
+                btn.configure(bg="#2563eb", fg="#ffffff")
+            elif s_name in self.ACTIVE_SECTIONS:
+                btn.configure(bg="#1e293b", fg="#e2e8f0")
+            else:
+                btn.configure(bg="#1e293b", fg="#64748b")
+
+        for f in self.screens.values():
+            f.pack_forget()
+        self.screens[section_name].pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        if section_name == "Раскрой":
+            if open_saved_raskroi_num is not None:
+                self.raskroy_screen.load_saved_raskroi_by_num(open_saved_raskroi_num)
+            else:
+                self.raskroy_screen.load_and_calculate_for_orders(self.selected_zaknums_for_cut)
+        elif section_name == "Раскрой стекла":
+            sel_rnum = open_saved_raskroi_num
+            if sel_rnum is None and self.selected_zaknums_for_cut:
+                first_ord = self.order_by_zaknum.get(self.selected_zaknums_for_cut[0], {})
+                if first_ord.get("raskroi_num"):
+                    sel_rnum = first_ord["raskroi_num"]
+            self.glass_raskroy_screen.on_activate(
+                selected_zaknums=self.selected_zaknums_for_cut,
+                select_raskroi_num=sel_rnum
+            )
+        elif section_name == "Задания в цех":
+            sel_rnum = open_saved_raskroi_num
+            if sel_rnum is None and self.selected_zaknums_for_cut:
+                first_ord = self.order_by_zaknum.get(self.selected_zaknums_for_cut[0], {})
+                if first_ord.get("raskroi_num"):
+                    sel_rnum = first_ord["raskroi_num"]
+            self.shop_tasks_screen.on_activate(
+                selected_zaknums=self.selected_zaknums_for_cut,
+                select_raskroi_num=sel_rnum
+            )
+        elif section_name == "ЦЕХ":
+            self.workshop_screen.ensure_loaded()
+        elif section_name == "ЧПУ":
+            sel_rnum = open_saved_raskroi_num
+            if sel_rnum is None and self.selected_zaknums_for_cut:
+                first_ord = self.order_by_zaknum.get(self.selected_zaknums_for_cut[0], {})
+                if first_ord.get("raskroi_num"):
+                    sel_rnum = first_ord["raskroi_num"]
+            self.cnc_screen.load_saved_raskrois_list(select_raskroi_num=sel_rnum)
+
+        if self._is_read_only() and section_name != "Выбор":
+            apply_readonly_mode(self.screens[section_name], True)
+
+    def _build_screens_container(self):
+        self.container = ttk.Frame(self)
+        self.container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        self.vybor_screen = ttk.Frame(self.container)
+
+        self.migration_screen = MigrationFrame(
+            self.container,
+            on_back_to_vybor=lambda: self.switch_screen("Выбор")
+        )
+
+        self.raskroy_screen = RaskroyFrame(
+            self.container,
+            on_back_to_vybor=lambda: self.switch_screen("Выбор"),
+            on_raskroi_saved=self.on_raskroi_saved_callback
+        )
+
+        self.glass_raskroy_screen = RaskroyGlassFrame(
+            self.container,
+            on_back_to_vybor=lambda: self.switch_screen("Выбор"),
+            app=self
+        )
+
+        self.shop_tasks_screen = ShopTasksFrame(
+            self.container,
+            on_back_to_vybor=lambda: self.switch_screen("Выбор")
+        )
+
+        self.cnc_screen = CNCFrame(
+            self.container,
+            on_back_to_vybor=lambda: self.switch_screen("Выбор")
+        )
+
+        self.workshop_screen = WorkshopFrame(
+            self.container,
+            on_back_to_vybor=lambda: self.switch_screen("Выбор")
+        )
+
+        self.about_screen = AboutFrame(
+            self.container,
+            on_back_to_vybor=lambda: self.switch_screen("Выбор")
+        )
+
+        self.screens = {
+            "Выбор": self.vybor_screen,
+            "Добавление данных": self.migration_screen,
+            "Раскрой": self.raskroy_screen,
+            "Раскрой стекла": self.glass_raskroy_screen,
+            "Задания в цех": self.shop_tasks_screen,
+            "ЧПУ": self.cnc_screen,
+            "ЦЕХ": self.workshop_screen,
+            "О программе": self.about_screen,
+        }
+
+        self._build_screen_vybor(self.vybor_screen)
+
+    # ================== ЭКРАН «ВЫБОР» ==================
+    def _build_screen_vybor(self, parent):
+        toolbar = ttk.LabelFrame(
+            parent,
+            text="Поиск, фильтрация по всем столбцам и управление заявками в LIST1 (Дата отгрузки > 01.08.2026 или пусто)",
+            padding=(8, 5)
+        )
+        toolbar.pack(side=tk.TOP, fill=tk.X, padx=8, pady=(6, 4))
+
+        ttk.Label(toolbar, text="Столбец:").pack(side=tk.LEFT)
+        self.var_filter_col = tk.StringVar(value="ВСЕ СТОЛБЦЫ")
+        col_names_list = ["ВСЕ СТОЛБЦЫ", "Статус (1..6)"] + [c[1] for c in self.ORDER_COLUMNS]
+        self.cmb_filter_col = ttk.Combobox(
+            toolbar, textvariable=self.var_filter_col, values=col_names_list, state="readonly", width=15
+        )
+        self.cmb_filter_col.pack(side=tk.LEFT, padx=(4, 6))
+        self.cmb_filter_col.bind("<<ComboboxSelected>>", lambda e: self.refresh_orders_tree())
+
+        ttk.Label(toolbar, text="Поиск:").pack(side=tk.LEFT)
+        self.var_search = tk.StringVar()
+        self.var_search.trace_add("write", lambda *args: self.refresh_orders_tree())
+        ttk.Entry(toolbar, textvariable=self.var_search, width=20).pack(side=tk.LEFT, padx=(4, 4))
+
+        ttk.Button(
+            toolbar, text="✕ Сброс", width=7,
+            command=self.reset_all_filters
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=5)
+
+        self.var_only_uncut = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            toolbar,
+            text="Только нераскроенные заказы",
+            variable=self.var_only_uncut,
+            command=self.refresh_orders_tree
+        ).pack(side=tk.LEFT, padx=4)
+
+        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=5)
+
+        self.var_auto_zayavka = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            toolbar, text="Автовыделение всей заявки", variable=self.var_auto_zayavka
+        ).pack(side=tk.LEFT, padx=4)
+
+        ttk.Button(
+            toolbar, text="Выделить всю заявку", command=self.select_all_by_current_zayavka
+        ).pack(side=tk.LEFT, padx=4)
+
+        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=5)
+
+        ttk.Label(toolbar, text="Заявка:").pack(side=tk.LEFT, padx=(2, 2))
+        self.var_assign_zayavka = tk.StringVar()
+        self.ent_assign_zayavka = ttk.Entry(toolbar, textvariable=self.var_assign_zayavka, width=10)
+        self.ent_assign_zayavka.pack(side=tk.LEFT, padx=2)
+        self.btn_assign_zayavka = ttk.Button(
+            toolbar, text="💾 Сохранить", command=self.assign_zayavka_to_selected
+        )
+        self.btn_assign_zayavka.pack(side=tk.LEFT, padx=3)
+
+        self.btn_go_raskroy = ttk.Button(
+            toolbar, text="✂ Перейти в Раскрой →", command=lambda: self.switch_screen("Раскрой")
+        )
+        self.btn_go_raskroy.pack(side=tk.RIGHT, padx=4)
+        ttk.Button(
+            toolbar, text="🔄 Обновить БД", command=self.load_orders_data
+        ).pack(side=tk.RIGHT, padx=4)
+
+        if ENABLE_TEMP_ACCESS_BTN:
+            self.btn_refresh_access = ttk.Button(
+                toolbar, text="📥 Обновить из ACCESS", command=self._on_refresh_from_access
+            )
+            self.btn_refresh_access.pack(side=tk.RIGHT, padx=4)
+
+        legend_frame = ttk.Frame(parent, padding=(10, 2))
+        legend_frame.pack(side=tk.TOP, fill=tk.X)
+        ttk.Label(
+            legend_frame,
+            text="Статус (6 квадратов в LIST1): [1] Проверен | [2] Сводная | [3] Наличие 1С | [4] Списан | [5] Раскрой | [6] В цех\n"
+                 "• 1-й квадрат КЛИКАБЕЛЬНЫЙ | Двойной клик «Заявка ✎» — ред.; «№ Раскроя 🔍» — открыть | ПКМ по строке — эскизы и адрес | ПКМ по шапке — фильтры",
+            foreground="#475569",
+            font=("Segoe UI", 8, "bold")
+        ).pack(side=tk.LEFT)
+
+        tree_container = ttk.Frame(parent, padding=(8, 4))
+        tree_container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        col_ids = [c[0] for c in self.ORDER_COLUMNS]
+
+        # Верхняя часть: основная таблица + вертикальный скролл
+        main_tree_frame = ttk.Frame(tree_container)
+        main_tree_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        self.tree_orders = ttk.Treeview(
+            main_tree_frame,
+            columns=col_ids,
+            show="tree headings",
+            selectmode="extended"
+        )
+
+        # Нижняя закреплённая 1-строчная таблица «СУММА»
+        summary_frame = ttk.Frame(tree_container)
+        summary_frame.pack(side=tk.TOP, fill=tk.X)
+
+        self.tree_summary = ttk.Treeview(
+            summary_frame,
+            columns=col_ids,
+            show="tree",
+            height=1,
+            selectmode="none"
+        )
+        self.tree_summary.tag_configure(
+            "summary",
+            background="#e2e8f0",
+            foreground="#0f172a",
+            font=("Segoe UI", 9, "bold"),
+        )
+
+        self.tree_orders.heading("#0", text="Статус", command=lambda: self.sort_by_column("status"))
+        self.tree_orders.column("#0", width=105, minwidth=100, anchor=tk.W, stretch=False)
+        self.tree_summary.column("#0", width=105, minwidth=100, anchor=tk.W, stretch=False)
+
+        self.col_titles = {"status": "Статус"}
+        self.col_tooltips = {
+            "#0": "Этапы заказа в LIST1:\n1 — Проверен\n2 — Сводная создана\n"
+                  "3 — Проверено наличие материала\n4 — Материал списан\n"
+                  "5 — Создан и сохранен раскрой\n6 — Передан в цех"
+        }
+
+        for idx, (c_id, c_title, c_width, c_anchor, c_tip) in enumerate(self.ORDER_COLUMNS, start=1):
+            self.col_titles[c_id] = c_title
+            self.col_tooltips[f"#{idx}"] = c_tip + "\n(ПКМ по заголовку — фильтр столбца)"
+            self.tree_orders.heading(c_id, text=c_title, command=lambda col=c_id: self.sort_by_column(col))
+            is_narrow_flag = c_id in ("shpros", "arka", "nepryamoe", "dver", "plenka", "shtulp")
+            min_w = 24 if is_narrow_flag else 40
+            self.tree_orders.column(
+                c_id, width=c_width, minwidth=min_w, anchor=c_anchor, stretch=not is_narrow_flag
+            )
+            self.tree_summary.column(
+                c_id, width=c_width, minwidth=min_w, anchor=c_anchor, stretch=not is_narrow_flag
+            )
+
+        sb_y = ttk.Scrollbar(main_tree_frame, orient=tk.VERTICAL, command=self.tree_orders.yview)
+        sb_y.pack(side=tk.RIGHT, fill=tk.Y)
+        self.tree_orders.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        # Спейсер справа у строки СУММА под ширину вертикального скроллбара
+        ttk.Frame(summary_frame, width=17).pack(side=tk.RIGHT, fill=tk.Y)
+        self.tree_summary.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        def _sync_xscroll(*args):
+            self.tree_orders.xview(*args)
+            self.tree_summary.xview(*args)
+
+        def _on_orders_xscroll(first, last):
+            sb_x.set(first, last)
+            self.tree_summary.xview_moveto(first)
+
+        sb_x = ttk.Scrollbar(tree_container, orient=tk.HORIZONTAL, command=_sync_xscroll)
+        sb_x.pack(side=tk.BOTTOM, fill=tk.X)
+
+        self.tree_orders.configure(yscrollcommand=sb_y.set, xscrollcommand=_on_orders_xscroll)
+        self.tree_orders.bind("<ButtonRelease-1>", self._sync_summary_column_widths, add="+")
+        self.tree_orders.bind("<Configure>", self._sync_summary_column_widths, add="+")
+
+        self.tree_orders.bind("<<TreeviewSelect>>", self.on_order_tree_select)
+        self.tree_orders.bind("<Double-1>", self.on_order_tree_double_click)
+        self.tree_orders.bind("<Button-1>", self.on_order_tree_click)
+        self.tree_orders.bind("<Button-3>", self.on_order_tree_right_click)
+
+        self.header_tooltip = ToolTip(self.tree_orders)
+        self.tree_orders.bind("<Motion>", self._on_tree_mouse_motion)
+        self.tree_orders.bind("<Leave>", lambda e: self.header_tooltip.hide())
+
+        self.lbl_vybor_status = ttk.Label(
+            parent,
+            text="Загрузка заказов из БД...",
+            font=("Segoe UI", 9, "bold"),
+            padding=(8, 4)
+        )
+        self.lbl_vybor_status.pack(side=tk.BOTTOM, fill=tk.X)
+
+    def _sync_summary_column_widths(self, event=None):
+        if not hasattr(self, "tree_summary"):
+            return
+        self.tree_summary.column("#0", width=self.tree_orders.column("#0", "width"))
+        for c_id, _, _, _, _ in self.ORDER_COLUMNS:
+            self.tree_summary.column(c_id, width=self.tree_orders.column(c_id, "width"))
+
+    def _on_tree_mouse_motion(self, event):
+        region = self.tree_orders.identify("region", event.x, event.y)
+        if region == "heading":
+            col_ident = self.tree_orders.identify_column(event.x)
+            tip_text = self.col_tooltips.get(col_ident, "")
+            if tip_text:
+                self.header_tooltip.show_at(tip_text, event.x_root, event.y_root)
+                return
+        self.header_tooltip.hide()
+
+    # ================== МНОГОУРОВНЕВАЯ ФИЛЬТРАЦИЯ ПО ШАПКЕ ==================
+    def reset_all_filters(self):
+        self.var_search.set("")
+        self.var_filter_col.set("ВСЕ СТОЛБЦЫ")
+        self.var_only_uncut.set(False)
+        self.column_filters.clear()
+        self.refresh_orders_tree()
+
+    def _clear_column_filter(self, col_id):
+        if col_id in self.column_filters:
+            del self.column_filters[col_id]
+            self.refresh_orders_tree()
+
+    def _clear_all_column_filters(self):
+        self.column_filters.clear()
+        self.refresh_orders_tree()
+
+    def _get_orders_for_filter_choices(self, exclude_col_id):
+        """Возвращает заказы, прошедшие все остальные фильтры (каскадные списки как в Excel)."""
+        only_uncut = self.var_only_uncut.get()
+        result = []
+        for item in self.all_orders:
+            if only_uncut and (bool(item['stages'][4]) or bool(item.get('raskroi_num'))):
+                continue
+            if self._matches_column_filters(item, exclude_col=exclude_col_id):
+                result.append(item)
+        return result
+
+    def _on_heading_right_click(self, event):
+        col_ident = self.tree_orders.identify_column(event.x)
+        if not col_ident or col_ident == "#0":
+            return
+        try:
+            idx = int(col_ident.lstrip("#")) - 1
+        except ValueError:
+            return
+        if idx < 0 or idx >= len(self.ORDER_COLUMNS):
+            return
+
+        col_id, col_title = self.ORDER_COLUMNS[idx][0], self.ORDER_COLUMNS[idx][1]
+        self._open_column_filter_popup(col_id, col_title, event.x_root, event.y_root)
+
+    def _open_column_filter_popup(self, col_id, col_title, x_root, y_root):
+        if self._filter_popup is not None:
+            try:
+                if self._filter_popup.winfo_exists():
+                    self._filter_popup.destroy()
+            except tk.TclError:
+                pass
+            self._filter_popup = None
+
+        dlg = tk.Toplevel(self)
+        self._filter_popup = dlg
+        dlg.title(f"Фильтр: {col_title}")
+        dlg.transient(self)
+        dlg.resizable(True, True)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+        cur_flt = self.column_filters.get(col_id)
+        source_orders = self._get_orders_for_filter_choices(col_id)
+
+        container = ttk.Frame(dlg, padding=10)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(
+            container, text=f"Фильтр по столбцу «{col_title}»", font=("Segoe UI", 10, "bold")
+        ).pack(anchor=tk.W, pady=(0, 6))
+
+        apply_fn = None
+
+        # ---------- 1. ФЛАГИ (ШП, А, Н, Д, П, Ш) ----------
+        if col_id in self.FLAG_FILTER_COLS:
+            var_flag = tk.StringVar(value=cur_flt["op"] if cur_flt else "all")
+            ttk.Radiobutton(container, text="Все значения", variable=var_flag, value="all").pack(anchor=tk.W, pady=2)
+            ttk.Radiobutton(container, text="Есть (отмечено)", variable=var_flag, value="flag_yes").pack(anchor=tk.W, pady=2)
+            ttk.Radiobutton(container, text="Нет (пусто)", variable=var_flag, value="flag_no").pack(anchor=tk.W, pady=2)
+
+            def _apply_flag():
+                v = var_flag.get()
+                if v == "all":
+                    self.column_filters.pop(col_id, None)
+                else:
+                    lbl = "Есть" if v == "flag_yes" else "Нет"
+                    self.column_filters[col_id] = {"op": v, "value": None, "raw": lbl, "label": lbl}
+                self.refresh_orders_tree()
+                dlg.destroy()
+
+            apply_fn = _apply_flag
+            win_w, win_h = 260, 175
+
+        # ---------- 2. ДАТЫ (Дата, Дата отгрузки) ----------
+        elif col_id in self.DATE_FILTER_COLS:
+            EMPTY_DATE_LBL = "(Пусто)"
+            has_empty_date = any(it.get(f"{col_id}_obj") is None for it in source_orders)
+            date_objs = sorted(
+                {it.get(f"{col_id}_obj") for it in source_orders if it.get(f"{col_id}_obj") is not None},
+                reverse=True,
+            )
+            date_strs = [format_date_obj(d) for d in date_objs]
+            list_keys = ([""] if has_empty_date else []) + date_strs
+
+            mode_map = [
+                ("Выбор из списка", "in"),
+                ("Равно (=)", "eq"),
+                ("Не равно (≠)", "ne"),
+                ("Раньше (<)", "lt"),
+                ("Позже (>)", "gt"),
+                ("Период (от — до)", "between"),
+            ]
+            op_to_lbl = {op: lbl for lbl, op in mode_map}
+            lbl_to_op = {lbl: op for lbl, op in mode_map}
+
+            init_op = cur_flt["op"] if cur_flt else "in"
+            var_mode = tk.StringVar(value=op_to_lbl.get(init_op, "Выбор из списка"))
+
+            mode_row = ttk.Frame(container)
+            mode_row.pack(fill=tk.X, pady=(0, 6))
+            ttk.Label(mode_row, text="Условие:").pack(side=tk.LEFT)
+            cmb_mode = ttk.Combobox(
+                mode_row, textvariable=var_mode, values=[m[0] for m in mode_map],
+                state="readonly", width=20
+            )
+            cmb_mode.pack(side=tk.LEFT, padx=(6, 0), fill=tk.X, expand=True)
+
+            body = ttk.Frame(container)
+            body.pack(fill=tk.BOTH, expand=True)
+
+            # Подпанель 2А: список дат с галочками (включая (Пусто))
+            list_panel = ttk.Frame(body)
+            check_vars = {}
+            pre_selected = cur_flt["value"] if (cur_flt and cur_flt["op"] == "in") else None
+
+            btns_sel = ttk.Frame(list_panel)
+            btns_sel.pack(fill=tk.X, pady=(0, 4))
+            ttk.Button(btns_sel, text="Все", width=6, command=lambda: [v.set(True) for v in check_vars.values()]).pack(side=tk.LEFT)
+            ttk.Button(btns_sel, text="Снять", width=7, command=lambda: [v.set(False) for v in check_vars.values()]).pack(side=tk.LEFT, padx=4)
+
+            cv = tk.Canvas(list_panel, bg="#ffffff", highlightthickness=1, highlightbackground="#cbd5e1", height=180)
+            sb = ttk.Scrollbar(list_panel, orient=tk.VERTICAL, command=cv.yview)
+            cv.configure(yscrollcommand=sb.set)
+            sb.pack(side=tk.RIGHT, fill=tk.Y)
+            cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            inner = ttk.Frame(cv)
+            cv.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+            cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+            for ds in list_keys:
+                disp = EMPTY_DATE_LBL if ds == "" else ds
+                is_on = True if pre_selected is None else (ds in pre_selected)
+                bv = tk.BooleanVar(value=is_on)
+                check_vars[ds] = bv
+                ttk.Checkbutton(inner, text=disp, variable=bv).pack(anchor=tk.W, padx=4, pady=1)
+
+            # Подпанель 2Б: ввод/выбор 1 или 2 дат
+            input_panel = ttk.Frame(body)
+            try:
+                from tkcalendar import DateEntry
+                has_cal = True
+            except ImportError:
+                has_cal = False
+
+            def _make_date_widget(parent_f, init_str):
+                if has_cal:
+                    w = DateEntry(parent_f, width=14, date_pattern="dd.mm.yyyy", font=("Segoe UI", 9))
+                    d_init = parse_db_date(init_str)
+                    if d_init:
+                        w.set_date(d_init)
+                    return w
+                v = tk.StringVar(value=init_str)
+                return ttk.Combobox(parent_f, textvariable=v, values=date_strs, width=16)
+
+            init_d1 = ""
+            init_d2 = ""
+            if cur_flt and cur_flt["op"] == "between":
+                init_d1 = format_date_obj(cur_flt["value"][0])
+                init_d2 = format_date_obj(cur_flt["value"][1])
+            elif cur_flt and cur_flt["op"] in ("eq", "ne", "lt", "gt"):
+                init_d1 = format_date_obj(cur_flt["value"])
+            elif date_strs:
+                init_d1 = date_strs[0]
+                init_d2 = date_strs[0]
+
+            row_d1 = ttk.Frame(input_panel)
+            row_d1.pack(fill=tk.X, pady=4)
+            lbl_d1 = ttk.Label(row_d1, text="Дата:", width=8)
+            lbl_d1.pack(side=tk.LEFT)
+            w_d1 = _make_date_widget(row_d1, init_d1)
+            w_d1.pack(side=tk.LEFT, padx=4, fill=tk.X, expand=True)
+
+            row_d2 = ttk.Frame(input_panel)
+            lbl_d2 = ttk.Label(row_d2, text="По:", width=8)
+            lbl_d2.pack(side=tk.LEFT)
+            w_d2 = _make_date_widget(row_d2, init_d2)
+            w_d2.pack(side=tk.LEFT, padx=4, fill=tk.X, expand=True)
+
+            def _toggle_date_mode(_e=None):
+                op = lbl_to_op.get(var_mode.get(), "in")
+                list_panel.pack_forget()
+                input_panel.pack_forget()
+                if op == "in":
+                    list_panel.pack(fill=tk.BOTH, expand=True)
+                else:
+                    input_panel.pack(fill=tk.X, pady=4)
+                    if op == "between":
+                        lbl_d1.configure(text="С:")
+                        row_d2.pack(fill=tk.X, pady=4)
+                    else:
+                        lbl_d1.configure(text="Дата:")
+                        row_d2.pack_forget()
+
+            cmb_mode.bind("<<ComboboxSelected>>", _toggle_date_mode)
+            _toggle_date_mode()
+
+            def _apply_date():
+                op = lbl_to_op.get(var_mode.get(), "in")
+                if op == "in":
+                    picked = {k for k, v in check_vars.items() if v.get()}
+                    if not picked or len(picked) == len(check_vars):
+                        self.column_filters.pop(col_id, None)
+                    else:
+                        disp_picked = [EMPTY_DATE_LBL if k == "" else k for k in sorted(picked)]
+                        raw_lbl = ", ".join(disp_picked[:3]) + ("..." if len(disp_picked) > 3 else "")
+                        self.column_filters[col_id] = {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"}
+                elif op == "between":
+                    d1 = parse_db_date(w_d1.get().strip())
+                    d2 = parse_db_date(w_d2.get().strip())
+                    if not d1 or not d2:
+                        messagebox.showwarning("Дата", "Укажите корректные даты периода.", parent=dlg)
+                        return
+                    if d1 > d2:
+                        d1, d2 = d2, d1
+                    self.column_filters[col_id] = {
+                        "op": "between", "value": (d1, d2),
+                        "raw": f"{format_date_obj(d1)}..{format_date_obj(d2)}", "label": "Период"
+                    }
+                else:
+                    d1 = parse_db_date(w_d1.get().strip())
+                    if not d1:
+                        messagebox.showwarning("Дата", "Некорректный формат даты.", parent=dlg)
+                        return
+                    self.column_filters[col_id] = {
+                        "op": op, "value": d1, "raw": format_date_obj(d1), "label": var_mode.get()
+                    }
+                self.refresh_orders_tree()
+                dlg.destroy()
+
+            apply_fn = _apply_date
+            win_w, win_h = 310, 320
+
+        # ---------- 3. ЧИСЛА (Констр, Издел, Площадь, Вес, 1К, 2К, Пл. пак., № Раскроя) ----------
+        elif col_id in self.NUM_FILTER_COLS:
+            mode_map = [
+                ("Равно (=)", "eq"),
+                ("Не равно (≠)", "ne"),
+                ("Больше или равно (≥)", "ge"),
+                ("Меньше или равно (≤)", "le"),
+                ("Диапазон (от — до)", "between"),
+            ]
+            op_to_lbl = {op: lbl for lbl, op in mode_map}
+            lbl_to_op = {lbl: op for lbl, op in mode_map}
+
+            init_op = cur_flt["op"] if cur_flt else "ge"
+            var_mode = tk.StringVar(value=op_to_lbl.get(init_op, "Больше или равно (≥)"))
+
+            row_m = ttk.Frame(container)
+            row_m.pack(fill=tk.X, pady=4)
+            ttk.Label(row_m, text="Условие:", width=9).pack(side=tk.LEFT)
+            cmb_mode = ttk.Combobox(row_m, textvariable=var_mode, values=[m[0] for m in mode_map], state="readonly")
+            cmb_mode.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            init_v1, init_v2 = "", ""
+            if cur_flt and cur_flt["op"] == "between":
+                init_v1, init_v2 = str(cur_flt["value"][0]), str(cur_flt["value"][1])
+            elif cur_flt:
+                init_v1 = cur_flt.get("raw", "")
+
+            row_v1 = ttk.Frame(container)
+            row_v1.pack(fill=tk.X, pady=4)
+            lbl_v1 = ttk.Label(row_v1, text="Значение:", width=9)
+            lbl_v1.pack(side=tk.LEFT)
+            var_v1 = tk.StringVar(value=init_v1)
+            ent_v1 = ttk.Entry(row_v1, textvariable=var_v1)
+            ent_v1.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            row_v2 = ttk.Frame(container)
+            ttk.Label(row_v2, text="До:", width=9).pack(side=tk.LEFT)
+            var_v2 = tk.StringVar(value=init_v2)
+            ent_v2 = ttk.Entry(row_v2, textvariable=var_v2)
+            ent_v2.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            def _toggle_num_mode(_e=None):
+                op = lbl_to_op.get(var_mode.get(), "eq")
+                if op == "between":
+                    lbl_v1.configure(text="От:")
+                    row_v2.pack(fill=tk.X, pady=4)
+                else:
+                    lbl_v1.configure(text="Значение:")
+                    row_v2.pack_forget()
+
+            cmb_mode.bind("<<ComboboxSelected>>", _toggle_num_mode)
+            _toggle_num_mode()
+            ent_v1.focus_set()
+
+            def _apply_num():
+                op = lbl_to_op.get(var_mode.get(), "eq")
+                s1 = var_v1.get().strip().replace(",", ".")
+                if not s1:
+                    self.column_filters.pop(col_id, None)
+                    self.refresh_orders_tree()
+                    dlg.destroy()
+                    return
+                try:
+                    v1 = float(s1)
+                except ValueError:
+                    messagebox.showwarning("Число", f"Некорректное число «{var_v1.get()}».", parent=dlg)
+                    return
+                if op == "between":
+                    s2 = var_v2.get().strip().replace(",", ".")
+                    try:
+                        v2 = float(s2)
+                    except ValueError:
+                        messagebox.showwarning("Число", f"Некорректное число «{var_v2.get()}».", parent=dlg)
+                        return
+                    if v1 > v2:
+                        v1, v2 = v2, v1
+                    self.column_filters[col_id] = {
+                        "op": "between", "value": (v1, v2), "raw": f"{v1:g}..{v2:g}", "label": "От—до"
+                    }
+                else:
+                    self.column_filters[col_id] = {
+                        "op": op, "value": v1, "raw": f"{v1:g}", "label": var_mode.get()
+                    }
+                self.refresh_orders_tree()
+                dlg.destroy()
+
+            ent_v1.bind("<Return>", lambda _e: _apply_num())
+            ent_v2.bind("<Return>", lambda _e: _apply_num())
+            apply_fn = _apply_num
+            win_w, win_h = 300, 210
+
+        # ---------- 4. ТЕКСТ / СПРАВОЧНИКИ (Производитель, Серия, Цвет, Заявка и т.д.) ----------
+        else:
+            EMPTY_LABEL = "(Пусто)"
+            raw_vals = sorted(
+                {str(it.get(col_id) or "").strip() for it in source_orders},
+                key=lambda s: (s == "", self._natural_key(s)),
+            )
+            display_vals = [EMPTY_LABEL if v == "" else v for v in raw_vals]
+
+            var_q = tk.StringVar(value=cur_flt["raw"] if (cur_flt and cur_flt["op"] == "contains") else "")
+            row_q = ttk.Frame(container)
+            row_q.pack(fill=tk.X, pady=(0, 6))
+            ttk.Label(row_q, text="Поиск:").pack(side=tk.LEFT)
+            ent_q = ttk.Entry(row_q, textvariable=var_q)
+            ent_q.pack(side=tk.LEFT, padx=(6, 0), fill=tk.X, expand=True)
+
+            pre_selected = cur_flt["value"] if (cur_flt and cur_flt["op"] == "in") else None
+            check_vars = {}
+            for v in raw_vals:
+                is_on = True if pre_selected is None else (v in pre_selected)
+                check_vars[v] = tk.BooleanVar(value=is_on)
+
+            btns_sel = ttk.Frame(container)
+            btns_sel.pack(fill=tk.X, pady=(0, 4))
+
+            cv = tk.Canvas(container, bg="#ffffff", highlightthickness=1, highlightbackground="#cbd5e1", height=200)
+            sb = ttk.Scrollbar(container, orient=tk.VERTICAL, command=cv.yview)
+            cv.configure(yscrollcommand=sb.set)
+            sb.pack(side=tk.RIGHT, fill=tk.Y)
+            cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            inner = ttk.Frame(cv)
+            cv.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+            cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+            visible_keys = []
+
+            def _rebuild_checks(*_args):
+                q_low = var_q.get().strip().lower()
+                for w in inner.winfo_children():
+                    w.destroy()
+                visible_keys.clear()
+                for raw_v, disp_v in zip(raw_vals, display_vals):
+                    if q_low and q_low not in disp_v.lower():
+                        continue
+                    visible_keys.append(raw_v)
+                    ttk.Checkbutton(inner, text=disp_v, variable=check_vars[raw_v]).pack(anchor=tk.W, padx=4, pady=1)
+
+            ttk.Button(
+                btns_sel, text="Выбрать все",
+                command=lambda: [check_vars[k].set(True) for k in visible_keys]
+            ).pack(side=tk.LEFT)
+            ttk.Button(
+                btns_sel, text="Снять все",
+                command=lambda: [check_vars[k].set(False) for k in visible_keys]
+            ).pack(side=tk.LEFT, padx=4)
+
+            var_q.trace_add("write", _rebuild_checks)
+            _rebuild_checks()
+            ent_q.focus_set()
+
+            def _apply_text():
+                picked = {k for k in visible_keys if check_vars[k].get()}
+                q_txt = var_q.get().strip()
+                if len(picked) == len(raw_vals) and not q_txt:
+                    self.column_filters.pop(col_id, None)
+                elif picked:
+                    disp_picked = [EMPTY_LABEL if k == "" else k for k in sorted(picked, key=self._natural_key)]
+                    raw_lbl = ", ".join(disp_picked[:3]) + ("..." if len(disp_picked) > 3 else "")
+                    self.column_filters[col_id] = {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"}
+                elif q_txt:
+                    self.column_filters[col_id] = {
+                        "op": "contains", "value": q_txt.lower(), "raw": q_txt, "label": "Содержит"
+                    }
+                else:
+                    self.column_filters.pop(col_id, None)
+                self.refresh_orders_tree()
+                dlg.destroy()
+
+            ent_q.bind("<Return>", lambda _e: _apply_text())
+            apply_fn = _apply_text
+            win_w, win_h = 320, 350
+
+        # ---------- НИЖНЯЯ ПАНЕЛЬ КНОПОК ----------
+        btn_bar = ttk.Frame(dlg, padding=(10, 6))
+        btn_bar.pack(side=tk.BOTTOM, fill=tk.X)
+
+        ttk.Button(btn_bar, text="✅ Применить", command=apply_fn).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(
+            btn_bar, text="Сбросить",
+            command=lambda: (self._clear_column_filter(col_id), dlg.destroy())
+        ).pack(side=tk.LEFT)
+        if self.column_filters:
+            ttk.Button(
+                btn_bar, text="Сбросить всё",
+                command=lambda: (self._clear_all_column_filters(), dlg.destroy())
+            ).pack(side=tk.LEFT, padx=4)
+
+        scr_w, scr_h = self.winfo_screenwidth(), self.winfo_screenheight()
+        px = max(10, min(x_root, scr_w - win_w - 20))
+        py = max(10, min(y_root, scr_h - win_h - 45))
+        dlg.geometry(f"{win_w}x{win_h}+{px}+{py}")
+
+    def _matches_column_filters(self, item, exclude_col=None) -> bool:
+        for col_id, flt in self.column_filters.items():
+            if col_id == exclude_col:
+                continue
+            op = flt["op"]
+            target = flt["value"]
+
+            if col_id in self.DATE_FILTER_COLS:
+                if op == "in":
+                    if str(item.get(col_id) or "").strip() not in target:
+                        return False
+                    continue
+                d_val = item.get(f"{col_id}_obj")
+                if d_val is None:
+                    if op != "ne":
+                        return False
+                    continue
+                if op == "eq" and d_val != target:
+                    return False
+                elif op == "ne" and d_val == target:
+                    return False
+                elif op == "lt" and not (d_val < target):
+                    return False
+                elif op == "gt" and not (d_val > target):
+                    return False
+                elif op == "between" and not (target[0] <= d_val <= target[1]):
+                    return False
+
+            elif col_id in self.NUM_FILTER_COLS:
+                raw_v = str(item.get(col_id) or "").replace(",", ".").strip()
+                try:
+                    num_v = float(raw_v) if raw_v else 0.0
+                except ValueError:
+                    num_v = 0.0
+                if op == "eq" and abs(num_v - target) > 1e-6:
+                    return False
+                elif op == "ne" and abs(num_v - target) <= 1e-6:
+                    return False
+                elif op == "ge" and num_v < target - 1e-6:
+                    return False
+                elif op == "le" and num_v > target + 1e-6:
+                    return False
+                elif op == "between" and not (target[0] - 1e-6 <= num_v <= target[1] + 1e-6):
+                    return False
+
+            elif col_id in self.FLAG_FILTER_COLS:
+                has_flag = bool(item.get(col_id))
+                if op == "flag_yes" and not has_flag:
+                    return False
+                elif op == "flag_no" and has_flag:
+                    return False
+
+            else:
+                text_v = str(item.get(col_id) or "").strip()
+                if op == "in":
+                    if text_v not in target:
+                        return False
+                elif op == "contains":
+                    if target not in text_v.lower():
+                        return False
+
+        return True
+
+    # ================== РАБОТА С LIST1 / LIST11 / BASE1 / BASE4 / BASE6 / BASE7 ==================
+    @staticmethod
+    def _find_column(columns, exact_candidates, substring_candidates):
+        col_map = {c.strip().lower(): c for c in columns}
+        for cand in exact_candidates:
+            if cand.lower() in col_map:
+                return col_map[cand.lower()]
+        for c in columns:
+            cl = c.strip().lower()
+            if any(sub.lower() in cl for sub in substring_candidates):
+                return c
+        return None
+
+    @staticmethod
+    def _classify_sp_chambers(spname):
+        """Возвращает 1 для 1К, 2 для 2К, None для сэндвича/прочего."""
+        s = clean_str(spname)
+        s_low = s.lower()
+        if not s_low or 'сендвич' in s_low or 'сэндвич' in s_low or 'панел' in s_low:
+            return None
+        m_k = re.search(r'-?\s*([123])\s*к\b', s_low)
+        if m_k:
+            k = int(m_k.group(1))
+            return k if k in (1, 2) else None
+        m_par = re.search(r'\(([^)]+)\)', s)
+        hyphens = (m_par.group(1) if m_par else s).count('-')
+        if hyphens == 2:
+            return 1
+        if hyphens >= 4:
+            return 2
+        return None
+
+    def _ensure_custom_columns(self, cur):
+        cur.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`LIST1`")
+        existing = {r['Field'].lower(): r['Field'] for r in cur.fetchall()}
+
+        required_cols = [
+            ("списан",      "TINYINT(1) DEFAULT 0"),
+            ("stage_1",     "TINYINT(1) DEFAULT 0"),
+            ("stage_2",     "TINYINT(1) DEFAULT 0"),
+            ("stage_3",     "TINYINT(1) DEFAULT 0"),
+            ("stage_4",     "TINYINT(1) DEFAULT 0"),
+            ("stage_5",     "TINYINT(1) DEFAULT 0"),
+            ("RASKROI_NUM", "INT DEFAULT NULL"),
+        ]
+
+        for col_name, col_def in required_cols:
+            if col_name.lower() not in existing:
+                try:
+                    cur.execute(f"ALTER TABLE `{SRC_DB}`.`LIST1` ADD COLUMN `{col_name}` {col_def}")
+                except Exception:
+                    pass
+
+    def _ensure_list1_rows(self, cur, zaknums):
+        clean_zaks = sorted({str(z).strip() for z in zaknums if str(z).strip()})
+        if not clean_zaks:
+            return
+        ph = ", ".join(["%s"] * len(clean_zaks))
+        cur.execute(
+            f"SELECT `{self.list1_zak_col}` FROM `{SRC_DB}`.`LIST1` "
+            f"WHERE `{self.list1_zak_col}` IN ({ph})",
+            tuple(clean_zaks)
+        )
+        existing = {clean_str(r[0]) for r in cur.fetchall()}
+        missing = [(zk,) for zk in clean_zaks if zk not in existing]
+        if missing:
+            cur.executemany(
+                f"INSERT INTO `{SRC_DB}`.`LIST1` (`{self.list1_zak_col}`) VALUES (%s)",
+                missing
+            )
+
+    def on_raskroi_saved_callback(self, zaknums, raskroi_num, orphaned_zaknums=None):
+        if self._is_read_only():
+            return
+        clean_zaks = [str(z).strip() for z in zaknums if str(z).strip()]
+        orphan_zaks = [str(z).strip() for z in (orphaned_zaknums or []) if str(z).strip()]
+        if not clean_zaks:
+            return
+
+        conn = None
+        try:
+            conn = connect_db(SRC_DB)
+            with conn.cursor() as cur:
+                self._ensure_list1_rows(cur, clean_zaks)
+                ph_new = ", ".join(["%s"] * len(clean_zaks))
+                cur.execute(
+                    f"UPDATE `{SRC_DB}`.`LIST1` "
+                    f"SET `RASKROI_NUM` = %s, `stage_4` = 1 "
+                    f"WHERE `{self.list1_zak_col}` IN ({ph_new})",
+                    tuple([int(raskroi_num)] + clean_zaks)
+                )
+
+                if orphan_zaks:
+                    ph_orph = ", ".join(["%s"] * len(orphan_zaks))
+                    cur.execute(
+                        f"UPDATE `{SRC_DB}`.`LIST1` "
+                        f"SET `RASKROI_NUM` = NULL, `stage_4` = 0 "
+                        f"WHERE `{self.list1_zak_col}` IN ({ph_orph})",
+                        tuple(orphan_zaks)
+                    )
+
+                conn.commit()
+        except Exception as e:
+            if conn:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            messagebox.showerror("Ошибка записи в LIST1", f"Не удалось обновить статусы раскроя в LIST1:\n{e}")
+            return
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        r_str = str(raskroi_num)
+        for zk in clean_zaks:
+            order = self.order_by_zaknum.get(zk)
+            if not order:
+                continue
+            stages = list(order['stages'])
+            stages[4] = True
+            order['stages'] = tuple(stages)
+            order['status_score'] = sum(1 for x in stages if x)
+            order['raskroi_num'] = r_str
+
+            iid = f"zak_{zk}"
+            if self.tree_orders.exists(iid):
+                icon = self.status_icons.get_icon(order['stages'])
+                vals = list(self.tree_orders.item(iid, "values"))
+                if len(vals) > 4:
+                    vals[4] = r_str
+                self.tree_orders.item(iid, image=icon, values=vals)
+
+        for ozk in orphan_zaks:
+            order = self.order_by_zaknum.get(ozk)
+            if not order:
+                continue
+            stages = list(order['stages'])
+            stages[4] = False
+            order['stages'] = tuple(stages)
+            order['status_score'] = sum(1 for x in stages if x)
+            order['raskroi_num'] = ""
+
+            iid = f"zak_{ozk}"
+            if self.tree_orders.exists(iid):
+                icon = self.status_icons.get_icon(order['stages'])
+                vals = list(self.tree_orders.item(iid, "values"))
+                if len(vals) > 4:
+                    vals[4] = ""
+                self.tree_orders.item(iid, image=icon, values=vals)
+
+        if self.var_only_uncut.get():
+            self.refresh_orders_tree()
+
+        orphan_msg = f" | Сброшен раскрой у: {', '.join(orphan_zaks[:4])}" if orphan_zaks else ""
+        self.lbl_vybor_status.configure(
+            text=f"✅ Сохранен Раскрой № {raskroi_num} для: {', '.join(clean_zaks[:5])}{orphan_msg}"
+        )
+
+    def load_orders_data(self):
+        self.all_orders.clear()
+        self.order_by_zaknum.clear()
+
+        conn = None
+        try:
+            conn = connect_db(SRC_DB)
+            with conn.cursor(dictionary=True) as cur:
+                self._ensure_custom_columns(cur)
+                conn.commit()
+
+                cur.execute(f"SELECT * FROM `{SRC_DB}`.`LIST11`")
+                rows11 = cur.fetchall()
+
+                cur.execute(f"SELECT * FROM `{SRC_DB}`.`LIST1`")
+                rows1 = cur.fetchall()
+
+                list1_by_zak = {}
+                if rows1:
+                    c1 = list(rows1[0].keys())
+                    self.list1_zak_col = self._find_column(c1, ['Заказчи', 'Заказчик'], ['заказч', 'zakaz']) or c1[0]
+                    self.list1_zay_col = self._find_column(c1, ['заявка', 'Заявка'], ['заявк']) or 'заявка'
+                    for r1 in rows1:
+                        zk = clean_str(r1.get(self.list1_zak_col))
+                        if zk:
+                            list1_by_zak[zk] = r1
+                else:
+                    self.list1_zak_col = "Заказчи"
+                    self.list1_zay_col = "заявка"
+
+                base1_by_zak = {}
+                try:
+                    cur.execute(f"""
+                        SELECT
+                            ZAKNUM,
+                            MAX(SERIES)     AS SERIES,
+                            MAX(COLORNAME)  AS COLORNAME,
+                            MAX(KONISARKA)  AS KONISARKA,
+                            MAX(KONISNOSQ)  AS KONISNOSQ,
+                            MAX(KONISDOOR)  AS KONISDOOR,
+                            MAX(KONISPLENK) AS KONISPLENK,
+                            MAX(KONHASSTLP) AS KONHASSTLP,
+                            MAX(ADRESS)     AS ADRESS
+                        FROM `{SRC_DB}`.`BASE1`
+                        WHERE ZAKNUM IS NOT NULL
+                        GROUP BY ZAKNUM
+                    """)
+                    for rb1 in cur.fetchall():
+                        zk = clean_str(rb1.get('ZAKNUM'))
+                        if zk:
+                            base1_by_zak[zk] = rb1
+                except Exception:
+                    pass
+
+                base4_by_zak = {}
+                try:
+                    cur.execute(f"""
+                        SELECT
+                            ZAKNUM,
+                            SUM(COALESCE(KOLVO, 0))      AS KONSTR_SUM,
+                            SUM(COALESCE(VES, 0))        AS VES_SUM,
+                            SUM(COALESCE(PLMKVSTEKL, 0)) AS PL_SP_SUM
+                        FROM `{SRC_DB}`.`BASE4`
+                        WHERE ZAKNUM IS NOT NULL
+                        GROUP BY ZAKNUM
+                    """)
+                    for rb4 in cur.fetchall():
+                        zk = clean_str(rb4.get('ZAKNUM'))
+                        if zk:
+                            base4_by_zak[zk] = rb4
+                except Exception:
+                    pass
+
+                izdel_by_zak = {}
+                try:
+                    cur.execute(f"""
+                        SELECT
+                            ZAKNUM,
+                            COUNT(DISTINCT CONCAT_WS(
+                                '|',
+                                COALESCE(KONNUM, KONID),
+                                COALESCE(NUMIZDELIE, 1),
+                                RAMAID
+                            )) AS IZDEL_CNT
+                        FROM `{SRC_DB}`.`BASE7`
+                        WHERE ZAKNUM IS NOT NULL
+                          AND PROFILTYPE = 1
+                          AND RAMAID IS NOT NULL
+                        GROUP BY ZAKNUM
+                    """)
+                    for rb7 in cur.fetchall():
+                        zk = clean_str(rb7.get('ZAKNUM'))
+                        if zk:
+                            izdel_by_zak[zk] = int(rb7.get('IZDEL_CNT') or 0)
+                except Exception:
+                    pass
+
+                shpros_zaks = set()
+                try:
+                    cur.execute(f"""
+                        SELECT DISTINCT ZAKNUM
+                        FROM `{SRC_DB}`.`BASE7`
+                        WHERE ZAKNUM IS NOT NULL
+                          AND (
+                              LOWER(COALESCE(MATNAME, '')) LIKE '%шпрос%'
+                              OR LOWER(COALESCE(MATNAME, '')) LIKE '%раскладк%'
+                          )
+                    """)
+                    for rb7s in cur.fetchall():
+                        zk = clean_str(rb7s.get('ZAKNUM'))
+                        if zk:
+                            shpros_zaks.add(zk)
+                except Exception:
+                    pass
+
+                sp_by_zak = {}
+                try:
+                    cur.execute(f"""
+                        SELECT ZAKNUM, SPNAME, KOLVO
+                        FROM `{SRC_DB}`.`BASE6`
+                        WHERE ZAKNUM IS NOT NULL
+                    """)
+                    for rb6 in cur.fetchall():
+                        zk = clean_str(rb6.get('ZAKNUM'))
+                        if not zk:
+                            continue
+                        sp_name_low = clean_str(rb6.get('SPNAME')).lower()
+                        if 'шпрос' in sp_name_low or 'раскладк' in sp_name_low:
+                            shpros_zaks.add(zk)
+                        ch = self._classify_sp_chambers(rb6.get('SPNAME'))
+                        if ch not in (1, 2):
+                            continue
+                        try:
+                            qty = int(round(float(rb6.get('KOLVO') or 0)))
+                        except (ValueError, TypeError):
+                            qty = 0
+                        if qty <= 0:
+                            continue
+                        rec_sp = sp_by_zak.setdefault(zk, [0, 0])
+                        rec_sp[0 if ch == 1 else 1] += qty
+                except Exception:
+                    pass
+
+                if rows11:
+                    c11 = list(rows11[0].keys())
+                    col11_zak = self._find_column(c11, ['Заказчи', 'Заказчик', 'Заказ', 'ZAKNUM'], ['заказ', 'zak']) or c11[0]
+                    c11_ship = self._find_column(c11, ['Дата отгрузки', 'дата отгрузки', 'Отгрузка'], ['отгруз', 'ship'])
+                    c11_date = self._find_column(c11, ['дата заявки', 'Дата заявки', 'Дата'], ['дата заяв', 'дата'])
+
+                    seen_zaks = set()
+                    for r11 in rows11:
+                        zk = clean_str(r11.get(col11_zak))
+                        if not zk or zk in seen_zaks:
+                            continue
+
+                        r1 = list1_by_zak.get(zk, {})
+                        b1 = base1_by_zak.get(zk, {})
+                        b4 = base4_by_zak.get(zk, {})
+                        sp1, sp2 = sp_by_zak.get(zk, [0, 0])
+
+                        d_ship = parse_db_date(r11.get(c11_ship)) if c11_ship else None
+                        d_zay = (parse_db_date(r11.get(c11_date)) if c11_date else None) or parse_db_date(r1.get('дата заявки'))
+
+                        # Отсекаем старые заказы (<= MIN_SHIP_DATE), но заказы с пустой датой отгрузки оставляем
+                        if d_ship is not None:
+                            if d_ship <= MIN_SHIP_DATE:
+                                continue
+                        elif d_zay is not None:
+                            if d_zay <= MIN_SHIP_DATE:
+                                continue
+
+                        seen_zaks.add(zk)
+
+                        proizvod_str = clean_str(r11.get('Проф')) or clean_str(r1.get('Проф'))
+                        if proizvod_str.lower() in ('ав', 'алюминий'):
+                            continue
+
+                        zay_val = clean_str(r1.get(self.list1_zay_col))
+
+                        raskroi_raw = r1.get('RASKROI_NUM')
+                        raskroi_str = clean_str(raskroi_raw)
+                        if raskroi_str.endswith('.0'):
+                            raskroi_str = raskroi_str[:-2]
+                        if raskroi_str == "0":
+                            raskroi_str = ""
+
+                        konstr_raw = b4.get('KONSTR_SUM')
+                        if konstr_raw is None or float(konstr_raw or 0) == 0:
+                            konstr_raw = r11.get('Кол-во') if r11.get('Кол-во') is not None else r1.get('Кол-во')
+                        try:
+                            konstr_val = int(round(float(str(konstr_raw or 0).replace(',', '.'))))
+                        except ValueError:
+                            konstr_val = 0
+                        konstr_str = str(konstr_val) if konstr_val > 0 else ""
+
+                        izdel_val = izdel_by_zak.get(zk, 0)
+                        if izdel_val <= 0:
+                            izdel_val = konstr_val
+                        izdel_str = str(izdel_val) if izdel_val > 0 else ""
+
+                        plosh_raw = r11.get('мкв') if r11.get('мкв') is not None else r1.get('мкв')
+                        plosh_str = clean_str(plosh_raw)
+                        if plosh_str:
+                            try:
+                                plosh_str = f"{float(plosh_str.replace(',', '.')):.2f}"
+                            except ValueError:
+                                pass
+
+                        ves_val = float(b4.get('VES_SUM') or 0.0)
+                        ves_str = f"{ves_val:.1f}" if ves_val > 0 else ""
+
+                        pl_sp_val = float(b4.get('PL_SP_SUM') or 0.0)
+                        pl_sp_str = f"{pl_sp_val:.2f}" if pl_sp_val > 0 else ""
+
+                        sp1_str = str(sp1) if sp1 > 0 else ""
+                        sp2_str = str(sp2) if sp2 > 0 else ""
+
+                        seriya_str = clean_str(r11.get('SERIES')) or clean_str(b1.get('SERIES'))
+                        color_str  = clean_str(r11.get('COLORNAME')) or clean_str(b1.get('COLORNAME'))
+
+                        has_arka = is_non_zero_flag(r11.get('KONISARKA')) or is_non_zero_flag(b1.get('KONISARKA'))
+                        has_nepr = is_non_zero_flag(r11.get('KONISNOSQ')) or is_non_zero_flag(b1.get('KONISNOSQ'))
+                        has_dver = is_non_zero_flag(r11.get('KONISDOOR')) or is_non_zero_flag(b1.get('KONISDOOR'))
+                        has_plen = is_non_zero_flag(r11.get('KONISPLENK')) or is_non_zero_flag(b1.get('KONISPLENK'))
+                        has_shtu = is_non_zero_flag(r11.get('KONHASSTLP')) or is_non_zero_flag(b1.get('KONHASSTLP'))
+
+                        prim_str   = clean_str(r11.get('комент')) or clean_str(r1.get('комент'))
+                        adress_str = clean_str(r11.get('ADRESS')) or clean_str(b1.get('ADRESS'))
+
+                        s_checked = is_non_zero_flag(r1.get('списан'))
+                        s4_done = is_non_zero_flag(r1.get('stage_4')) or bool(raskroi_str)
+                        stages = (
+                            s_checked,
+                            is_non_zero_flag(r1.get('stage_1')),
+                            is_non_zero_flag(r1.get('stage_2')),
+                            is_non_zero_flag(r1.get('stage_3')),
+                            s4_done,
+                            is_non_zero_flag(r1.get('stage_5')),
+                        )
+
+                        order_dict = {
+                            'zaknum': zk,
+                            'stages': stages,
+                            'status_score': sum(1 for s in stages if s),
+                            'date_zay_obj': d_zay,
+                            'date_ship_obj': d_ship,
+                            'date_zay': format_date_obj(d_zay),
+                            'date_ship': format_date_obj(d_ship),
+                            'zayavka': zay_val,
+                            'raskroi_num': raskroi_str,
+                            'konstr': konstr_str,
+                            'izdel': izdel_str,
+                            'plosh': plosh_str,
+                            'ves': ves_str,
+                            'sp_1k': sp1_str,
+                            'sp_2k': sp2_str,
+                            'shpros': "⬜" if (zk in shpros_zaks) else "",
+                            'plosh_sp': pl_sp_str,
+                            'proizvod': proizvod_str,
+                            'seriya': seriya_str,
+                            'color': color_str,
+                            'arka': "🟨" if has_arka else "",
+                            'nepryamoe': "🟨" if has_nepr else "",
+                            'dver': "🟨" if has_dver else "",
+                            'plenka': "🟨" if has_plen else "",
+                            'shtulp': "🟨" if has_shtu else "",
+                            'prim': prim_str,
+                            'adress': adress_str,
+                        }
+                        self.all_orders.append(order_dict)
+                        self.order_by_zaknum[zk] = order_dict
+
+            self.refresh_orders_tree()
+        except Exception as e:
+            messagebox.showerror("Ошибка БД", f"Не удалось загрузить данные из {SRC_DB}:\n{e}")
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    # ================== ВРЕМЕННОЕ ОБНОВЛЕНИЕ ИЗ ACCESS ==================
+    def _on_refresh_from_access(self):
+        if self._is_read_only():
+            return
+        if not messagebox.askyesno(
+            "Обновление из ACCESS",
+            "Полностью обновить в БД:\n"
+            "• «Дата отгрузки» из 2010.mdb (Лист1)\n"
+            "• «Заявка» из СПИСАНИЕ 2007.mdb (Лист1)?",
+            parent=self,
+        ):
+            return
+
+        self.btn_refresh_access.configure(state=tk.DISABLED, text="⏳ Обновление...")
+        self.lbl_vybor_status.configure(text="Чтение 2010.mdb и СПИСАНИЕ 2007.mdb...")
+
+        def _worker():
+            try:
+                stats = force_update_ship_date_and_zayavka()
+                self.after(0, lambda: self._on_refresh_from_access_done(stats, None))
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._on_refresh_from_access_done(None, e))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_refresh_from_access_done(self, stats, error):
+        if not self.winfo_exists():
+            return
+        if hasattr(self, "btn_refresh_access"):
+            self.btn_refresh_access.configure(
+                state=tk.DISABLED if self._is_read_only() else tk.NORMAL,
+                text="📥 Обновить из ACCESS",
+            )
+        if error:
+            self.lbl_vybor_status.configure(text="Ошибка обновления из ACCESS")
+            messagebox.showerror("Ошибка обновления из ACCESS", str(error), parent=self)
+            return
+
+        self.load_orders_data()
+        messagebox.showinfo(
+            "Обновление из ACCESS завершено",
+            f"Обработано записей:\n"
+            f"• Дата отгрузки (2010.mdb): {stats['ship_date']}\n"
+            f"• Заявка (СПИСАНИЕ 2007.mdb): {stats['zayavka']}",
+            parent=self,
+        )
+
+    # ================== ПОИСК, ФИЛЬТР «ТОЛЬКО НЕРАСКРОЕННЫЕ» И СОРТИРОВКА ==================
+    def sort_by_column(self, col_id):
+        if self.sort_col == col_id:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_col = col_id
+            self.sort_desc = False
+        self.refresh_orders_tree()
+
+    @staticmethod
+    def _natural_key(text):
+        return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r'(\d+)', str(text or ''))]
+
+    def refresh_orders_tree(self):
+        if self._inline_entry:
+            try:
+                self._inline_entry.destroy()
+            except tk.TclError:
+                pass
+            self._inline_entry = None
+
+        status_arrow = (" ▼" if self.sort_desc else " ▲") if self.sort_col == "status" else ""
+        self.tree_orders.heading("#0", text="Статус" + status_arrow)
+
+        for c_id, base_title, _, _, _ in self.ORDER_COLUMNS:
+            mark = " ⧩" if c_id in self.column_filters else ""
+            arrow = (" ▼" if self.sort_desc else " ▲") if c_id == self.sort_col else ""
+            self.tree_orders.heading(c_id, text=base_title + mark + arrow)
+
+        query = self.var_search.get().strip().lower()
+        filter_col_title = self.var_filter_col.get()
+        only_uncut = self.var_only_uncut.get()
+        title_to_cid = {c[1]: c[0] for c in self.ORDER_COLUMNS}
+        target_cid = title_to_cid.get(filter_col_title)
+
+        filtered = []
+        for item in self.all_orders:
+            if only_uncut:
+                is_cut = bool(item['stages'][4]) or bool(item.get('raskroi_num'))
+                if is_cut:
+                    continue
+
+            if self.column_filters and not self._matches_column_filters(item):
+                continue
+
+            if not query:
+                filtered.append(item)
+                continue
+            if filter_col_title == "Статус (1..6)":
+                stage_str = "".join("1" if s else "0" for s in item['stages'])
+                if query in stage_str or query in str(item['status_score']):
+                    filtered.append(item)
+            elif target_cid:
+                val_str = str(item.get(target_cid) or '').lower()
+                if target_cid in ("shpros", "arka", "nepryamoe", "dver", "plenka", "shtulp") and query in ("1", "да", "+"):
+                    if item.get(target_cid):
+                        filtered.append(item)
+                elif query in val_str:
+                    filtered.append(item)
+            else:
+                if any(query in str(item.get(c[0]) or '').lower() for c in self.ORDER_COLUMNS):
+                    filtered.append(item)
+
+        if self.sort_col == "status":
+            filtered.sort(key=lambda x: (x['status_score'], x['stages'], x['zaknum']), reverse=self.sort_desc)
+        elif self.sort_col == "date_zay":
+            filtered.sort(key=lambda x: (x['date_zay_obj'] or date.min, x['zaknum']), reverse=self.sort_desc)
+        elif self.sort_col == "date_ship":
+            filtered.sort(key=lambda x: (x['date_ship_obj'] or date.min, x['zaknum']), reverse=self.sort_desc)
+        elif self.sort_col in ("konstr", "izdel", "plosh", "ves", "sp_1k", "sp_2k", "plosh_sp", "raskroi_num"):
+            def _num_key(x):
+                try:
+                    return float(str(x.get(self.sort_col) or '0').replace(',', '.'))
+                except ValueError:
+                    return 0.0
+            filtered.sort(key=_num_key, reverse=self.sort_desc)
+        else:
+            filtered.sort(key=lambda x: self._natural_key(x.get(self.sort_col)), reverse=self.sort_desc)
+
+        prev_selected_zaks = set(self.selected_zaknums_for_cut)
+        restored_iids = []
+
+        self._updating_selection = True
+        try:
+            self.tree_orders.delete(*self.tree_orders.get_children())
+            for item in filtered:
+                iid = f"zak_{item['zaknum']}"
+                icon = self.status_icons.get_icon(item['stages'])
+                row_vals = tuple(item.get(c[0], '') for c in self.ORDER_COLUMNS)
+                self.tree_orders.insert("", tk.END, iid=iid, text="", image=icon, values=row_vals)
+                if item['zaknum'] in prev_selected_zaks:
+                    restored_iids.append(iid)
+
+            def _to_float(v):
+                try:
+                    return float(str(v or '0').replace(',', '.'))
+                except ValueError:
+                    return 0.0
+
+            sum_konstr   = sum(int(round(_to_float(x.get('konstr')))) for x in filtered)
+            sum_izdel    = sum(int(round(_to_float(x.get('izdel')))) for x in filtered)
+            sum_plosh    = sum(_to_float(x.get('plosh')) for x in filtered)
+            sum_ves      = sum(_to_float(x.get('ves')) for x in filtered)
+            sum_sp1      = sum(int(round(_to_float(x.get('sp_1k')))) for x in filtered)
+            sum_sp2      = sum(int(round(_to_float(x.get('sp_2k')))) for x in filtered)
+            sum_shpros   = sum(1 for x in filtered if x.get('shpros'))
+            sum_plosh_sp = sum(_to_float(x.get('plosh_sp')) for x in filtered)
+
+            sum_arka   = sum(1 for x in filtered if x.get('arka'))
+            sum_nepr   = sum(1 for x in filtered if x.get('nepryamoe'))
+            sum_dver   = sum(1 for x in filtered if x.get('dver'))
+            sum_plenka = sum(1 for x in filtered if x.get('plenka'))
+            sum_shtulp = sum(1 for x in filtered if x.get('shtulp'))
+
+            summary_map = {
+                'zaknum':    f"СУММА ({len(filtered)})",
+                'konstr':    str(sum_konstr) if sum_konstr else "",
+                'izdel':     str(sum_izdel) if sum_izdel else "",
+                'plosh':     f"{sum_plosh:.2f}" if sum_plosh else "",
+                'ves':       f"{sum_ves:.1f}" if sum_ves else "",
+                'sp_1k':     str(sum_sp1) if sum_sp1 else "",
+                'sp_2k':     str(sum_sp2) if sum_sp2 else "",
+                'shpros':    str(sum_shpros) if sum_shpros else "",
+                'plosh_sp':  f"{sum_plosh_sp:.2f}" if sum_plosh_sp else "",
+                'arka':      str(sum_arka) if sum_arka else "",
+                'nepryamoe': str(sum_nepr) if sum_nepr else "",
+                'dver':      str(sum_dver) if sum_dver else "",
+                'plenka':    str(sum_plenka) if sum_plenka else "",
+                'shtulp':    str(sum_shtulp) if sum_shtulp else "",
+            }
+            summary_vals = tuple(summary_map.get(c[0], "") for c in self.ORDER_COLUMNS)
+            self.tree_summary.delete(*self.tree_summary.get_children())
+            self.tree_summary.insert(
+                "", tk.END, iid=self.SUMMARY_IID, text="СУММА", values=summary_vals, tags=("summary",)
+            )
+            self._sync_summary_column_widths()
+
+            if restored_iids:
+                self.tree_orders.selection_set(restored_iids)
+        finally:
+            self._updating_selection = False
+
+        self.selected_zaknums_for_cut = [
+            str(self.tree_orders.item(iid, "values")[0]).strip()
+            for iid in restored_iids
+            if self.tree_orders.item(iid, "values")
+        ]
+        self.lbl_nav_status.configure(text=f"Выбрано заказов: {len(self.selected_zaknums_for_cut)}")
+
+        if self.column_filters:
+            active_txt = ", ".join(
+                f"{self.col_titles.get(c, c)} ({f['label']} {f['raw']})"
+                for c, f in self.column_filters.items()
+            )
+            self.lbl_vybor_status.configure(
+                text=f"Фильтры ({len(filtered)} из {len(self.all_orders)}): {active_txt}"
+            )
+        else:
+            self.lbl_vybor_status.configure(
+                text=f"Показано заказов: {len(filtered)} из {len(self.all_orders)} шт. (LIST11 + статусы LIST1)"
+            )
+
+    # ================== КЛИК ПО СТАТУСУ, ПКМ-ЭСКИЗЫ, ВЫДЕЛЕНИЕ И РАСКРОЙ ==================
+    def on_order_tree_click(self, event):
+        region = self.tree_orders.identify("region", event.x, event.y)
+        if region == "tree":
+            iid = self.tree_orders.identify_row(event.y)
+            if not iid or iid == self.SUMMARY_IID:
+                return
+
+            bbox = self.tree_orders.bbox(iid, "#0")
+            if not bbox:
+                return
+
+            x_start = bbox[0]
+            click_x = event.x - x_start
+            if 0 <= click_x <= 20:
+                if self._is_read_only():
+                    return "break"
+                self.toggle_checked_status(iid)
+                return "break"
+
+    def on_order_tree_right_click(self, event):
+        region = self.tree_orders.identify("region", event.x, event.y)
+        if region == "heading":
+            self._on_heading_right_click(event)
+            return "break"
+        if region not in ("cell", "tree"):
+            return
+        iid = self.tree_orders.identify_row(event.y)
+        if not iid or iid == self.SUMMARY_IID:
+            return
+        vals = self.tree_orders.item(iid, "values")
+        if not vals:
+            return
+        zaknum = str(vals[0]).strip()
+        if not zaknum:
+            return
+        self.open_order_constructions_preview(zaknum)
+        return "break"
+
+    def open_order_constructions_preview(self, zaknum):
+        if self._order_preview_popup is not None:
+            try:
+                if self._order_preview_popup.winfo_exists():
+                    self._order_preview_popup.destroy()
+            except tk.TclError:
+                pass
+            self._order_preview_popup = None
+
+        order_info = self.order_by_zaknum.get(zaknum, {})
+        self._order_preview_popup = OrderConstructionsPopup(self, zaknum, order_info=order_info)
+
+    def toggle_checked_status(self, iid):
+        if self._is_read_only() or iid == self.SUMMARY_IID:
+            return
+        vals = self.tree_orders.item(iid, "values")
+        if not vals:
+            return
+
+        zaknum = str(vals[0]).strip()
+        order = self.order_by_zaknum.get(zaknum)
+        if not order:
+            return
+
+        stages = list(order['stages'])
+        new_status = not stages[0]
+
+        conn = None
+        try:
+            conn = connect_db(SRC_DB)
+            with conn.cursor() as cur:
+                self._ensure_list1_rows(cur, [zaknum])
+                cur.execute(
+                    f"UPDATE `{SRC_DB}`.`LIST1` SET `списан` = %s WHERE `{self.list1_zak_col}` = %s",
+                    (int(new_status), zaknum)
+                )
+                conn.commit()
+        except Exception as e:
+            if conn:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            messagebox.showerror("Ошибка БД", f"Не удалось обновить статус 'Проверен':\n{e}")
+            return
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        stages[0] = new_status
+        order['stages'] = tuple(stages)
+        order['status_score'] = sum(1 for s in stages if s)
+        icon = self.status_icons.get_icon(order['stages'])
+        self.tree_orders.item(iid, image=icon)
+
+    def on_order_tree_select(self, event=None):
+        if self._updating_selection:
+            return
+        selected = [iid for iid in self.tree_orders.selection() if iid != self.SUMMARY_IID]
+        if not selected:
+            self.selected_zaknums_for_cut = []
+            self.lbl_nav_status.configure(text="Выбрано заказов: 0")
+            return
+
+        if self.var_auto_zayavka.get() and len(selected) == 1:
+            vals = self.tree_orders.item(selected[0], "values")
+            target_zayavka = str(vals[3]).strip() if len(vals) > 3 else ""
+            if target_zayavka:
+                self._select_items_by_zayavkas({target_zayavka})
+                selected = [iid for iid in self.tree_orders.selection() if iid != self.SUMMARY_IID]
+
+        self.selected_zaknums_for_cut = [
+            str(self.tree_orders.item(iid, "values")[0]).strip()
+            for iid in selected
+            if self.tree_orders.item(iid, "values")
+        ]
+        self.lbl_nav_status.configure(text=f"Выбрано заказов: {len(self.selected_zaknums_for_cut)}")
+
+    def select_all_by_current_zayavka(self):
+        selected = [iid for iid in self.tree_orders.selection() if iid != self.SUMMARY_IID]
+        if not selected:
+            return
+        zayavkas = set()
+        for iid in selected:
+            vals = self.tree_orders.item(iid, "values")
+            if len(vals) > 3 and str(vals[3]).strip():
+                zayavkas.add(str(vals[3]).strip())
+        if zayavkas:
+            self._select_items_by_zayavkas(zayavkas)
+            self.on_order_tree_select()
+
+    def _select_items_by_zayavkas(self, zayavka_set):
+        self._updating_selection = True
+        try:
+            matching_iids = []
+            for iid in self.tree_orders.get_children():
+                if iid == self.SUMMARY_IID:
+                    continue
+                vals = self.tree_orders.item(iid, "values")
+                if len(vals) > 3 and str(vals[3]).strip() in zayavka_set:
+                    matching_iids.append(iid)
+            if matching_iids:
+                self.tree_orders.selection_set(matching_iids)
+        finally:
+            self._updating_selection = False
+
+    def on_order_tree_double_click(self, event):
+        region = self.tree_orders.identify("region", event.x, event.y)
+        if region != "cell":
+            return
+        col = self.tree_orders.identify_column(event.x)
+        iid = self.tree_orders.identify_row(event.y)
+        if not iid or iid == self.SUMMARY_IID:
+            return
+
+        if col == "#4":
+            if self._is_read_only():
+                return
+            self._open_inline_zayavka_editor(iid, col)
+        elif col == "#5":
+            vals = self.tree_orders.item(iid, "values")
+            raskroi_str = str(vals[4]).strip() if len(vals) > 4 else ""
+            if raskroi_str:
+                self.switch_screen("Раскрой", open_saved_raskroi_num=raskroi_str)
+            else:
+                messagebox.showinfo(
+                    "Раскрой еще не создан",
+                    "Для этого заказа раскрой еще не сохранен в базе RASKROI."
+                )
+        else:
+            self.select_all_by_current_zayavka()
+
+    def _open_inline_zayavka_editor(self, iid, col):
+        if self._is_read_only() or iid == self.SUMMARY_IID:
+            return
+        if self._inline_entry:
+            self._inline_entry.destroy()
+            self._inline_entry = None
+
+        bbox = self.tree_orders.bbox(iid, col)
+        if not bbox:
+            return
+        x, y, width, height = bbox
+        vals = list(self.tree_orders.item(iid, "values"))
+        zaknum = str(vals[0]).strip()
+        cur_zay = str(vals[3]).strip()
+
+        entry = ttk.Entry(self.tree_orders, font=("Segoe UI", 9, "bold"))
+        entry.place(x=x, y=y, width=max(width, 80), height=height)
+        entry.insert(0, cur_zay)
+        entry.select_range(0, tk.END)
+        entry.focus_set()
+        self._inline_entry = entry
+
+        def _commit(event=None):
+            if not self._inline_entry:
+                return
+            new_val = self._inline_entry.get().strip()
+            self._inline_entry.destroy()
+            self._inline_entry = None
+            self._save_zayavka_for_orders([zaknum], new_val)
+
+        def _cancel(event=None):
+            if self._inline_entry:
+                self._inline_entry.destroy()
+                self._inline_entry = None
+
+        entry.bind("<Return>", _commit)
+        entry.bind("<FocusOut>", _commit)
+        entry.bind("<Escape>", _cancel)
+
+    def assign_zayavka_to_selected(self):
+        if self._is_read_only():
+            return
+        selected = [iid for iid in self.tree_orders.selection() if iid != self.SUMMARY_IID]
+        if not selected:
+            messagebox.showwarning("Назначение заявки", "Сначала выделите один или несколько заказов в таблице.")
+            return
+        new_zay = self.var_assign_zayavka.get().strip()
+        zaknums = [str(self.tree_orders.item(iid, "values")[0]).strip() for iid in selected]
+        self._save_zayavka_for_orders(zaknums, new_zay)
+
+    def _save_zayavka_for_orders(self, zaknums, new_zayavka):
+        if self._is_read_only():
+            return
+        clean_zaks = [str(z).strip() for z in zaknums if str(z).strip()]
+        if not clean_zaks:
+            return
+
+        conn = None
+        try:
+            conn = connect_db(SRC_DB)
+            with conn.cursor() as cur:
+                self._ensure_list1_rows(cur, clean_zaks)
+                ph = ", ".join(["%s"] * len(clean_zaks))
+                cur.execute(
+                    f"UPDATE `{SRC_DB}`.`LIST1` SET `{self.list1_zay_col}` = %s "
+                    f"WHERE `{self.list1_zak_col}` IN ({ph})",
+                    tuple([new_zayavka] + clean_zaks)
+                )
+                conn.commit()
+        except Exception as e:
+            if conn:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            messagebox.showerror("Ошибка записи в LIST1", f"Не удалось сохранить заявку «{new_zayavka}» в БД:\n{e}")
+            return
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        for zk in clean_zaks:
+            if zk in self.order_by_zaknum:
+                self.order_by_zaknum[zk]['zayavka'] = new_zayavka
+            iid = f"zak_{zk}"
+            if self.tree_orders.exists(iid):
+                vals = list(self.tree_orders.item(iid, "values"))
+                vals[3] = new_zayavka
+                self.tree_orders.item(iid, values=vals)
+
+        self.lbl_vybor_status.configure(
+            text=f"✅ Заявка «{new_zayavka}» сохранена в LIST1 для заказов: {', '.join(clean_zaks[:5])}"
+        )
+
+
+if __name__ == "__main__":
+    app = WindowProductionERP()
+    app.mainloop()

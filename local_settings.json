@@ -1,0 +1,13 @@
+﻿{
+  "enabled": true,
+  "env": "LAPTOP",
+  "db_host": "127.0.0.1",
+  "db_port": 3306,
+  "db_user": "workshop",
+  "db_password": "w0rK5h0p",
+  "src_db": "CCALC",
+  "dst_db": "workshop",
+  "access_dir": "C:\\LocalData\\ROLL",
+  "dbf_dir": "C:\\LocalData\\CcalcData",
+  "cnc_out_dir": "C:\\LocalData\\CNC_OUT"
+}
