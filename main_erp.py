@@ -1,19 +1,25 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 4 (Точка входа): main_erp.py (Версия 7.3)999999999999
+Модуль 4 (Точка входа): main_erp.py (Версия 7.3 — ветка debug/startup-logging)
 Главное окно приложения с авторизацией пользователей, разграничением прав доступа
 (CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
 разделов и экраном «Выбор» с каскадной фильтрацией по заголовкам столбцов (как в Excel)
 и отображением заказов с пустой датой отгрузки.
 """
 
+import startup_debug
+startup_debug.init_debug()
+from startup_debug import step, log_exception, attach_tk_hook
+
+step("01. Importing stdlib & tkinter")
 import re
 import threading
 from datetime import date
 import tkinter as tk
 from tkinter import ttk, messagebox
-import config_db
 
+step("02. Importing config_db")
+import config_db
 from config_db import (
     SRC_DB,
     MIN_SHIP_DATE,
@@ -25,6 +31,12 @@ from config_db import (
     ToolTip,
     StatusIconsGenerator
 )
+step(
+    f"02a. config_db loaded: APP_ENV={getattr(config_db, 'APP_ENV', '?')}, "
+    f"DB_HOST={getattr(config_db, 'DB_HOST', '?')}, SRC_DB={SRC_DB}"
+)
+
+step("03. Importing auth_users")
 from auth_users import (
     UserAccount,
     ensure_users_table,
@@ -33,15 +45,35 @@ from auth_users import (
     UsersAdminDialog,
     apply_readonly_mode,
 )
+
+step("04. Importing migration_engine")
 from migration_engine import force_update_ship_date_and_zayavka
+
+step("05. Importing screen_raskroy")
 from screen_raskroy import RaskroyFrame
+
+step("06. Importing screen_raskroy_glass")
 from screen_raskroy_glass import RaskroyGlassFrame
+
+step("07. Importing screen_shop_tasks")
 from screen_shop_tasks import ShopTasksFrame
+
+step("08. Importing screen_cnc")
 from screen_cnc import CNCFrame
+
+step("09. Importing screen_migration")
 from screen_migration import MigrationFrame
+
+step("10. Importing screen_about")
 from screen_about import AboutFrame
+
+step("11. Importing screen_workshop")
 from screen_workshop import WorkshopFrame
+
+step("12. Importing construction_preview")
 from construction_preview import OrderConstructionsPopup
+
+step("13. All top-level imports succeeded")
 
 # Временная кнопка «Обновить из ACCESS» на экране «Выбор» (поставьте False для отключения)
 ENABLE_TEMP_ACCESS_BTN = True
@@ -106,7 +138,12 @@ class WindowProductionERP(tk.Tk):
     ]
 
     def __init__(self):
+        step("14. WindowProductionERP.__init__: calling tk.Tk.__init__()")
         super().__init__()
+        attach_tk_hook(self)
+        self._startup_ok = False
+
+        step("15. Hiding root window (withdraw) and setting geometry")
         self.withdraw()  # Скрываем главное окно до успешной авторизации
 
         self.title("Управление производством окон ПВХ — ERP")
@@ -114,6 +151,8 @@ class WindowProductionERP(tk.Tk):
         self.minsize(1320, 740)
 
         self.current_user: UserAccount | None = None
+
+        step("16. Creating StatusIconsGenerator()")
         self.status_icons = StatusIconsGenerator()
 
         self.all_orders = []
@@ -132,29 +171,49 @@ class WindowProductionERP(tk.Tk):
         self._active_section = None
 
         # 1. Инициализация таблицы пользователей и окно входа
+        step("17. Calling ensure_users_table()")
         try:
             ensure_users_table()
+            step("17a. ensure_users_table() OK")
         except Exception as e:
+            log_exception("ensure_users_table", type(e), e, e.__traceback__)
             messagebox.showerror("Ошибка БД", f"Не удалось инициализировать таблицу пользователей в {SRC_DB}:\n{e}")
             self.destroy()
             return
 
+        step("18. Opening LoginDialog")
         login_dlg = LoginDialog(self, allow_cancel=True)
+        step("18a. Waiting for LoginDialog (wait_window)")
         self.wait_window(login_dlg)
         if login_dlg.result_user is None:
+            step("18b. LoginDialog closed without user (cancel or error) -> destroying root")
             self.destroy()
             return
 
         self.current_user = login_dlg.result_user
+        step(
+            f"19. Logged in as: {self.current_user.username} "
+            f"(admin={self.current_user.is_admin}, ro={self.current_user.read_only})"
+        )
 
         # 2. Построение интерфейса и применение прав доступа
+        step("20. _setup_styles()")
         self._setup_styles()
+
+        step("21. _build_top_nav_bar()")
         self._build_top_nav_bar()
+
+        step("22. _build_screens_container()")
         self._build_screens_container()
+
+        step("23. _apply_user_permissions()")
         self._apply_user_permissions(switch_to_default=True)
 
+        step("24. deiconify() — showing main window")
+        self._startup_ok = True
         self.deiconify()
         self.after(150, self.load_orders_data)
+        step("25. WindowProductionERP.__init__ finished")
 
     def _setup_styles(self):
         style = ttk.Style(self)
@@ -378,38 +437,45 @@ class WindowProductionERP(tk.Tk):
 
         self.vybor_screen = ttk.Frame(self.container)
 
+        step("22a. Init MigrationFrame")
         self.migration_screen = MigrationFrame(
             self.container,
             on_back_to_vybor=lambda: self.switch_screen("Выбор")
         )
 
+        step("22b. Init RaskroyFrame")
         self.raskroy_screen = RaskroyFrame(
             self.container,
             on_back_to_vybor=lambda: self.switch_screen("Выбор"),
             on_raskroi_saved=self.on_raskroi_saved_callback
         )
 
+        step("22c. Init RaskroyGlassFrame")
         self.glass_raskroy_screen = RaskroyGlassFrame(
             self.container,
             on_back_to_vybor=lambda: self.switch_screen("Выбор"),
             app=self
         )
 
+        step("22d. Init ShopTasksFrame")
         self.shop_tasks_screen = ShopTasksFrame(
             self.container,
             on_back_to_vybor=lambda: self.switch_screen("Выбор")
         )
 
+        step("22e. Init CNCFrame")
         self.cnc_screen = CNCFrame(
             self.container,
             on_back_to_vybor=lambda: self.switch_screen("Выбор")
         )
 
+        step("22f. Init WorkshopFrame")
         self.workshop_screen = WorkshopFrame(
             self.container,
             on_back_to_vybor=lambda: self.switch_screen("Выбор")
         )
 
+        step("22g. Init AboutFrame")
         self.about_screen = AboutFrame(
             self.container,
             on_back_to_vybor=lambda: self.switch_screen("Выбор")
@@ -426,6 +492,7 @@ class WindowProductionERP(tk.Tk):
             "О программе": self.about_screen,
         }
 
+        step("22h. _build_screen_vybor()")
         self._build_screen_vybor(self.vybor_screen)
 
     # ================== ЭКРАН «ВЫБОР» ==================
@@ -1297,6 +1364,7 @@ class WindowProductionERP(tk.Tk):
         )
 
     def load_orders_data(self):
+        step("26. load_orders_data(): connecting to DB")
         self.all_orders.clear()
         self.order_by_zaknum.clear()
 
@@ -1568,8 +1636,11 @@ class WindowProductionERP(tk.Tk):
                         self.all_orders.append(order_dict)
                         self.order_by_zaknum[zk] = order_dict
 
+            step(f"26a. load_orders_data(): loaded {len(self.all_orders)} orders, refreshing tree")
             self.refresh_orders_tree()
+            step("26b. load_orders_data(): tree refreshed OK")
         except Exception as e:
+            log_exception("load_orders_data", type(e), e, e.__traceback__)
             messagebox.showerror("Ошибка БД", f"Не удалось загрузить данные из {SRC_DB}:\n{e}")
         finally:
             if conn:
@@ -2060,5 +2131,15 @@ class WindowProductionERP(tk.Tk):
 
 
 if __name__ == "__main__":
-    app = WindowProductionERP()
-    app.mainloop()
+    try:
+        step("00. __main__: creating WindowProductionERP()")
+        app = WindowProductionERP()
+        if getattr(app, "_startup_ok", False):
+            step("27. Entering app.mainloop()")
+            app.mainloop()
+            step("28. Exited app.mainloop() normally")
+        else:
+            step("27-ABORT. _startup_ok is False, skipping mainloop()")
+    except BaseException as exc:
+        log_exception("__main__", type(exc), exc, exc.__traceback__)
+        raise

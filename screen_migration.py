@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 7: screen_migration.py (Версия 5.8)
+Модуль 7: screen_migration.py (Версия 5.9)
 Визуальный интерфейс для запуска синхронизации MS Access и DBF в MySQL.
-После обновления баз автоматически запускается выгрузка JPG из DBT.
 Потокобезопасное обновление виджетов с защитой от закрытия окна во время работы.
 """
 
@@ -12,7 +11,6 @@ import threading
 import logging
 
 import migration_engine
-import jpg_extractor
 
 
 class TextHandler(logging.Handler):
@@ -133,7 +131,7 @@ class MigrationFrame(ttk.Frame):
 
         confirm = messagebox.askyesno(
             "Подтверждение",
-            "Запустить синхронизацию MS Access, миграцию DBF в MySQL и выгрузку эскизов JPG?\n\n"
+            "Запустить синхронизацию MS Access и миграцию DBF в MySQL?\n\n"
             "Во время работы не закрывайте программу."
         )
         if not confirm:
@@ -171,19 +169,8 @@ class MigrationFrame(ttk.Frame):
 
             if rc == 0:
                 self._safe_ui(lambda: self.lbl_status.configure(
-                    text="БД обновлена. Извлечение эскизов JPG...", foreground="#b45309"
+                    text="✅ Синхронизация БД успешно завершена", foreground="#15803d"
                 ))
-
-                try:
-                    jpg_extractor.extract_jpgs()
-                    self._safe_ui(lambda: self.lbl_status.configure(
-                        text="✅ Синхронизация БД и выгрузка JPG успешно завершены", foreground="#15803d"
-                    ))
-                except Exception as img_err:
-                    log.error(f"❌ Ошибка при выгрузке JPG: {img_err}")
-                    self._safe_ui(lambda: self.lbl_status.configure(
-                        text="⚠ БД обновлена, но произошла ошибка при выгрузке JPG", foreground="#b45309"
-                    ))
             else:
                 self._safe_ui(lambda: self.lbl_status.configure(
                     text="❌ Миграция БД завершена с ошибками", foreground="#b91c1c"

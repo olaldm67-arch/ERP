@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # ============================================================
-#  migration_engine.py (Версия 2.9 — Адаптивные пути Офис / Ноутбук)
+#  migration_engine.py (Версия 2.10 — Адаптивные пути Офис / Ноутбук,
+#  синхронизация workshop.CCALC по ZAKNUM)
 # ============================================================
 
 import sys
@@ -39,6 +40,7 @@ REQUIRED_INDEXES = [
     ('BASE10',    'idx_base10_zaknum',    '`ZAKNUM`',              True),
     ('BASE14',    'idx_base14_zaknum',    '`ZAKNUM`',              True),
     ('CCALC',     'idx_ccalc_detal',      '`DETAL`',               False),
+    ('CCALC',     'idx_ccalc_zaknum',     '`ZAKNUM`',              False),
     ('CCALC_FRN', 'idx_ccalc_frn_zaknum', '`ZAKNUM`',              False),
     ('CCALC_SP',  'idx_ccalc_sp_zaknum',  '`ZAKNUM`',              False),
     ('CCALC_TBL', 'idx_ccalc_tbl_zaknum', '`ZAKNUM`',              False),
@@ -109,9 +111,10 @@ def _get_reports_sql():
         GROUP BY ZAKNUM, KONNAME
     ) b4 ON b4.ZAKNUM = b7.ZAKNUM
         AND b4.KONNAME = b7.KONNAME
-    WHERE b7.PROFILTYPE <= 3
+    WHERE b7.PROFILTYPE IN (1, 2, 3)
+      AND LOWER(COALESCE(b7.MATNAME, '')) NOT LIKE '%уплотн%'
       AND NOT EXISTS (
-          SELECT 1 FROM `{dst}`.`CCALC` c WHERE c.DETAL = b7.BARCODE
+          SELECT 1 FROM `{dst}`.`CCALC` c WHERE c.ZAKNUM = b7.ZAKNUM
       )
     """
 
@@ -791,7 +794,7 @@ def run_reports():
 def main():
     log_path = setup_logging()
     log.info('=' * 60)
-    log.info(f'CCalc_Sync v2.9 [{config_db.APP_ENV} -> {config_db.DB_HOST}] | {datetime.now():%Y-%m-%d %H:%M:%S}')
+    log.info(f'CCalc_Sync v2.10 [{config_db.APP_ENV} -> {config_db.DB_HOST}] | {datetime.now():%Y-%m-%d %H:%M:%S}')
     log.info(f'Лог: {log_path}')
     log.info('=' * 60)
 
