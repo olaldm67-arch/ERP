@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 12: nakl_raskroy.py (v6.0 / NAKL6.0-ERP)
+Модуль 12: nakl_raskroy.py (v6.1 / NAKL6.1-ERP)
 Движок термоэтикеток (100x35 мм, HPRT LPG4) с чистой векторной генерацией эскизов
 из MySQL (`CCALC`.`BASE7`, `BASE8`, `BASE3`, `BASE6`) и прямой GDI-печатью:
   - контуры рам, порогов, импостов, штульпов, створок и арок (GEOMETRY);
   - подсветка текущей детали сплошной заливкой (с контрастной ручкой);
   - сплошные линии открывания (`vec_open_line_w`), ручки, оконные и дверные петли;
   - отображение заполнения из BASE6 (сэндвич СД24/СД32, СП 1К/2К + -S<цвет> + -I);
+  - резервная загрузка деталей/фурнитуры/уплотнения из `CCALC`.`BASE7`/`BASE4`/`BASE8`,
+    если заказ отсутствует в `workshop`.`CCALC` (например, переименован с «-» при том же BARCODE);
   - прямая GDI-печать на Windows с калибровкой сдвига X/Y (`print_offset_x`, `print_offset_y`).
 """
 
@@ -66,7 +68,7 @@ except ImportError:
     MISSING_DEPS.append("pypdfium2")
 
 
-VERSION = 'NAKL6.0-ERP'
+VERSION = 'NAKL6.1-ERP'
 DEFAULT_PRINTER = 'HPRT LPG4'
 LAYOUT_FILE = Path(__file__).with_name('label_layout.json')
 
@@ -1144,6 +1146,52 @@ def _enrich_parts_from_workshop(cur_ws, parts):
     except Exception:
         pass
 
+    # Резервный добор из CCALC.BASE8 / BASE7, если заказа ещё нет в workshop.CCALC_FRN / CCALC_TBL
+    frn_zaks_found = {k[0] for k in frn_map}
+    tbl_zaks_found = {k[0] for k in tbl_map}
+    missing_frn_zaks = [z for z in zaknums if z not in frn_zaks_found]
+    missing_tbl_zaks = [z for z in zaknums if z not in tbl_zaks_found]
+
+    if missing_frn_zaks or missing_tbl_zaks:
+        conn_src = None
+        try:
+            conn_src = connect_db(SRC_DB)
+            with conn_src.cursor(dictionary=True) as cur_src:
+                if missing_frn_zaks:
+                    ph_f = ", ".join(["%s"] * len(missing_frn_zaks))
+                    cur_src.execute(
+                        f"SELECT ZAKNUM, KONID, KONNUM, NAME, TYPENAME, NAPRNAME "
+                        f"FROM `{SRC_DB}`.`BASE8` WHERE ZAKNUM IN ({ph_f}) "
+                        f"ORDER BY ZAKNUM, KONID, NAMEID DESC",
+                        tuple(missing_frn_zaks),
+                    )
+                    for r in cur_src.fetchall():
+                        kid = r.get('KONID') if r.get('KONID') is not None else r.get('KONNUM')
+                        key = (clean_str(r.get('ZAKNUM')), kid)
+                        frn_map[key] = r
+
+                if missing_tbl_zaks:
+                    ph_t = ", ".join(["%s"] * len(missing_tbl_zaks))
+                    cur_src.execute(
+                        f"SELECT ZAKNUM, COALESCE(KONID, KONNUM) AS KONID, "
+                        f"MIN(CASE WHEN LOWER(COALESCE(MATNAME, '')) LIKE '%уплотн%' THEN MATCOLOR END) AS SEAL, "
+                        f"MIN(CASE WHEN PROFILTYPE = 5 OR LOWER(COALESCE(MATNAME, '')) LIKE '%штапик%' THEN MATNAME END) AS STAP "
+                        f"FROM `{SRC_DB}`.`BASE7` WHERE ZAKNUM IN ({ph_t}) "
+                        f"GROUP BY ZAKNUM, COALESCE(KONID, KONNUM)",
+                        tuple(missing_tbl_zaks),
+                    )
+                    for r in cur_src.fetchall():
+                        key = (clean_str(r.get('ZAKNUM')), r.get('KONID'))
+                        tbl_map[key] = r
+        except Exception:
+            pass
+        finally:
+            if conn_src:
+                try:
+                    conn_src.close()
+                except Exception:
+                    pass
+
     for p in parts:
         key = (clean_str(p.get('ZAKNUM')), p.get('KONID'))
         f, t = frn_map.get(key, {}), tbl_map.get(key, {})
@@ -1236,6 +1284,81 @@ def fetch_saved_raskrois_summary():
                 pass
 
 
+def _fetch_parts_from_src_base7(zaknums):
+    """Резервная загрузка деталей напрямую из CCALC.BASE7 + BASE4, если заказа нет в workshop.CCALC."""
+    if not zaknums:
+        return []
+    ph = ", ".join(["%s"] * len(zaknums))
+    conn_src = None
+    try:
+        conn_src = connect_db(SRC_DB)
+        with conn_src.cursor(dictionary=True) as cur_src:
+            b4_prim = {}
+            try:
+                cur_src.execute(
+                    f"SELECT ZAKNUM, COALESCE(KONID, KONNUM) AS KONID, MAX(PRIMPROIZV) AS PRIM "
+                    f"FROM `{SRC_DB}`.`BASE4` WHERE ZAKNUM IN ({ph}) "
+                    f"GROUP BY ZAKNUM, COALESCE(KONID, KONNUM)",
+                    tuple(zaknums),
+                )
+                for b4 in cur_src.fetchall():
+                    b4_prim[(clean_str(b4.get('ZAKNUM')), b4.get('KONID'))] = clean_str(b4.get('PRIM'))
+            except Exception:
+                pass
+
+            cur_src.execute(
+                f"SELECT ZAKNUM, KONNAME, NUMIZDELIE, BARCODE, BARCODEIZD, PROFILTYPE, "
+                f"KONID, KONNUM, RAMAID, MATNAME, MATART, ELEMID, OBJID, MATCOLOR, "
+                f"LENGTH, ZAKID, ANGLE_L, ANGLE_R, STAR, ORIENT, ORIENT2, "
+                f"IMPOST, RUCHKA, ZAMOK, DUGA "
+                f"FROM `{SRC_DB}`.`BASE7` "
+                f"WHERE ZAKNUM IN ({ph}) "
+                f"  AND PROFILTYPE IN (1, 2, 3) "
+                f"  AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%уплотн%' "
+                f"ORDER BY ZAKNUM, KONID, NUMIZDELIE, OBJID, ELEMID",
+                tuple(zaknums),
+            )
+            result = []
+            for r in cur_src.fetchall():
+                zk = clean_str(r.get('ZAKNUM'))
+                kid = r.get('KONID') if r.get('KONID') is not None else r.get('KONNUM')
+                result.append({
+                    'ZAKNUM': zk,
+                    'KONNAME': r.get('KONNAME'),
+                    'NUMIZDELIE': r.get('NUMIZDELIE'),
+                    'DETAL': clean_str(r.get('BARCODE')),
+                    'PRIMPROIZV': b4_prim.get((zk, kid), ''),
+                    'BCI': clean_str(r.get('BARCODEIZD')),
+                    'PROFILTYPE': r.get('PROFILTYPE'),
+                    'KONID': kid,
+                    'GRI': _infer_gri(r.get('PROFILTYPE'), r.get('MATNAME')),
+                    'RAMAID': r.get('RAMAID'),
+                    'MATNAME': r.get('MATNAME'),
+                    'MATART': r.get('MATART'),
+                    'ELEMID': r.get('ELEMID'),
+                    'OBJID': r.get('OBJID'),
+                    'MATCOLOR': r.get('MATCOLOR'),
+                    'LENGTH': r.get('LENGTH'),
+                    'ZAKID': r.get('ZAKID'),
+                    'ANGLE_L': r.get('ANGLE_L'),
+                    'ANGLE_R': r.get('ANGLE_R'),
+                    'STAR': r.get('STAR'),
+                    'ORIENT': r.get('ORIENT'),
+                    'ORIENT2': r.get('ORIENT2'),
+                    'IMPOST': r.get('IMPOST'),
+                    'RUCHKA': r.get('RUCHKA'),
+                    'ZAMOK': r.get('ZAMOK'),
+                    'DUGA': r.get('DUGA'),
+                })
+            return result
+    finally:
+        if conn_src:
+            try:
+                conn_src.close()
+            except Exception:
+                pass
+
+
 def fetch_parts(zaknums):
     z_list = [zaknums.strip()] if isinstance(zaknums, str) and zaknums.strip() else (
         [str(z).strip() for z in (zaknums or []) if str(z).strip()] if not isinstance(zaknums, str) else []
@@ -1256,6 +1379,12 @@ def fetch_parts(zaknums):
                 tuple(z_list),
             )
             parts = cur.fetchall()
+
+            found_zaks = {clean_str(p.get('ZAKNUM')) for p in parts}
+            missing_zaks = [z for z in z_list if z not in found_zaks]
+            if missing_zaks:
+                parts.extend(_fetch_parts_from_src_base7(missing_zaks))
+
             return _enrich_parts_from_workshop(cur, parts) if parts else []
     finally:
         if conn:
