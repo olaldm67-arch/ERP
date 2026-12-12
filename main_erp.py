@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 4 (Точка входа): main_erp.py (Версия 7.4 — подключение «Сводная» + автообновление LIST11)
+Модуль 4 (Точка входа): main_erp.py (Версия 7.5 — окно «Заказы», меню «Настройки», точность чисел)
 Главное окно приложения с авторизацией пользователей, разграничением прав доступа
 (CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
-разделов и экраном «Выбор» с каскадной фильтрацией по заголовкам столбцов (как в Excel)
-и отображением заказов с пустой датой отгрузки.
+разделов с меню «Настройки» и информационным экраном «Заказы» (точечная коррекция
+статуса и заявки, каскадная фильтрация по заголовкам столбцов, настраиваемые
+ограничения по датам и точность вывода чисел).
 """
 
 import startup_debug
@@ -12,6 +13,8 @@ startup_debug.init_debug()
 from startup_debug import step, log_exception, attach_tk_hook
 
 step("01. Importing stdlib & tkinter")
+import json
+import os
 import re
 import threading
 from datetime import date
@@ -83,15 +86,284 @@ step("13. All top-level imports succeeded")
 ENABLE_TEMP_ACCESS_BTN = True
 
 
+APP_SETTINGS_FILE = config_db.get_app_path("erp_settings.json")
+
+DEFAULT_APP_SETTINGS = {
+    "filter_min_ship_enabled": True,
+    "min_ship_date": format_date_obj(MIN_SHIP_DATE) or "01.08.2026",
+    "include_empty_ship_date": True,
+    "filter_min_zay_enabled": False,
+    "min_zay_date": format_date_obj(MIN_SHIP_DATE) or "01.08.2026",
+    "auto_sync_list11_min": 20,
+    "precision_plosh": 2,
+    "precision_ves": 1,
+    "precision_plosh_sp": 2,
+}
+
+
+def load_app_settings() -> dict:
+    cfg = dict(DEFAULT_APP_SETTINGS)
+    try:
+        if os.path.isfile(APP_SETTINGS_FILE):
+            with open(APP_SETTINGS_FILE, "r", encoding="utf-8-sig") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                for k in cfg:
+                    if k in raw and raw[k] is not None:
+                        cfg[k] = raw[k]
+    except Exception as exc:
+        print(f"[main_erp] Ошибка чтения {APP_SETTINGS_FILE}: {exc}")
+
+    # Приводим типы к безопасным значениям
+    cfg["filter_min_ship_enabled"] = bool(cfg.get("filter_min_ship_enabled", True))
+    cfg["include_empty_ship_date"] = bool(cfg.get("include_empty_ship_date", True))
+    cfg["filter_min_zay_enabled"] = bool(cfg.get("filter_min_zay_enabled", False))
+    try:
+        cfg["auto_sync_list11_min"] = max(0, min(180, int(cfg.get("auto_sync_list11_min", 20))))
+    except (ValueError, TypeError):
+        cfg["auto_sync_list11_min"] = 20
+
+    for pkey, pdef in (("precision_plosh", 2), ("precision_ves", 1), ("precision_plosh_sp", 2)):
+        try:
+            cfg[pkey] = max(0, min(4, int(cfg.get(pkey, pdef))))
+        except (ValueError, TypeError):
+            cfg[pkey] = pdef
+
+    d_ship = parse_db_date(cfg.get("min_ship_date"))
+    if d_ship is not None:
+        config_db.MIN_SHIP_DATE = d_ship
+        cfg["min_ship_date"] = format_date_obj(d_ship)
+    else:
+        cfg["min_ship_date"] = format_date_obj(MIN_SHIP_DATE)
+
+    d_zay = parse_db_date(cfg.get("min_zay_date"))
+    cfg["min_zay_date"] = format_date_obj(d_zay) if d_zay is not None else format_date_obj(MIN_SHIP_DATE)
+    return cfg
+
+
+def save_app_settings(cfg: dict) -> None:
+    clean_cfg = {k: cfg.get(k, DEFAULT_APP_SETTINGS[k]) for k in DEFAULT_APP_SETTINGS}
+    with open(APP_SETTINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(clean_cfg, f, ensure_ascii=False, indent=2)
+    d_ship = parse_db_date(clean_cfg.get("min_ship_date"))
+    if d_ship is not None:
+        config_db.MIN_SHIP_DATE = d_ship
+
+
+class AppSettingsDialog(tk.Toplevel):
+    """Окно настроек среды (ограничения по датам, автообновление) и точности вывода чисел."""
+
+    def __init__(self, parent, current_settings: dict, on_apply, initial_tab: int = 0):
+        super().__init__(parent)
+        self.title("Настройки программы и среды")
+        self.geometry("540x430")
+        self.minsize(480, 380)
+        self.transient(parent)
+        self.grab_set()
+
+        self.cur = dict(current_settings)
+        self.on_apply = on_apply
+
+        self._build_ui(initial_tab=initial_tab)
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+    def _make_date_field(self, parent_frame, init_str: str):
+        try:
+            from tkcalendar import DateEntry
+            w = DateEntry(parent_frame, width=13, date_pattern="dd.mm.yyyy", font=("Segoe UI", 9))
+            d_obj = parse_db_date(init_str)
+            if d_obj:
+                w.set_date(d_obj)
+            return w, None
+        except ImportError:
+            var = tk.StringVar(value=init_str)
+            w = ttk.Entry(parent_frame, textvariable=var, width=14, font=("Segoe UI", 9))
+            return w, var
+
+    def _build_ui(self, initial_tab: int = 0):
+        nb = ttk.Notebook(self)
+        nb.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(10, 6))
+
+        # --- ВКЛАДКА 1: НАЧАЛЬНЫЕ НАСТРОЙКИ СРЕДЫ И ФИЛЬТРЫ ДАТ ---
+        tab_env = ttk.Frame(nb, padding=12)
+        nb.add(tab_env, text=" 📅 Начальные настройки среды ")
+
+        env_box = ttk.LabelFrame(tab_env, text="Текущая среда подключения", padding=(10, 6))
+        env_box.pack(side=tk.TOP, fill=tk.X, pady=(0, 10))
+        env_txt = (
+            f"Профиль: {config_db.APP_ENV}  |  БД: {config_db.DB_HOST}:{config_db.DB_PORT} ({config_db.SRC_DB})\n"
+            f"Access: {config_db.ACCESS_DIR}\n"
+            f"DBF: {config_db.DBF_DIR}"
+        )
+        ttk.Label(env_box, text=env_txt, font=("Segoe UI", 8), foreground="#334155").pack(anchor=tk.W)
+
+        date_box = ttk.LabelFrame(tab_env, text="Ограничение отображения заказов в окне «Заказы»", padding=(10, 8))
+        date_box.pack(side=tk.TOP, fill=tk.X, pady=(0, 10))
+
+        row1 = ttk.Frame(date_box)
+        row1.pack(fill=tk.X, pady=3)
+        self.var_ship_en = tk.BooleanVar(value=bool(self.cur.get("filter_min_ship_enabled", True)))
+        ttk.Checkbutton(
+            row1, text="Дата отгрузки не раньше (ДД.ММ.ГГГГ):", variable=self.var_ship_en
+        ).pack(side=tk.LEFT)
+        self.w_min_ship, self._var_min_ship = self._make_date_field(row1, str(self.cur.get("min_ship_date") or ""))
+        self.w_min_ship.pack(side=tk.RIGHT)
+
+        row1b = ttk.Frame(date_box)
+        row1b.pack(fill=tk.X, pady=(2, 6), padx=(22, 0))
+        self.var_empty_ship = tk.BooleanVar(value=bool(self.cur.get("include_empty_ship_date", True)))
+        ttk.Checkbutton(
+            row1b, text="Показывать заказы с пустой датой отгрузки", variable=self.var_empty_ship
+        ).pack(side=tk.LEFT)
+
+        row2 = ttk.Frame(date_box)
+        row2.pack(fill=tk.X, pady=3)
+        self.var_zay_en = tk.BooleanVar(value=bool(self.cur.get("filter_min_zay_enabled", False)))
+        ttk.Checkbutton(
+            row2, text="Дата заявки не раньше (ДД.ММ.ГГГГ):", variable=self.var_zay_en
+        ).pack(side=tk.LEFT)
+        self.w_min_zay, self._var_min_zay = self._make_date_field(row2, str(self.cur.get("min_zay_date") or ""))
+        self.w_min_zay.pack(side=tk.RIGHT)
+
+        sync_box = ttk.LabelFrame(tab_env, text="Фоновое обновление отгрузок (LIST11 из 2010.mdb)", padding=(10, 8))
+        sync_box.pack(side=tk.TOP, fill=tk.X)
+        row_sync = ttk.Frame(sync_box)
+        row_sync.pack(fill=tk.X)
+        ttk.Label(row_sync, text="Интервал автообновления, минут (0 = отключить):").pack(side=tk.LEFT)
+        self.var_sync_min = tk.IntVar(value=int(self.cur.get("auto_sync_list11_min", 20)))
+        ttk.Spinbox(row_sync, from_=0, to=180, increment=5, textvariable=self.var_sync_min, width=7).pack(side=tk.RIGHT)
+
+        # --- ВКЛАДКА 2: ТОЧНОСТЬ ВЫВОДИМЫХ РЕЗУЛЬТАТОВ ---
+        tab_prec = ttk.Frame(nb, padding=12)
+        nb.add(tab_prec, text=" 🔢 Точность результатов ")
+
+        prec_box = ttk.LabelFrame(
+            tab_prec, text="Количество знаков после запятой в таблице «Заказы» и строке итогов", padding=(12, 10)
+        )
+        prec_box.pack(side=tk.TOP, fill=tk.X)
+
+        self.var_p_plosh = tk.IntVar(value=int(self.cur.get("precision_plosh", 2)))
+        self.var_p_ves = tk.IntVar(value=int(self.cur.get("precision_ves", 1)))
+        self.var_p_sp = tk.IntVar(value=int(self.cur.get("precision_plosh_sp", 2)))
+
+        for r_idx, (lbl_txt, var_p) in enumerate((
+            ("Площадь заказа (м²):", self.var_p_plosh),
+            ("Вес заказа (кг):", self.var_p_ves),
+            ("Площадь стеклопакетов (м²):", self.var_p_sp),
+        )):
+            rf = ttk.Frame(prec_box)
+            rf.pack(fill=tk.X, pady=6)
+            ttk.Label(rf, text=lbl_txt, font=("Segoe UI", 9)).pack(side=tk.LEFT)
+            sp = ttk.Spinbox(rf, from_=0, to=4, increment=1, textvariable=var_p, width=6, command=self._update_preview)
+            sp.pack(side=tk.RIGHT)
+            var_p.trace_add("write", lambda *_: self._update_preview())
+
+        self.lbl_prec_preview = ttk.Label(
+            tab_prec, text="", font=("Segoe UI", 9, "bold"), foreground="#1d4ed8", padding=(4, 14)
+        )
+        self.lbl_prec_preview.pack(side=tk.TOP, anchor=tk.W)
+        self._update_preview()
+
+        if initial_tab in (0, 1):
+            nb.select(initial_tab)
+
+        # --- НИЖНЯЯ ПАНЕЛЬ ---
+        btn_bar = ttk.Frame(self, padding=(10, 8))
+        btn_bar.pack(side=tk.BOTTOM, fill=tk.X)
+        ttk.Button(btn_bar, text="🔄 По умолчанию", command=self._reset_defaults).pack(side=tk.LEFT)
+        ttk.Button(btn_bar, text="Отмена", command=self.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        tk.Button(
+            btn_bar, text="💾 Сохранить и применить",
+            bg="#16a34a", fg="#ffffff", activebackground="#15803d", activeforeground="#ffffff",
+            font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=12, pady=4, cursor="hand2",
+            command=self._save_and_close,
+        ).pack(side=tk.RIGHT)
+
+    def _update_preview(self):
+        def _safe_p(v, d):
+            try:
+                return max(0, min(4, int(v.get())))
+            except (tk.TclError, ValueError):
+                return d
+        p1 = _safe_p(self.var_p_plosh, 2)
+        p2 = _safe_p(self.var_p_ves, 1)
+        p3 = _safe_p(self.var_p_sp, 2)
+        self.lbl_prec_preview.configure(
+            text=f"Пример отображения:   Площадь = {12.3456:.{p1}f}   |   Вес = {148.64:.{p2}f}   |   Пл. пак. = {9.4281:.{p3}f}"
+        )
+
+    def _set_date_widget(self, widget, var_or_none, date_str: str):
+        d_obj = parse_db_date(date_str)
+        if hasattr(widget, "set_date") and d_obj:
+            widget.set_date(d_obj)
+        elif var_or_none is not None:
+            var_or_none.set(date_str)
+
+    def _reset_defaults(self):
+        d = DEFAULT_APP_SETTINGS
+        self.var_ship_en.set(d["filter_min_ship_enabled"])
+        self._set_date_widget(self.w_min_ship, self._var_min_ship, d["min_ship_date"])
+        self.var_empty_ship.set(d["include_empty_ship_date"])
+        self.var_zay_en.set(d["filter_min_zay_enabled"])
+        self._set_date_widget(self.w_min_zay, self._var_min_zay, d["min_zay_date"])
+        self.var_sync_min.set(d["auto_sync_list11_min"])
+        self.var_p_plosh.set(d["precision_plosh"])
+        self.var_p_ves.set(d["precision_ves"])
+        self.var_p_sp.set(d["precision_plosh_sp"])
+
+    def _save_and_close(self):
+        raw_ship = self.w_min_ship.get().strip()
+        raw_zay = self.w_min_zay.get().strip()
+        d_ship = parse_db_date(raw_ship)
+        d_zay = parse_db_date(raw_zay)
+
+        if self.var_ship_en.get() and d_ship is None:
+            messagebox.showwarning("Некорректная дата", f"Укажите корректную дату отгрузки (ДД.ММ.ГГГГ): «{raw_ship}»", parent=self)
+            return
+        if self.var_zay_en.get() and d_zay is None:
+            messagebox.showwarning("Некорректная дата", f"Укажите корректную дату заявки (ДД.ММ.ГГГГ): «{raw_zay}»", parent=self)
+            return
+
+        try:
+            sync_min = max(0, min(180, int(self.var_sync_min.get())))
+            p_plosh = max(0, min(4, int(self.var_p_plosh.get())))
+            p_ves = max(0, min(4, int(self.var_p_ves.get())))
+            p_sp = max(0, min(4, int(self.var_p_sp.get())))
+        except (tk.TclError, ValueError):
+            messagebox.showwarning("Некорректное число", "Проверьте числовые параметры настроек.", parent=self)
+            return
+
+        new_cfg = {
+            "filter_min_ship_enabled": bool(self.var_ship_en.get()),
+            "min_ship_date": format_date_obj(d_ship) if d_ship else str(self.cur.get("min_ship_date") or "01.08.2026"),
+            "include_empty_ship_date": bool(self.var_empty_ship.get()),
+            "filter_min_zay_enabled": bool(self.var_zay_en.get()),
+            "min_zay_date": format_date_obj(d_zay) if d_zay else str(self.cur.get("min_zay_date") or "01.08.2026"),
+            "auto_sync_list11_min": sync_min,
+            "precision_plosh": p_plosh,
+            "precision_ves": p_ves,
+            "precision_plosh_sp": p_sp,
+        }
+        try:
+            save_app_settings(new_cfg)
+        except Exception as exc:
+            messagebox.showerror("Ошибка сохранения", f"Не удалось записать {APP_SETTINGS_FILE}:\n{exc}", parent=self)
+            return
+
+        if self.on_apply:
+            self.on_apply(new_cfg)
+        self.destroy()
+
+
 class WindowProductionERP(tk.Tk):
     SUMMARY_IID = "__SUMMARY__"
 
     DATE_FILTER_COLS = {"date_zay", "date_ship"}
-    NUM_FILTER_COLS = {"raskroi_num", "konstr", "izdel", "plosh", "ves", "sp_1k", "sp_2k", "plosh_sp"}
+    NUM_FILTER_COLS = {"konstr", "izdel", "plosh", "ves", "sp_1k", "sp_2k", "plosh_sp"}
     FLAG_FILTER_COLS = {"shpros", "arka", "nepryamoe", "dver", "plenka", "shtulp"}
 
     SECTIONS = [
-        "Выбор",
+        "Заказы",
         "Добавление данных",
         "Сводная",
         "Наличие из 1С",
@@ -107,7 +379,7 @@ class WindowProductionERP(tk.Tk):
     AUTO_SYNC_LIST11_MS = 20 * 60 * 1000  # фоновое обновление LIST11 каждые 20 минут
 
     ACTIVE_SECTIONS = {
-        "Выбор",
+        "Заказы",
         "Добавление данных",
         "Сводная",
         "Раскрой",
@@ -118,13 +390,12 @@ class WindowProductionERP(tk.Tk):
         "О программе",
     }
 
-    # Колонки данных в таблице «Выбор» (+ колонка #0 для квадратиков Статуса)
+    # Колонки данных в таблице «Заказы» (+ колонка #0 для квадратиков Статуса)
     ORDER_COLUMNS = [
-        ("zaknum",      "№Заказа",       110, tk.W,      "№ Заказа (LIST11 / LIST1.Заказчи)"),
+        ("zaknum",      "№Заказа",       115, tk.W,      "№ Заказа (LIST11 / LIST1.Заказчи)"),
         ("date_zay",    "Дата",           82, tk.CENTER, "Дата заявки (LIST11 / LIST1.дата заявки)"),
         ("date_ship",   "Дата отгрузки",  95, tk.CENTER, "Дата отгрузки (LIST11.Дата отгрузки; пустая дата тоже отображается)"),
-        ("zayavka",     "Заявка ✎",       82, tk.CENTER, "Заявка (LIST1.заявка — двойной клик для редактирования)"),
-        ("raskroi_num", "№ Раскроя 🔍",   86, tk.CENTER, "Номер сохраненного раскроя в LIST1 (двойной клик — открыть сохраненный раскрой)"),
+        ("zayavka",     "Заявка ✎",       82, tk.CENTER, "Заявка / № сводной и раскроя (LIST1.заявка — двойной клик для точечной коррекции)"),
         ("konstr",      "Констр",         58, tk.CENTER, "Общее количество конструкций в заказе (SUM BASE4.KOLVO)"),
         ("izdel",       "Издел",          56, tk.CENTER, "Общее количество изделий/рам в заказе (BASE7 PROFILTYPE=1)"),
         ("plosh",       "Площадь",        68, tk.E,      "Площадь заказа, м² (LIST11 / LIST1.мкв)"),
@@ -176,6 +447,10 @@ class WindowProductionERP(tk.Tk):
         self._order_preview_popup = None
         self.selected_zaknums_for_cut = []
         self._active_section = None
+        self._auto_sync_after_id = None
+        self._summary_sync_pending = False
+        self.app_settings = load_app_settings()
+        self.AUTO_SYNC_LIST11_MS = int(self.app_settings.get("auto_sync_list11_min", 20)) * 60 * 1000
 
         # 1. Инициализация таблицы пользователей и окно входа
         step("17. Calling ensure_users_table()")
@@ -229,45 +504,8 @@ class WindowProductionERP(tk.Tk):
         style.configure("Treeview", rowheight=24, font=("Segoe UI", 9))
         style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
 
-    # ================== ВЕРХНЯЯ ПАНЕЛЬ ПОЛЬЗОВАТЕЛЯ И РАЗДЕЛОВ ==================
+    # ================== ВЕРХНЯЯ ПАНЕЛЬ РАЗДЕЛОВ И МЕНЮ «НАСТРОЙКИ» ==================
     def _build_top_nav_bar(self):
-        self.user_bar = tk.Frame(self, bg="#020617", height=30, padx=10, pady=3)
-        self.user_bar.pack(side=tk.TOP, fill=tk.X)
-
-        self.lbl_user_info = tk.Label(
-            self.user_bar, text="", bg="#020617", fg="#f8fafc", font=("Segoe UI", 9, "bold")
-        )
-        self.lbl_user_info.pack(side=tk.LEFT)
-
-        self.lbl_readonly_badge = tk.Label(
-            self.user_bar, text="  🔒 ТОЛЬКО ПРОСМОТР  ",
-            bg="#b45309", fg="#ffffff", font=("Segoe UI", 8, "bold"),
-        )
-
-        self.btn_switch_user = tk.Button(
-            self.user_bar, text="🔄 Сменить пользователя",
-            bg="#1e293b", fg="#e2e8f0", activebackground="#334155", activeforeground="#ffffff",
-            font=("Segoe UI", 8, "bold"), relief=tk.FLAT, padx=9, pady=2, cursor="hand2",
-            command=self.switch_user,
-        )
-        self.btn_switch_user.pack(side=tk.RIGHT, padx=(6, 0))
-
-        self.btn_users_admin = tk.Button(
-            self.user_bar, text="👥 Пользователи",
-            bg="#1d4ed8", fg="#ffffff", activebackground="#1e40af", activeforeground="#ffffff",
-            font=("Segoe UI", 8, "bold"), relief=tk.FLAT, padx=9, pady=2, cursor="hand2",
-            command=self.open_users_admin,
-        )
-
-        self.lbl_nav_status = tk.Label(
-            self.user_bar,
-            text="Выбрано заказов: 0",
-            bg="#020617",
-            fg="#38bdf8",
-            font=("Segoe UI", 9, "bold")
-        )
-        self.lbl_nav_status.pack(side=tk.RIGHT, padx=14)
-
         self.nav_bar = tk.Frame(self, bg="#0f172a", height=44, padx=8, pady=5)
         self.nav_bar.pack(side=tk.TOP, fill=tk.X)
 
@@ -286,8 +524,111 @@ class WindowProductionERP(tk.Tk):
             )
             self.nav_buttons[sec_name] = btn
 
+        # Кнопка-меню «Настройки» справа на панели разделов
+        self.btn_settings_menu = tk.Button(
+            self.nav_bar,
+            text="⚙ Настройки ▾",
+            bg="#1e293b", fg="#f8fafc",
+            activebackground="#334155", activeforeground="#ffffff",
+            font=("Segoe UI", 10, "bold"),
+            relief=tk.FLAT, padx=11, pady=5, cursor="hand2",
+            command=self._show_settings_menu,
+        )
+        self.btn_settings_menu.pack(side=tk.RIGHT, padx=(6, 0))
+
+        self.lbl_readonly_badge = tk.Label(
+            self.nav_bar, text=" 🔒 Просмотр ",
+            bg="#b45309", fg="#ffffff", font=("Segoe UI", 8, "bold"),
+            padx=6, pady=3,
+        )
+
+    def _show_settings_menu(self):
+        menu = tk.Menu(self, tearoff=0, font=("Segoe UI", 9))
+        menu.add_command(
+            label="📅 Начальные настройки среды (даты, автообновление)...",
+            command=lambda: self.open_app_settings(initial_tab=0),
+        )
+        menu.add_command(
+            label="🔢 Точность выводимых результатов...",
+            command=lambda: self.open_app_settings(initial_tab=1),
+        )
+        menu.add_separator()
+        menu.add_command(
+            label="🔄 Сменить пользователя",
+            command=self.switch_user,
+        )
+        if self.current_user and self.current_user.is_admin:
+            menu.add_command(
+                label="👥 Пользователи",
+                command=self.open_users_admin,
+            )
+
+        bx = self.btn_settings_menu.winfo_rootx()
+        by = self.btn_settings_menu.winfo_rooty() + self.btn_settings_menu.winfo_height()
+        try:
+            menu.tk_popup(bx, by)
+        finally:
+            menu.grab_release()
+
+    def open_app_settings(self, initial_tab: int = 0):
+        AppSettingsDialog(
+            self,
+            current_settings=self.app_settings,
+            on_apply=self._on_app_settings_applied,
+            initial_tab=initial_tab,
+        )
+
+    def _on_app_settings_applied(self, new_cfg: dict):
+        old_cfg = self.app_settings
+        date_changed = any(
+            old_cfg.get(k) != new_cfg.get(k)
+            for k in (
+                "filter_min_ship_enabled", "min_ship_date",
+                "include_empty_ship_date", "filter_min_zay_enabled", "min_zay_date"
+            )
+        )
+        sync_changed = old_cfg.get("auto_sync_list11_min") != new_cfg.get("auto_sync_list11_min")
+
+        self.app_settings = dict(new_cfg)
+        self.AUTO_SYNC_LIST11_MS = int(self.app_settings.get("auto_sync_list11_min", 20)) * 60 * 1000
+        if sync_changed:
+            self._schedule_list11_auto_sync()
+
+        if date_changed:
+            self.load_orders_data()
+        else:
+            self._reformat_numeric_fields()
+            self.refresh_orders_tree()
+
+    def _fmt_num_setting(self, val, setting_key: str, default_digits: int) -> str:
+        try:
+            f = float(val or 0.0)
+        except (ValueError, TypeError):
+            return ""
+        if abs(f) < 1e-9:
+            return ""
+        digits = max(0, min(4, int(self.app_settings.get(setting_key, default_digits))))
+        return f"{f:.{digits}f}"
+
+    def _reformat_numeric_fields(self):
+        for item in self.all_orders:
+            item["plosh"] = self._fmt_num_setting(item.get("plosh_val", 0.0), "precision_plosh", 2)
+            item["ves"] = self._fmt_num_setting(item.get("ves_val", 0.0), "precision_ves", 1)
+            item["plosh_sp"] = self._fmt_num_setting(item.get("plosh_sp_val", 0.0), "precision_plosh_sp", 2)
+
     def _is_read_only(self) -> bool:
         return bool(self.current_user and self.current_user.read_only and not self.current_user.is_admin)
+
+    def _normalize_section_name(self, section_name: str) -> str:
+        return "Заказы" if section_name == "Выбор" else section_name
+
+    def _can_access_section(self, section_name: str) -> bool:
+        if not self.current_user:
+            return True
+        norm = self._normalize_section_name(section_name)
+        if norm == "Заказы":
+            return self.current_user.can_access("Заказы") or self.current_user.can_access("Выбор")
+        return self.current_user.can_access(norm)
 
     def _apply_user_permissions(self, switch_to_default: bool = True):
         """Применяет права текущего пользователя к меню, экранам и режиму «Только просмотр»."""
@@ -297,43 +638,29 @@ class WindowProductionERP(tk.Tk):
 
         role_tag = "Администратор" if user.is_admin else ("Только просмотр" if user.read_only else "Рабочий режим")
         env_tag = f"{config_db.APP_ENV}: {config_db.DB_HOST}"
-        self.lbl_user_info.configure(
-            text=f"👤 Пользователь: {user.username}  ({role_tag})  |  [{env_tag}]"
-        )
         self.title(f"Управление производством окон ПВХ [{env_tag}] — {user.username} ({role_tag})")
 
         self.lbl_readonly_badge.pack_forget()
         if self._is_read_only():
-            self.lbl_readonly_badge.pack(side=tk.LEFT, padx=10)
-
-        self.btn_users_admin.pack_forget()
-        if user.is_admin:
-            self.btn_users_admin.pack(side=tk.RIGHT, padx=(6, 0))
+            self.lbl_readonly_badge.pack(side=tk.RIGHT, padx=(4, 4))
 
         for sec_name in self.SECTIONS:
             btn = self.nav_buttons[sec_name]
             btn.pack_forget()
-            if user.can_access(sec_name):
+            if self._can_access_section(sec_name):
                 btn.pack(side=tk.LEFT, padx=2)
 
         ro = self._is_read_only()
-        if hasattr(self, "btn_assign_zayavka"):
-            self.btn_assign_zayavka.configure(state=tk.DISABLED if ro else tk.NORMAL)
-            self.ent_assign_zayavka.configure(state="disabled" if ro else "normal")
         if hasattr(self, "btn_refresh_access"):
             self.btn_refresh_access.configure(state=tk.DISABLED if ro else tk.NORMAL)
-        if hasattr(self, "btn_go_raskroy"):
-            self.btn_go_raskroy.configure(
-                state=tk.NORMAL if user.can_access("Раскрой") else tk.DISABLED
-            )
 
         for sec_name, screen in self.screens.items():
-            if sec_name != "Выбор":
+            if sec_name != "Заказы":
                 apply_readonly_mode(screen, ro)
 
-        if switch_to_default or (self._active_section not in self.ACTIVE_SECTIONS) or (not user.can_access(self._active_section)):
+        if switch_to_default or (self._active_section not in self.ACTIVE_SECTIONS) or (not self._can_access_section(self._active_section)):
             first_allowed = next(
-                (s for s in self.SECTIONS if s in self.ACTIVE_SECTIONS and user.can_access(s)),
+                (s for s in self.SECTIONS if s in self.ACTIVE_SECTIONS and self._can_access_section(s)),
                 None,
             )
             if first_allowed:
@@ -374,9 +701,21 @@ class WindowProductionERP(tk.Tk):
         except Exception:
             pass
 
+    def _get_selected_raskroi_num(self):
+        if not self.selected_zaknums_for_cut:
+            return None
+        first_ord = self.order_by_zaknum.get(self.selected_zaknums_for_cut[0], {})
+        if first_ord.get("raskroi_num"):
+            return first_ord["raskroi_num"]
+        zay = str(first_ord.get("zayavka") or "").strip()
+        if zay.isdigit() and int(zay) not in (0, 999):
+            return zay
+        return None
+
     def switch_screen(self, section_name, open_saved_raskroi_num=None,
                       forced_raskroi_num=None, select_svod_num=None):
-        if self.current_user and not self.current_user.can_access(section_name):
+        section_name = self._normalize_section_name(section_name)
+        if self.current_user and not self._can_access_section(section_name):
             messagebox.showwarning(
                 "Доступ ограничен",
                 f"У пользователя «{self.current_user.username}» нет прав для раздела «{section_name}»."
@@ -403,7 +742,9 @@ class WindowProductionERP(tk.Tk):
             f.pack_forget()
         self.screens[section_name].pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
-        if section_name == "Сводная":
+        if section_name == "Заказы":
+            self._schedule_sync_summary_widths()
+        elif section_name == "Сводная":
             self.svodnaya_screen.on_activate(
                 select_svod_num=select_svod_num,
                 preselect_zaknums=self.selected_zaknums_for_cut,
@@ -420,21 +761,13 @@ class WindowProductionERP(tk.Tk):
                 except TypeError:
                     self.raskroy_screen.load_and_calculate_for_orders(self.selected_zaknums_for_cut)
         elif section_name == "Раскрой стекла":
-            sel_rnum = open_saved_raskroi_num
-            if sel_rnum is None and self.selected_zaknums_for_cut:
-                first_ord = self.order_by_zaknum.get(self.selected_zaknums_for_cut[0], {})
-                if first_ord.get("raskroi_num"):
-                    sel_rnum = first_ord["raskroi_num"]
+            sel_rnum = open_saved_raskroi_num if open_saved_raskroi_num is not None else self._get_selected_raskroi_num()
             self.glass_raskroy_screen.on_activate(
                 selected_zaknums=self.selected_zaknums_for_cut,
                 select_raskroi_num=sel_rnum
             )
         elif section_name == "Задания в цех":
-            sel_rnum = open_saved_raskroi_num
-            if sel_rnum is None and self.selected_zaknums_for_cut:
-                first_ord = self.order_by_zaknum.get(self.selected_zaknums_for_cut[0], {})
-                if first_ord.get("raskroi_num"):
-                    sel_rnum = first_ord["raskroi_num"]
+            sel_rnum = open_saved_raskroi_num if open_saved_raskroi_num is not None else self._get_selected_raskroi_num()
             self.shop_tasks_screen.on_activate(
                 selected_zaknums=self.selected_zaknums_for_cut,
                 select_raskroi_num=sel_rnum
@@ -442,20 +775,15 @@ class WindowProductionERP(tk.Tk):
         elif section_name == "ЦЕХ":
             self.workshop_screen.ensure_loaded()
         elif section_name == "ЧПУ":
-            sel_rnum = open_saved_raskroi_num
-            if sel_rnum is None and self.selected_zaknums_for_cut:
-                first_ord = self.order_by_zaknum.get(self.selected_zaknums_for_cut[0], {})
-                if first_ord.get("raskroi_num"):
-                    sel_rnum = first_ord["raskroi_num"]
+            sel_rnum = open_saved_raskroi_num if open_saved_raskroi_num is not None else self._get_selected_raskroi_num()
             self.cnc_screen.load_saved_raskrois_list(select_raskroi_num=sel_rnum)
 
-        if self._is_read_only() and section_name != "Выбор":
+        if self._is_read_only() and section_name != "Заказы":
             apply_readonly_mode(self.screens[section_name], True)
 
     def _on_open_raskroy_from_svod(self, svod_num, zaknums):
         """Открывает Раскрой для выбранной сводной (номер раскроя = номер сводной)."""
         self.selected_zaknums_for_cut = list(zaknums)
-        self.lbl_nav_status.configure(text=f"Выбрано заказов: {len(self.selected_zaknums_for_cut)}")
 
         has_saved = False
         conn = None
@@ -489,9 +817,17 @@ class WindowProductionERP(tk.Tk):
         )
 
     def _schedule_list11_auto_sync(self):
-        self.after(self.AUTO_SYNC_LIST11_MS, self._run_background_list11_sync)
+        if getattr(self, "_auto_sync_after_id", None) is not None:
+            try:
+                self.after_cancel(self._auto_sync_after_id)
+            except Exception:
+                pass
+            self._auto_sync_after_id = None
+        if self.AUTO_SYNC_LIST11_MS and self.AUTO_SYNC_LIST11_MS > 0:
+            self._auto_sync_after_id = self.after(self.AUTO_SYNC_LIST11_MS, self._run_background_list11_sync)
 
     def _run_background_list11_sync(self):
+        self._auto_sync_after_id = None
         if not self.winfo_exists():
             return
         if self._is_read_only() or self._auto_sync_running:
@@ -533,13 +869,13 @@ class WindowProductionERP(tk.Tk):
         step("22a. Init MigrationFrame")
         self.migration_screen = MigrationFrame(
             self.container,
-            on_back_to_vybor=lambda: self.switch_screen("Выбор")
+            on_back_to_vybor=lambda: self.switch_screen("Заказы")
         )
 
         step("22a1. Init SvodnayaFrame")
         self.svodnaya_screen = SvodnayaFrame(
             self.container,
-            on_back_to_vybor=lambda: self.switch_screen("Выбор"),
+            on_back_to_vybor=lambda: self.switch_screen("Заказы"),
             on_svod_changed=self.load_orders_data,
             on_open_raskroy=self._on_open_raskroy_from_svod,
         )
@@ -547,43 +883,43 @@ class WindowProductionERP(tk.Tk):
         step("22b. Init RaskroyFrame")
         self.raskroy_screen = RaskroyFrame(
             self.container,
-            on_back_to_vybor=lambda: self.switch_screen("Выбор"),
+            on_back_to_vybor=lambda: self.switch_screen("Заказы"),
             on_raskroi_saved=self.on_raskroi_saved_callback
         )
 
         step("22c. Init RaskroyGlassFrame")
         self.glass_raskroy_screen = RaskroyGlassFrame(
             self.container,
-            on_back_to_vybor=lambda: self.switch_screen("Выбор"),
+            on_back_to_vybor=lambda: self.switch_screen("Заказы"),
             app=self
         )
 
         step("22d. Init ShopTasksFrame")
         self.shop_tasks_screen = ShopTasksFrame(
             self.container,
-            on_back_to_vybor=lambda: self.switch_screen("Выбор")
+            on_back_to_vybor=lambda: self.switch_screen("Заказы")
         )
 
         step("22e. Init CNCFrame")
         self.cnc_screen = CNCFrame(
             self.container,
-            on_back_to_vybor=lambda: self.switch_screen("Выбор")
+            on_back_to_vybor=lambda: self.switch_screen("Заказы")
         )
 
         step("22f. Init WorkshopFrame")
         self.workshop_screen = WorkshopFrame(
             self.container,
-            on_back_to_vybor=lambda: self.switch_screen("Выбор")
+            on_back_to_vybor=lambda: self.switch_screen("Заказы")
         )
 
         step("22g. Init AboutFrame")
         self.about_screen = AboutFrame(
             self.container,
-            on_back_to_vybor=lambda: self.switch_screen("Выбор")
+            on_back_to_vybor=lambda: self.switch_screen("Заказы")
         )
 
         self.screens = {
-            "Выбор": self.vybor_screen,
+            "Заказы": self.vybor_screen,
             "Добавление данных": self.migration_screen,
             "Сводная": self.svodnaya_screen,
             "Раскрой": self.raskroy_screen,
@@ -597,70 +933,30 @@ class WindowProductionERP(tk.Tk):
         step("22h. _build_screen_vybor()")
         self._build_screen_vybor(self.vybor_screen)
 
-    # ================== ЭКРАН «ВЫБОР» ==================
+    # ================== ЭКРАН «ЗАКАЗЫ» ==================
     def _build_screen_vybor(self, parent):
-        toolbar = ttk.LabelFrame(
-            parent,
-            text="Поиск, фильтрация по всем столбцам и управление заявками в LIST1 (Дата отгрузки > 01.08.2026 или пусто)",
-            padding=(8, 5)
-        )
-        toolbar.pack(side=tk.TOP, fill=tk.X, padx=8, pady=(6, 4))
+        toolbar = ttk.Frame(parent, padding=(8, 6))
+        toolbar.pack(side=tk.TOP, fill=tk.X)
 
-        ttk.Label(toolbar, text="Столбец:").pack(side=tk.LEFT)
+        ttk.Label(toolbar, text="Искать в:").pack(side=tk.LEFT)
         self.var_filter_col = tk.StringVar(value="ВСЕ СТОЛБЦЫ")
         col_names_list = ["ВСЕ СТОЛБЦЫ", "Статус (1..6)"] + [c[1] for c in self.ORDER_COLUMNS]
         self.cmb_filter_col = ttk.Combobox(
-            toolbar, textvariable=self.var_filter_col, values=col_names_list, state="readonly", width=15
+            toolbar, textvariable=self.var_filter_col, values=col_names_list, state="readonly", width=16
         )
-        self.cmb_filter_col.pack(side=tk.LEFT, padx=(4, 6))
+        self.cmb_filter_col.pack(side=tk.LEFT, padx=(4, 8))
         self.cmb_filter_col.bind("<<ComboboxSelected>>", lambda e: self.refresh_orders_tree())
 
         ttk.Label(toolbar, text="Поиск:").pack(side=tk.LEFT)
         self.var_search = tk.StringVar()
         self.var_search.trace_add("write", lambda *args: self.refresh_orders_tree())
-        ttk.Entry(toolbar, textvariable=self.var_search, width=20).pack(side=tk.LEFT, padx=(4, 4))
+        ttk.Entry(toolbar, textvariable=self.var_search, width=24).pack(side=tk.LEFT, padx=(4, 6))
 
         ttk.Button(
-            toolbar, text="✕ Сброс", width=7,
+            toolbar, text="✕ Сброс", width=8,
             command=self.reset_all_filters
         ).pack(side=tk.LEFT, padx=(0, 6))
 
-        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=5)
-
-        self.var_only_uncut = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            toolbar,
-            text="Только нераскроенные заказы",
-            variable=self.var_only_uncut,
-            command=self.refresh_orders_tree
-        ).pack(side=tk.LEFT, padx=4)
-
-        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=5)
-
-        self.var_auto_zayavka = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            toolbar, text="Автовыделение всей заявки", variable=self.var_auto_zayavka
-        ).pack(side=tk.LEFT, padx=4)
-
-        ttk.Button(
-            toolbar, text="Выделить всю заявку", command=self.select_all_by_current_zayavka
-        ).pack(side=tk.LEFT, padx=4)
-
-        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=5)
-
-        ttk.Label(toolbar, text="Заявка:").pack(side=tk.LEFT, padx=(2, 2))
-        self.var_assign_zayavka = tk.StringVar()
-        self.ent_assign_zayavka = ttk.Entry(toolbar, textvariable=self.var_assign_zayavka, width=10)
-        self.ent_assign_zayavka.pack(side=tk.LEFT, padx=2)
-        self.btn_assign_zayavka = ttk.Button(
-            toolbar, text="💾 Сохранить", command=self.assign_zayavka_to_selected
-        )
-        self.btn_assign_zayavka.pack(side=tk.LEFT, padx=3)
-
-        self.btn_go_raskroy = ttk.Button(
-            toolbar, text="✂ Перейти в Раскрой →", command=lambda: self.switch_screen("Раскрой")
-        )
-        self.btn_go_raskroy.pack(side=tk.RIGHT, padx=4)
         ttk.Button(
             toolbar, text="🔄 Обновить БД", command=self.load_orders_data
         ).pack(side=tk.RIGHT, padx=4)
@@ -671,17 +967,7 @@ class WindowProductionERP(tk.Tk):
             )
             self.btn_refresh_access.pack(side=tk.RIGHT, padx=4)
 
-        legend_frame = ttk.Frame(parent, padding=(10, 2))
-        legend_frame.pack(side=tk.TOP, fill=tk.X)
-        ttk.Label(
-            legend_frame,
-            text="Статус (6 квадратов в LIST1): [1] Проверен | [2] Сводная | [3] Наличие 1С | [4] Списан | [5] Раскрой | [6] В цех\n"
-                 "• 1-й квадрат КЛИКАБЕЛЬНЫЙ | Двойной клик «Заявка ✎» — ред.; «№ Раскроя 🔍» — открыть | ПКМ по строке — эскизы и адрес | ПКМ по шапке — фильтры",
-            foreground="#475569",
-            font=("Segoe UI", 8, "bold")
-        ).pack(side=tk.LEFT)
-
-        tree_container = ttk.Frame(parent, padding=(8, 4))
+        tree_container = ttk.Frame(parent, padding=(8, 2))
         tree_container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
         col_ids = [c[0] for c in self.ORDER_COLUMNS]
@@ -697,7 +983,7 @@ class WindowProductionERP(tk.Tk):
             selectmode="extended"
         )
 
-        # Нижняя закреплённая 1-строчная таблица «СУММА»
+        # Нижняя закреплённая 1-строчная таблица итогов (выравнивается 1-в-1 с tree_orders)
         summary_frame = ttk.Frame(tree_container)
         summary_frame.pack(side=tk.TOP, fill=tk.X)
 
@@ -716,12 +1002,12 @@ class WindowProductionERP(tk.Tk):
         )
 
         self.tree_orders.heading("#0", text="Статус", command=lambda: self.sort_by_column("status"))
-        self.tree_orders.column("#0", width=105, minwidth=100, anchor=tk.W, stretch=False)
-        self.tree_summary.column("#0", width=105, minwidth=100, anchor=tk.W, stretch=False)
+        self.tree_orders.column("#0", width=118, minwidth=112, anchor=tk.W, stretch=False)
+        self.tree_summary.column("#0", width=118, minwidth=1, anchor=tk.W, stretch=False)
 
         self.col_titles = {"status": "Статус"}
         self.col_tooltips = {
-            "#0": "Этапы заказа в LIST1:\n1 — Проверен\n2 — Сводная создана\n"
+            "#0": "Этапы заказа в LIST1:\n1 — Проверен (клик по 1-му квадрату)\n2 — Сводная создана\n"
                   "3 — Проверено наличие материала\n4 — Материал списан\n"
                   "5 — Создан и сохранен раскрой\n6 — Передан в цех"
         }
@@ -735,16 +1021,18 @@ class WindowProductionERP(tk.Tk):
             self.tree_orders.column(
                 c_id, width=c_width, minwidth=min_w, anchor=c_anchor, stretch=not is_narrow_flag
             )
+            # В строке итогов stretch=False и minwidth=1 — ширина задаётся строго из tree_orders
             self.tree_summary.column(
-                c_id, width=c_width, minwidth=min_w, anchor=c_anchor, stretch=not is_narrow_flag
+                c_id, width=c_width, minwidth=1, anchor=c_anchor, stretch=False
             )
 
-        sb_y = ttk.Scrollbar(main_tree_frame, orient=tk.VERTICAL, command=self.tree_orders.yview)
-        sb_y.pack(side=tk.RIGHT, fill=tk.Y)
+        self.sb_orders_y = ttk.Scrollbar(main_tree_frame, orient=tk.VERTICAL, command=self.tree_orders.yview)
+        self.sb_orders_y.pack(side=tk.RIGHT, fill=tk.Y)
         self.tree_orders.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        # Спейсер справа у строки СУММА под ширину вертикального скроллбара
-        ttk.Frame(summary_frame, width=17).pack(side=tk.RIGHT, fill=tk.Y)
+        # Спейсер справа у строки итогов синхронизируется с реальной шириной sb_orders_y
+        self.summary_sb_spacer = ttk.Frame(summary_frame, width=17)
+        self.summary_sb_spacer.pack(side=tk.RIGHT, fill=tk.Y)
         self.tree_summary.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         def _sync_xscroll(*args):
@@ -758,9 +1046,11 @@ class WindowProductionERP(tk.Tk):
         sb_x = ttk.Scrollbar(tree_container, orient=tk.HORIZONTAL, command=_sync_xscroll)
         sb_x.pack(side=tk.BOTTOM, fill=tk.X)
 
-        self.tree_orders.configure(yscrollcommand=sb_y.set, xscrollcommand=_on_orders_xscroll)
-        self.tree_orders.bind("<ButtonRelease-1>", self._sync_summary_column_widths, add="+")
-        self.tree_orders.bind("<Configure>", self._sync_summary_column_widths, add="+")
+        self.tree_orders.configure(yscrollcommand=self.sb_orders_y.set, xscrollcommand=_on_orders_xscroll)
+        self.tree_orders.bind("<ButtonRelease-1>", self._schedule_sync_summary_widths, add="+")
+        self.tree_orders.bind("<B1-Motion>", self._on_tree_drag_resize, add="+")
+        self.tree_orders.bind("<Configure>", self._schedule_sync_summary_widths, add="+")
+        self.sb_orders_y.bind("<Configure>", self._schedule_sync_summary_widths, add="+")
 
         self.tree_orders.bind("<<TreeviewSelect>>", self.on_order_tree_select)
         self.tree_orders.bind("<Double-1>", self.on_order_tree_double_click)
@@ -779,12 +1069,36 @@ class WindowProductionERP(tk.Tk):
         )
         self.lbl_vybor_status.pack(side=tk.BOTTOM, fill=tk.X)
 
-    def _sync_summary_column_widths(self, event=None):
-        if not hasattr(self, "tree_summary"):
+    def _on_tree_drag_resize(self, event):
+        if self.tree_orders.identify_region(event.x, event.y) == "separator":
+            self._schedule_sync_summary_widths()
+
+    def _schedule_sync_summary_widths(self, event=None):
+        if not hasattr(self, "tree_summary") or self._summary_sync_pending:
             return
-        self.tree_summary.column("#0", width=self.tree_orders.column("#0", "width"))
-        for c_id, _, _, _, _ in self.ORDER_COLUMNS:
-            self.tree_summary.column(c_id, width=self.tree_orders.column(c_id, "width"))
+        self._summary_sync_pending = True
+        self.after_idle(self._sync_summary_column_widths)
+
+    def _sync_summary_column_widths(self, event=None):
+        self._summary_sync_pending = False
+        if not hasattr(self, "tree_summary") or not self.tree_summary.winfo_exists():
+            return
+        try:
+            if hasattr(self, "sb_orders_y") and hasattr(self, "summary_sb_spacer"):
+                sb_w = self.sb_orders_y.winfo_width()
+                if sb_w > 1:
+                    self.summary_sb_spacer.configure(width=sb_w)
+
+            w0 = int(self.tree_orders.column("#0", "width"))
+            self.tree_summary.column("#0", width=w0, minwidth=1, stretch=False)
+            for c_id, _, _, _, _ in self.ORDER_COLUMNS:
+                w = int(self.tree_orders.column(c_id, "width"))
+                self.tree_summary.column(c_id, width=w, minwidth=1, stretch=False)
+
+            x_first = self.tree_orders.xview()[0]
+            self.tree_summary.xview_moveto(x_first)
+        except tk.TclError:
+            pass
 
     def _on_tree_mouse_motion(self, event):
         region = self.tree_orders.identify("region", event.x, event.y)
@@ -800,7 +1114,6 @@ class WindowProductionERP(tk.Tk):
     def reset_all_filters(self):
         self.var_search.set("")
         self.var_filter_col.set("ВСЕ СТОЛБЦЫ")
-        self.var_only_uncut.set(False)
         self.column_filters.clear()
         self.refresh_orders_tree()
 
@@ -815,14 +1128,10 @@ class WindowProductionERP(tk.Tk):
 
     def _get_orders_for_filter_choices(self, exclude_col_id):
         """Возвращает заказы, прошедшие все остальные фильтры (каскадные списки как в Excel)."""
-        only_uncut = self.var_only_uncut.get()
-        result = []
-        for item in self.all_orders:
-            if only_uncut and (bool(item['stages'][4]) or bool(item.get('raskroi_num'))):
-                continue
-            if self._matches_column_filters(item, exclude_col=exclude_col_id):
-                result.append(item)
-        return result
+        return [
+            item for item in self.all_orders
+            if self._matches_column_filters(item, exclude_col=exclude_col_id)
+        ]
 
     def _on_heading_right_click(self, event):
         col_ident = self.tree_orders.identify_column(event.x)
@@ -1434,10 +1743,7 @@ class WindowProductionERP(tk.Tk):
             iid = f"zak_{zk}"
             if self.tree_orders.exists(iid):
                 icon = self.status_icons.get_icon(order['stages'])
-                vals = list(self.tree_orders.item(iid, "values"))
-                if len(vals) > 4:
-                    vals[4] = r_str
-                self.tree_orders.item(iid, image=icon, values=vals)
+                self.tree_orders.item(iid, image=icon)
 
         for ozk in orphan_zaks:
             order = self.order_by_zaknum.get(ozk)
@@ -1452,13 +1758,7 @@ class WindowProductionERP(tk.Tk):
             iid = f"zak_{ozk}"
             if self.tree_orders.exists(iid):
                 icon = self.status_icons.get_icon(order['stages'])
-                vals = list(self.tree_orders.item(iid, "values"))
-                if len(vals) > 4:
-                    vals[4] = ""
-                self.tree_orders.item(iid, image=icon, values=vals)
-
-        if self.var_only_uncut.get():
-            self.refresh_orders_tree()
+                self.tree_orders.item(iid, image=icon)
 
         orphan_msg = f" | Сброшен раскрой у: {', '.join(orphan_zaks[:4])}" if orphan_zaks else ""
         self.lbl_vybor_status.configure(
@@ -1628,6 +1928,13 @@ class WindowProductionERP(tk.Tk):
                     c1_date = self._find_column(c1_keys, ['Дата заявки', 'дата заявки', 'Дата'], ['дата заяв'])
                     c1_ship = self._find_column(c1_keys, ['Дата отгрузки', 'дата отгрузки'], ['отгруз'])
 
+                # Ограничения по датам из «Настройки → Начальные настройки среды» (вычисляем один раз до цикла)
+                min_ship_en = bool(self.app_settings.get("filter_min_ship_enabled", True))
+                min_ship_dt = parse_db_date(self.app_settings.get("min_ship_date")) if min_ship_en else None
+                incl_empty_ship = bool(self.app_settings.get("include_empty_ship_date", True))
+                min_zay_en = bool(self.app_settings.get("filter_min_zay_enabled", False))
+                min_zay_dt = parse_db_date(self.app_settings.get("min_zay_date")) if min_zay_en else None
+
                 all_zaks = list(dict.fromkeys(list(list1_by_zak.keys()) + list(list11_by_zak.keys())))
                 for zk in all_zaks:
                     r1 = list1_by_zak.get(zk, {})
@@ -1643,12 +1950,18 @@ class WindowProductionERP(tk.Tk):
                         parse_db_date(r11.get(c11_date)) if (r11 and c11_date) else None
                     )
 
-                    # Отсекаем старые заказы (<= MIN_SHIP_DATE), но заказы с пустой датой отгрузки оставляем
-                    if d_ship is not None:
-                        if d_ship <= MIN_SHIP_DATE:
-                            continue
-                    elif d_zay is not None:
-                        if d_zay <= MIN_SHIP_DATE:
+                    if min_ship_dt is not None:
+                        if d_ship is not None:
+                            if d_ship < min_ship_dt:
+                                continue
+                        else:
+                            if not incl_empty_ship:
+                                continue
+                            if d_zay is not None and d_zay < min_ship_dt:
+                                continue
+
+                    if min_zay_dt is not None:
+                        if d_zay is None or d_zay < min_zay_dt:
                             continue
 
                     proizvod_str = clean_str(r11.get('Проф')) or clean_str(r1.get('Проф'))
@@ -1683,19 +1996,17 @@ class WindowProductionERP(tk.Tk):
                     plosh_raw = r11.get('мкв') if r11.get('мкв') is not None else r1.get('мкв')
                     if plosh_raw is None or str(plosh_raw).strip() in ('', '0', '0.0'):
                         plosh_raw = b4.get('PLMKV_SUM')
-                    plosh_str = clean_str(plosh_raw)
-                    if plosh_str:
-                        try:
-                            pl_f = float(plosh_str.replace(',', '.'))
-                            plosh_str = f"{pl_f:.2f}" if pl_f > 0 else ""
-                        except ValueError:
-                            pass
+                    try:
+                        plosh_val = float(str(plosh_raw or 0).replace(',', '.').strip() or 0.0)
+                    except ValueError:
+                        plosh_val = 0.0
+                    plosh_str = self._fmt_num_setting(plosh_val, "precision_plosh", 2)
 
                     ves_val = float(b4.get('VES_SUM') or 0.0)
-                    ves_str = f"{ves_val:.1f}" if ves_val > 0 else ""
+                    ves_str = self._fmt_num_setting(ves_val, "precision_ves", 1)
 
                     pl_sp_val = float(b4.get('PL_SP_SUM') or 0.0)
-                    pl_sp_str = f"{pl_sp_val:.2f}" if pl_sp_val > 0 else ""
+                    pl_sp_str = self._fmt_num_setting(pl_sp_val, "precision_plosh_sp", 2)
 
                     sp1_str = str(sp1) if sp1 > 0 else ""
                     sp2_str = str(sp2) if sp2 > 0 else ""
@@ -1735,6 +2046,9 @@ class WindowProductionERP(tk.Tk):
                         'raskroi_num': raskroi_str,
                         'konstr': konstr_str,
                         'izdel': izdel_str,
+                        'plosh_val': plosh_val,
+                        'ves_val': ves_val,
+                        'plosh_sp_val': pl_sp_val,
                         'plosh': plosh_str,
                         'ves': ves_str,
                         'sp_1k': sp1_str,
@@ -1850,17 +2164,11 @@ class WindowProductionERP(tk.Tk):
 
         query = self.var_search.get().strip().lower()
         filter_col_title = self.var_filter_col.get()
-        only_uncut = self.var_only_uncut.get()
         title_to_cid = {c[1]: c[0] for c in self.ORDER_COLUMNS}
         target_cid = title_to_cid.get(filter_col_title)
 
         filtered = []
         for item in self.all_orders:
-            if only_uncut:
-                is_cut = bool(item['stages'][4]) or bool(item.get('raskroi_num'))
-                if is_cut:
-                    continue
-
             if self.column_filters and not self._matches_column_filters(item):
                 continue
 
@@ -1888,7 +2196,7 @@ class WindowProductionERP(tk.Tk):
             filtered.sort(key=lambda x: (x['date_zay_obj'] or date.min, x['zaknum']), reverse=self.sort_desc)
         elif self.sort_col == "date_ship":
             filtered.sort(key=lambda x: (x['date_ship_obj'] or date.min, x['zaknum']), reverse=self.sort_desc)
-        elif self.sort_col in ("konstr", "izdel", "plosh", "ves", "sp_1k", "sp_2k", "plosh_sp", "raskroi_num"):
+        elif self.sort_col in ("konstr", "izdel", "plosh", "ves", "sp_1k", "sp_2k", "plosh_sp"):
             def _num_key(x):
                 try:
                     return float(str(x.get(self.sort_col) or '0').replace(',', '.'))
@@ -1920,12 +2228,12 @@ class WindowProductionERP(tk.Tk):
 
             sum_konstr   = sum(int(round(_to_float(x.get('konstr')))) for x in filtered)
             sum_izdel    = sum(int(round(_to_float(x.get('izdel')))) for x in filtered)
-            sum_plosh    = sum(_to_float(x.get('plosh')) for x in filtered)
-            sum_ves      = sum(_to_float(x.get('ves')) for x in filtered)
+            sum_plosh    = sum(float(x.get('plosh_val') or 0.0) for x in filtered)
+            sum_ves      = sum(float(x.get('ves_val') or 0.0) for x in filtered)
             sum_sp1      = sum(int(round(_to_float(x.get('sp_1k')))) for x in filtered)
             sum_sp2      = sum(int(round(_to_float(x.get('sp_2k')))) for x in filtered)
             sum_shpros   = sum(1 for x in filtered if x.get('shpros'))
-            sum_plosh_sp = sum(_to_float(x.get('plosh_sp')) for x in filtered)
+            sum_plosh_sp = sum(float(x.get('plosh_sp_val') or 0.0) for x in filtered)
 
             sum_arka   = sum(1 for x in filtered if x.get('arka'))
             sum_nepr   = sum(1 for x in filtered if x.get('nepryamoe'))
@@ -1934,15 +2242,14 @@ class WindowProductionERP(tk.Tk):
             sum_shtulp = sum(1 for x in filtered if x.get('shtulp'))
 
             summary_map = {
-                'zaknum':    f"СУММА ({len(filtered)})",
                 'konstr':    str(sum_konstr) if sum_konstr else "",
                 'izdel':     str(sum_izdel) if sum_izdel else "",
-                'plosh':     f"{sum_plosh:.2f}" if sum_plosh else "",
-                'ves':       f"{sum_ves:.1f}" if sum_ves else "",
+                'plosh':     self._fmt_num_setting(sum_plosh, "precision_plosh", 2),
+                'ves':       self._fmt_num_setting(sum_ves, "precision_ves", 1),
                 'sp_1k':     str(sum_sp1) if sum_sp1 else "",
                 'sp_2k':     str(sum_sp2) if sum_sp2 else "",
                 'shpros':    str(sum_shpros) if sum_shpros else "",
-                'plosh_sp':  f"{sum_plosh_sp:.2f}" if sum_plosh_sp else "",
+                'plosh_sp':  self._fmt_num_setting(sum_plosh_sp, "precision_plosh_sp", 2),
                 'arka':      str(sum_arka) if sum_arka else "",
                 'nepryamoe': str(sum_nepr) if sum_nepr else "",
                 'dver':      str(sum_dver) if sum_dver else "",
@@ -1952,9 +2259,10 @@ class WindowProductionERP(tk.Tk):
             summary_vals = tuple(summary_map.get(c[0], "") for c in self.ORDER_COLUMNS)
             self.tree_summary.delete(*self.tree_summary.get_children())
             self.tree_summary.insert(
-                "", tk.END, iid=self.SUMMARY_IID, text="СУММА", values=summary_vals, tags=("summary",)
+                "", tk.END, iid=self.SUMMARY_IID, text="", values=summary_vals, tags=("summary",)
             )
-            self._sync_summary_column_widths()
+            self._schedule_sync_summary_widths()
+            self.after(35, self._sync_summary_column_widths)
 
             if restored_iids:
                 self.tree_orders.selection_set(restored_iids)
@@ -1966,7 +2274,6 @@ class WindowProductionERP(tk.Tk):
             for iid in restored_iids
             if self.tree_orders.item(iid, "values")
         ]
-        self.lbl_nav_status.configure(text=f"Выбрано заказов: {len(self.selected_zaknums_for_cut)}")
 
         if self.column_filters:
             active_txt = ", ".join(
@@ -1978,24 +2285,40 @@ class WindowProductionERP(tk.Tk):
             )
         else:
             self.lbl_vybor_status.configure(
-                text=f"Показано заказов: {len(filtered)} из {len(self.all_orders)} шт. (LIST11 + статусы LIST1)"
+                text=f"Показано заказов: {len(filtered)} из {len(self.all_orders)} шт."
             )
 
-    # ================== КЛИК ПО СТАТУСУ, ПКМ-ЭСКИЗЫ, ВЫДЕЛЕНИЕ И РАСКРОЙ ==================
+    # ================== КЛИК ПО 1-МУ КВАДРАТУ СТАТУСА, ПКМ-ЭСКИЗЫ И ТОЧЕЧНАЯ КОРРЕКЦИЯ ==================
+    def _is_click_on_first_status_square(self, event, iid) -> bool:
+        """Точно определяет клик по 1-му квадрату иконки статуса с учётом реального отступа дерева/DPI."""
+        bbox = self.tree_orders.bbox(iid, "#0")
+        if not bbox:
+            return False
+        x0, y0, col_w, row_h = bbox
+        ymid = y0 + row_h // 2
+
+        img_left = None
+        max_scan = min(x0 + col_w, x0 + 60)
+        for px in range(x0, max_scan):
+            elem = str(self.tree_orders.identify_element(px, ymid) or "").lower()
+            if "image" in elem:
+                img_left = px
+                break
+
+        if img_left is None:
+            # Резерв: если тема не возвращает элемент image, используем стандартный отступ 20px
+            img_left = x0 + 20
+
+        # В StatusIconsGenerator: pad_x=4, sq_size=11, gap=3 -> квадрат 1: +4..+15, квадрат 2 с +18
+        return (img_left + 2) <= event.x <= (img_left + 17)
+
     def on_order_tree_click(self, event):
         region = self.tree_orders.identify("region", event.x, event.y)
         if region == "tree":
             iid = self.tree_orders.identify_row(event.y)
             if not iid or iid == self.SUMMARY_IID:
                 return
-
-            bbox = self.tree_orders.bbox(iid, "#0")
-            if not bbox:
-                return
-
-            x_start = bbox[0]
-            click_x = event.x - x_start
-            if 0 <= click_x <= 20:
+            if self._is_click_on_first_status_square(event, iid):
                 if self._is_read_only():
                     return "break"
                 self.toggle_checked_status(iid)
@@ -2082,52 +2405,11 @@ class WindowProductionERP(tk.Tk):
         if self._updating_selection:
             return
         selected = [iid for iid in self.tree_orders.selection() if iid != self.SUMMARY_IID]
-        if not selected:
-            self.selected_zaknums_for_cut = []
-            self.lbl_nav_status.configure(text="Выбрано заказов: 0")
-            return
-
-        if self.var_auto_zayavka.get() and len(selected) == 1:
-            vals = self.tree_orders.item(selected[0], "values")
-            target_zayavka = str(vals[3]).strip() if len(vals) > 3 else ""
-            if target_zayavka:
-                self._select_items_by_zayavkas({target_zayavka})
-                selected = [iid for iid in self.tree_orders.selection() if iid != self.SUMMARY_IID]
-
         self.selected_zaknums_for_cut = [
             str(self.tree_orders.item(iid, "values")[0]).strip()
             for iid in selected
             if self.tree_orders.item(iid, "values")
         ]
-        self.lbl_nav_status.configure(text=f"Выбрано заказов: {len(self.selected_zaknums_for_cut)}")
-
-    def select_all_by_current_zayavka(self):
-        selected = [iid for iid in self.tree_orders.selection() if iid != self.SUMMARY_IID]
-        if not selected:
-            return
-        zayavkas = set()
-        for iid in selected:
-            vals = self.tree_orders.item(iid, "values")
-            if len(vals) > 3 and str(vals[3]).strip():
-                zayavkas.add(str(vals[3]).strip())
-        if zayavkas:
-            self._select_items_by_zayavkas(zayavkas)
-            self.on_order_tree_select()
-
-    def _select_items_by_zayavkas(self, zayavka_set):
-        self._updating_selection = True
-        try:
-            matching_iids = []
-            for iid in self.tree_orders.get_children():
-                if iid == self.SUMMARY_IID:
-                    continue
-                vals = self.tree_orders.item(iid, "values")
-                if len(vals) > 3 and str(vals[3]).strip() in zayavka_set:
-                    matching_iids.append(iid)
-            if matching_iids:
-                self.tree_orders.selection_set(matching_iids)
-        finally:
-            self._updating_selection = False
 
     def on_order_tree_double_click(self, event):
         region = self.tree_orders.identify("region", event.x, event.y)
@@ -2142,18 +2424,6 @@ class WindowProductionERP(tk.Tk):
             if self._is_read_only():
                 return
             self._open_inline_zayavka_editor(iid, col)
-        elif col == "#5":
-            vals = self.tree_orders.item(iid, "values")
-            raskroi_str = str(vals[4]).strip() if len(vals) > 4 else ""
-            if raskroi_str:
-                self.switch_screen("Раскрой", open_saved_raskroi_num=raskroi_str)
-            else:
-                messagebox.showinfo(
-                    "Раскрой еще не создан",
-                    "Для этого заказа раскрой еще не сохранен в базе RASKROI."
-                )
-        else:
-            self.select_all_by_current_zayavka()
 
     def _open_inline_zayavka_editor(self, iid, col):
         if self._is_read_only() or iid == self.SUMMARY_IID:
@@ -2193,17 +2463,6 @@ class WindowProductionERP(tk.Tk):
         entry.bind("<Return>", _commit)
         entry.bind("<FocusOut>", _commit)
         entry.bind("<Escape>", _cancel)
-
-    def assign_zayavka_to_selected(self):
-        if self._is_read_only():
-            return
-        selected = [iid for iid in self.tree_orders.selection() if iid != self.SUMMARY_IID]
-        if not selected:
-            messagebox.showwarning("Назначение заявки", "Сначала выделите один или несколько заказов в таблице.")
-            return
-        new_zay = self.var_assign_zayavka.get().strip()
-        zaknums = [str(self.tree_orders.item(iid, "values")[0]).strip() for iid in selected]
-        self._save_zayavka_for_orders(zaknums, new_zay)
 
     def _save_zayavka_for_orders(self, zaknums, new_zayavka):
         if self._is_read_only():
