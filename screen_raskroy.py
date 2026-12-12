@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 3: screen_raskroy.py (v5.7-test — Оптимизация скорости открытия раздела)
+Модуль 3: screen_raskroy.py (v5.8 — Автопривязка RASKROI_NUM = номер сводной + GET_LOCK)
 Экран «Раскрой» (RaskroyFrame):
   - Автоматический сбор профилей из CCALC.BASE7 в CCALC.PROFILE_PARAMS.
   - Оптимизирована работа с MySQL:
@@ -920,6 +920,7 @@ class RaskroyFrame(ttk.Frame):
 
         self.solutions_by_method = {}
         self.saved_raskroi_num = None
+        self.forced_raskroi_num = None
         self.existing_raskroi_info = []
         self.iid_to_gkey = {}
 
@@ -1104,8 +1105,9 @@ class RaskroyFrame(ttk.Frame):
                     bg="#fef3c7", fg="#b45309"
                 )
         else:
+            svod_tag = f" (будет присвоен № сводной {self.forced_raskroi_num})" if self.forced_raskroi_num is not None else ""
             self.lbl_raskroi_state.configure(
-                text=f"❌ По заказу ({zaks_short}) раскрой НЕ выполнен",
+                text=f"❌ По заказу ({zaks_short}) раскрой НЕ выполнен{svod_tag}",
                 bg="#fee2e2", fg="#b91c1c"
             )
 
@@ -1401,14 +1403,16 @@ class RaskroyFrame(ttk.Frame):
         }
         self.var_method.set(saved_method_id)
         self.saved_raskroi_num = r_num
+        self.forced_raskroi_num = None
         self.existing_raskroi_info = [{'ZAKNUM': z, 'RASKROI_NUM': r_num} for z in self.current_zaknums]
         self._update_order_status_label()
         self.on_method_switched()
 
     # ================== ЗАГРУЗКА И РАСЧЕТ РАСКРОЯ ДЛЯ ВЫБРАННЫХ ЗАКАЗОВ ==================
-    def load_and_calculate_for_orders(self, zaknums):
+    def load_and_calculate_for_orders(self, zaknums, forced_raskroi_num=None):
         self.current_zaknums = list(zaknums)
         self.saved_raskroi_num = None
+        self.forced_raskroi_num = int(forced_raskroi_num) if forced_raskroi_num is not None else None
         self.existing_raskroi_info = []
 
         if not self.current_zaknums:
@@ -1759,6 +1763,44 @@ class RaskroyFrame(ttk.Frame):
                 )
             )
 
+    def _resolve_svod_num_for_orders(self, cur, zaknums):
+        """Возвращает номер сводной для группы заказов (если задан forced_raskroi_num или все заказы в одной сводной)."""
+        if self.forced_raskroi_num is not None:
+            return int(self.forced_raskroi_num)
+        clean_z = sorted({str(z).strip() for z in (zaknums or []) if str(z).strip()})
+        if not clean_z:
+            return None
+        try:
+            cur.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`LIST1`")
+            cols = [r['Field'] for r in cur.fetchall()]
+            cmap = {c.strip().lower(): c for c in cols}
+            zak_col = cmap.get('заказчи') or cmap.get('заказчик') or cmap.get('zaknum') or cols[0]
+            zay_col = cmap.get('заявка')
+            if not zay_col:
+                return None
+            ph = ", ".join(["%s"] * len(clean_z))
+            cur.execute(
+                f"SELECT DISTINCT `{zay_col}` AS zay FROM `{SRC_DB}`.`LIST1` "
+                f"WHERE `{zak_col}` IN ({ph})",
+                tuple(clean_z),
+            )
+            nums = set()
+            for r in cur.fetchall():
+                s = str(r.get('zay') or '').strip()
+                if s.endswith('.0'):
+                    s = s[:-2]
+                if s.isdigit():
+                    n = int(s)
+                    if n > 0 and n != 999:
+                        nums.add(n)
+                    else:
+                        return None
+                else:
+                    return None
+            return next(iter(nums)) if len(nums) == 1 else None
+        except Exception:
+            return None
+
     def save_current_raskroi_to_db(self):
         if not self.current_zaknums:
             messagebox.showwarning("Сохранение раскроя", "Нет выбранных заказов для сохранения раскроя.")
@@ -1774,10 +1816,25 @@ class RaskroyFrame(ttk.Frame):
         m_title = CUTTING_METHODS[m_id][0]
         current_zaks_set = {str(z).strip() for z in self.current_zaknums if str(z).strip()}
 
+        conn = None
+        got_lock = False
         try:
             conn = connect_db(SRC_DB)
             with conn.cursor(dictionary=True) as cur:
+                cur.execute("SELECT GET_LOCK('erp_raskroi_save_lock', 10) AS got_lock")
+                lock_row = cur.fetchone()
+                got_lock = bool(lock_row and int(lock_row.get('got_lock') or 0) == 1)
+                if not got_lock:
+                    messagebox.showwarning(
+                        "База занята",
+                        "Другой пользователь сейчас сохраняет раскрой. Повторите попытку через пару секунд.",
+                        parent=self,
+                    )
+                    return
+
                 ensure_raskroi_table(cur)
+
+                target_svod_num = self._resolve_svod_num_for_orders(cur, current_zaks_set)
 
                 ph_zaks = ", ".join(["%s"] * len(current_zaks_set))
                 cur.execute(
@@ -1789,6 +1846,14 @@ class RaskroyFrame(ttk.Frame):
 
                 old_raskroi_nums = sorted({int(r['RASKROI_NUM']) for r in existing_raskroi_rows if r.get('RASKROI_NUM')})
                 already_cut_zaks = sorted({str(r['ZAKNUM']).strip() for r in existing_raskroi_rows if r.get('ZAKNUM')})
+
+                if target_svod_num is not None and target_svod_num not in old_raskroi_nums:
+                    cur.execute(
+                        f"SELECT 1 FROM `{SRC_DB}`.`RASKROI` WHERE `RASKROI_NUM` = %s LIMIT 1",
+                        (target_svod_num,)
+                    )
+                    if cur.fetchone():
+                        old_raskroi_nums = sorted(set(old_raskroi_nums) | {target_svod_num})
 
                 orphaned_by_raskroi = {}
                 all_orphaned_zaks = set()
@@ -1808,6 +1873,7 @@ class RaskroyFrame(ttk.Frame):
                             all_orphaned_zaks.add(zk)
 
                 if old_raskroi_nums:
+                    zaks_lbl = ", ".join(already_cut_zaks) if already_cut_zaks else f"сводная № {target_svod_num}"
                     if orphaned_by_raskroi:
                         details_lines = []
                         for rnum, ozaks in sorted(orphaned_by_raskroi.items()):
@@ -1815,7 +1881,7 @@ class RaskroyFrame(ttk.Frame):
                                 f"  • Раскрой № {rnum} — нужно будет раскроить заново заказы: {', '.join(sorted(ozaks))}"
                             )
                         warn_msg = (
-                            f"⚠ ВНИМАНИЕ! Заказ(ы) {', '.join(already_cut_zaks)} уже участвуют в групповом раскрое!\n\n"
+                            f"⚠ ВНИМАНИЕ! Заказ(ы) ({zaks_lbl}) уже участвуют в групповом раскрое!\n\n"
                             f"Старый раскрой № {', '.join(map(str, old_raskroi_nums))} будет УДАЛЕН и записан новый.\n\n"
                             f"Следующие заказы из удаляемого группового раскроя нужно будет раскроить заново "
                             f"(их статус раскроя вернется в КРАСНЫЙ):\n"
@@ -1824,7 +1890,7 @@ class RaskroyFrame(ttk.Frame):
                         )
                     else:
                         warn_msg = (
-                            f"⚠ ВНИМАНИЕ! Заказ(ы) {', '.join(already_cut_zaks)} уже были раскроены "
+                            f"⚠ ВНИМАНИЕ! Заказ(ы) ({zaks_lbl}) уже были раскроены "
                             f"(Раскрой № {', '.join(map(str, old_raskroi_nums))}).\n\n"
                             f"Старый раскрой № {', '.join(map(str, old_raskroi_nums))} будет УДАЛЕН из базы RASKROI "
                             f"и вместо него будет записан новый раскрой.\n\n"
@@ -1833,7 +1899,6 @@ class RaskroyFrame(ttk.Frame):
 
                     confirm = messagebox.askyesno("Подтверждение перезаписи раскроя", warn_msg, parent=self)
                     if not confirm:
-                        conn.close()
                         return
 
                     ph_rnums = ", ".join(["%s"] * len(old_raskroi_nums))
@@ -1847,8 +1912,16 @@ class RaskroyFrame(ttk.Frame):
                         tuple(current_zaks_set)
                     )
 
-                cur.execute(f"SELECT COALESCE(MAX(`RASKROI_NUM`), 0) + 1 AS next_num FROM `{SRC_DB}`.`RASKROI`")
-                raskroi_num = int(cur.fetchone()['next_num'])
+                if target_svod_num is not None:
+                    raskroi_num = int(target_svod_num)
+                else:
+                    cur.execute(
+                        f"SELECT COALESCE(MAX(`RASKROI_NUM`), 0) + 1 AS next_num "
+                        f"FROM `{SRC_DB}`.`RASKROI` WHERE `RASKROI_NUM` != 999"
+                    )
+                    raskroi_num = int(cur.fetchone()['next_num'])
+                    if raskroi_num == 999:
+                        raskroi_num = 1000
 
                 insert_sql = f"""
                     INSERT INTO `{SRC_DB}`.`RASKROI` (
@@ -1932,7 +2005,6 @@ class RaskroyFrame(ttk.Frame):
                     cur.executemany(insert_sql, rows_to_insert)
 
                 conn.commit()
-            conn.close()
 
             self.saved_raskroi_num = raskroi_num
             self._check_orders_cut_status_in_db(self.current_zaknums)
@@ -1941,6 +2013,7 @@ class RaskroyFrame(ttk.Frame):
             if self.on_raskroi_saved:
                 self.on_raskroi_saved(self.current_zaknums, raskroi_num, sorted(all_orphaned_zaks))
 
+            svod_note = " (совпадает с № сводной)" if target_svod_num is not None else ""
             orphan_info = (
                 f"\n⚠ Сброшен статус раскроя (требуется перераскрой) для заказов: {', '.join(sorted(all_orphaned_zaks))}"
                 if all_orphaned_zaks else ""
@@ -1948,10 +2021,27 @@ class RaskroyFrame(ttk.Frame):
             messagebox.showinfo(
                 "Раскрой сохранен",
                 f"✅ Раскрой успешно сохранен в базу {SRC_DB}.RASKROI!\n\n"
-                f"Присвоен единый номер раскроя: № {raskroi_num}\n"
+                f"Присвоен единый номер раскроя: № {raskroi_num}{svod_note}\n"
                 f"Заказов в раскрое: {len(self.current_zaknums)} шт. ({', '.join(self.current_zaknums[:6])})\n"
                 f"Записано деталей в RASKROI: {len(rows_to_insert)} шт.\n"
                 f"Статус «Создан раскрой» переведен в ЗЕЛЕНЫЙ.{orphan_info}"
             )
         except Exception as e:
+            if conn:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
             messagebox.showerror("Ошибка сохранения раскроя", f"Не удалось сохранить раскрой в {SRC_DB}.RASKROI:\n{e}")
+        finally:
+            if conn:
+                if got_lock:
+                    try:
+                        with conn.cursor() as cur_u:
+                            cur_u.execute("SELECT RELEASE_LOCK('erp_raskroi_save_lock')")
+                    except Exception:
+                        pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass

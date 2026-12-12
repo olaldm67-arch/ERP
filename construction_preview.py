@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 14: construction_preview.py (v2.1)
+Модуль 14: construction_preview.py (v2.2)
 Векторный рендерер конструкций ПВХ на tk.Canvas напрямую из CCALC.BASE7 / BASE8 / BASE4 / BASE3 / BASE6.
   - Маленькие квадратные эскизы (compact=True): внешние габариты Ш и В, краткие коды заполнения,
-    профили (включая импосты) без подкрашивания (чистый белый), у вертикальных оконных петель
+    заливка рамы, створки и импоста бледным цветом по цвету профиля (BASE7.MATCOLOR / BASE4.COLOR),
+    как на больших чертежах (белый остаётся чистым #ffffff), у вертикальных оконных петель
     ширина уменьшена в 1.5 раза.
   - Большие чертежи (compact=False):
       * импосты не подкрашиваются отдельно от остальных профилей;
@@ -48,7 +49,7 @@ CYR_TO_LAT_FIRST = {
     'Ю': 'U', 'Я': 'Y',
 }
 
-# Бледные оттенки заливки профилей для больших чертежей (по BASE7.MATCOLOR / BASE4.COLOR)
+# Бледные оттенки заливки профилей (по BASE7.MATCOLOR / BASE4.COLOR)
 PROFILE_PALE_COLORS = [
     (re.compile(r'антрац|anthrac|7016|графит|graphit|7024|7021|мокрый\s*асф|базальт|7012'), '#cbd5e1'),
     (re.compile(r'черн|чёрн|black|9005|9004|9011|угольн'), '#bfc7d1'),
@@ -1246,8 +1247,6 @@ def draw_construction_on_canvas(canvas, data, compact=False):
             mname = clean_str(p.get("MATNAME")).lower()
             if target_ptype == 1 and "порог" in mname:
                 fill_col = "#94a3b8"
-            elif compact:
-                fill_col = "#ffffff"
             else:
                 fill_col = resolve_profile_pale_color(p.get("MATCOLOR"), kon_color_fallback)
 

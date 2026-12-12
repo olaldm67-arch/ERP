@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 4 (Точка входа): main_erp.py (Версия 7.3 — ветка debug/startup-logging)
+Модуль 4 (Точка входа): main_erp.py (Версия 7.4 — подключение «Сводная» + автообновление LIST11)
 Главное окно приложения с авторизацией пользователей, разграничением прав доступа
 (CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
 разделов и экраном «Выбор» с каскадной фильтрацией по заголовкам столбцов (как в Excel)
@@ -47,6 +47,7 @@ from auth_users import (
 )
 
 step("04. Importing migration_engine")
+import migration_engine
 from migration_engine import force_update_ship_date_and_zayavka
 
 step("05. Importing screen_raskroy")
@@ -72,6 +73,9 @@ from screen_workshop import WorkshopFrame
 
 step("12. Importing construction_preview")
 from construction_preview import OrderConstructionsPopup
+
+step("12a. Importing screen_svodnaya")
+from screen_svodnaya import SvodnayaFrame
 
 step("13. All top-level imports succeeded")
 
@@ -100,9 +104,12 @@ class WindowProductionERP(tk.Tk):
         "О программе"
     ]
 
+    AUTO_SYNC_LIST11_MS = 20 * 60 * 1000  # фоновое обновление LIST11 каждые 20 минут
+
     ACTIVE_SECTIONS = {
         "Выбор",
         "Добавление данных",
+        "Сводная",
         "Раскрой",
         "Раскрой стекла",
         "Задания в цех",
@@ -210,9 +217,11 @@ class WindowProductionERP(tk.Tk):
         self._apply_user_permissions(switch_to_default=True)
 
         step("24. deiconify() — showing main window")
+        self._auto_sync_running = False
         self._startup_ok = True
         self.deiconify()
         self.after(150, self.load_orders_data)
+        self._schedule_list11_auto_sync()
         step("25. WindowProductionERP.__init__ finished")
 
     def _setup_styles(self):
@@ -365,7 +374,8 @@ class WindowProductionERP(tk.Tk):
         except Exception:
             pass
 
-    def switch_screen(self, section_name, open_saved_raskroi_num=None):
+    def switch_screen(self, section_name, open_saved_raskroi_num=None,
+                      forced_raskroi_num=None, select_svod_num=None):
         if self.current_user and not self.current_user.can_access(section_name):
             messagebox.showwarning(
                 "Доступ ограничен",
@@ -393,11 +403,22 @@ class WindowProductionERP(tk.Tk):
             f.pack_forget()
         self.screens[section_name].pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
-        if section_name == "Раскрой":
+        if section_name == "Сводная":
+            self.svodnaya_screen.on_activate(
+                select_svod_num=select_svod_num,
+                preselect_zaknums=self.selected_zaknums_for_cut,
+            )
+        elif section_name == "Раскрой":
             if open_saved_raskroi_num is not None:
                 self.raskroy_screen.load_saved_raskroi_by_num(open_saved_raskroi_num)
             else:
-                self.raskroy_screen.load_and_calculate_for_orders(self.selected_zaknums_for_cut)
+                try:
+                    self.raskroy_screen.load_and_calculate_for_orders(
+                        self.selected_zaknums_for_cut,
+                        forced_raskroi_num=forced_raskroi_num,
+                    )
+                except TypeError:
+                    self.raskroy_screen.load_and_calculate_for_orders(self.selected_zaknums_for_cut)
         elif section_name == "Раскрой стекла":
             sel_rnum = open_saved_raskroi_num
             if sel_rnum is None and self.selected_zaknums_for_cut:
@@ -431,6 +452,78 @@ class WindowProductionERP(tk.Tk):
         if self._is_read_only() and section_name != "Выбор":
             apply_readonly_mode(self.screens[section_name], True)
 
+    def _on_open_raskroy_from_svod(self, svod_num, zaknums):
+        """Открывает Раскрой для выбранной сводной (номер раскроя = номер сводной)."""
+        self.selected_zaknums_for_cut = list(zaknums)
+        self.lbl_nav_status.configure(text=f"Выбрано заказов: {len(self.selected_zaknums_for_cut)}")
+
+        has_saved = False
+        conn = None
+        try:
+            conn = connect_db(SRC_DB)
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT 1 FROM `{SRC_DB}`.`RASKROI` WHERE `RASKROI_NUM` = %s LIMIT 1",
+                    (int(svod_num),),
+                )
+                has_saved = bool(cur.fetchone())
+        except Exception:
+            has_saved = False
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        if has_saved:
+            self.switch_screen("Раскрой", open_saved_raskroi_num=int(svod_num))
+        else:
+            self.switch_screen("Раскрой", forced_raskroi_num=int(svod_num))
+
+    def _get_list11_sync_fn(self):
+        return (
+            getattr(migration_engine, "sync_list11_from_2010", None)
+            or getattr(migration_engine, "sync_list11_from_2010_mdb", None)
+            or force_update_ship_date_and_zayavka
+        )
+
+    def _schedule_list11_auto_sync(self):
+        self.after(self.AUTO_SYNC_LIST11_MS, self._run_background_list11_sync)
+
+    def _run_background_list11_sync(self):
+        if not self.winfo_exists():
+            return
+        if self._is_read_only() or self._auto_sync_running:
+            self._schedule_list11_auto_sync()
+            return
+        self._auto_sync_running = True
+        sync_fn = self._get_list11_sync_fn()
+
+        def _worker():
+            err = None
+            res = None
+            try:
+                try:
+                    res = sync_fn(silent=True)
+                except TypeError:
+                    res = sync_fn()
+            except Exception as exc:
+                err = exc
+            self.after(0, lambda r=res, e=err: self._on_background_list11_done(r, e))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_background_list11_done(self, res, err):
+        self._auto_sync_running = False
+        if not self.winfo_exists():
+            return
+        if err is None:
+            self.load_orders_data()
+            if self._active_section == "Сводная":
+                self.svodnaya_screen.refresh_all()
+        self._schedule_list11_auto_sync()
+
     def _build_screens_container(self):
         self.container = ttk.Frame(self)
         self.container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -441,6 +534,14 @@ class WindowProductionERP(tk.Tk):
         self.migration_screen = MigrationFrame(
             self.container,
             on_back_to_vybor=lambda: self.switch_screen("Выбор")
+        )
+
+        step("22a1. Init SvodnayaFrame")
+        self.svodnaya_screen = SvodnayaFrame(
+            self.container,
+            on_back_to_vybor=lambda: self.switch_screen("Выбор"),
+            on_svod_changed=self.load_orders_data,
+            on_open_raskroy=self._on_open_raskroy_from_svod,
         )
 
         step("22b. Init RaskroyFrame")
@@ -484,6 +585,7 @@ class WindowProductionERP(tk.Tk):
         self.screens = {
             "Выбор": self.vybor_screen,
             "Добавление данных": self.migration_screen,
+            "Сводная": self.svodnaya_screen,
             "Раскрой": self.raskroy_screen,
             "Раскрой стекла": self.glass_raskroy_screen,
             "Задания в цех": self.shop_tasks_screen,
@@ -1424,6 +1526,7 @@ class WindowProductionERP(tk.Tk):
                         SELECT
                             ZAKNUM,
                             SUM(COALESCE(KOLVO, 0))      AS KONSTR_SUM,
+                            SUM(COALESCE(PLMKV, 0))      AS PLMKV_SUM,
                             SUM(COALESCE(VES, 0))        AS VES_SUM,
                             SUM(COALESCE(PLMKVSTEKL, 0)) AS PL_SP_SUM
                         FROM `{SRC_DB}`.`BASE4`
@@ -1507,134 +1610,150 @@ class WindowProductionERP(tk.Tk):
                 except Exception:
                     pass
 
+                list11_by_zak = {}
+                c11_ship = c11_date = None
                 if rows11:
                     c11 = list(rows11[0].keys())
                     col11_zak = self._find_column(c11, ['Заказчи', 'Заказчик', 'Заказ', 'ZAKNUM'], ['заказ', 'zak']) or c11[0]
                     c11_ship = self._find_column(c11, ['Дата отгрузки', 'дата отгрузки', 'Отгрузка'], ['отгруз', 'ship'])
                     c11_date = self._find_column(c11, ['дата заявки', 'Дата заявки', 'Дата'], ['дата заяв', 'дата'])
-
-                    seen_zaks = set()
                     for r11 in rows11:
-                        zk = clean_str(r11.get(col11_zak))
-                        if not zk or zk in seen_zaks:
+                        zk11 = clean_str(r11.get(col11_zak))
+                        if zk11 and zk11 not in list11_by_zak:
+                            list11_by_zak[zk11] = r11
+
+                c1_date = c1_ship = None
+                if rows1:
+                    c1_keys = list(rows1[0].keys())
+                    c1_date = self._find_column(c1_keys, ['Дата заявки', 'дата заявки', 'Дата'], ['дата заяв'])
+                    c1_ship = self._find_column(c1_keys, ['Дата отгрузки', 'дата отгрузки'], ['отгруз'])
+
+                all_zaks = list(dict.fromkeys(list(list1_by_zak.keys()) + list(list11_by_zak.keys())))
+                for zk in all_zaks:
+                    r1 = list1_by_zak.get(zk, {})
+                    r11 = list11_by_zak.get(zk, {})
+                    b1 = base1_by_zak.get(zk, {})
+                    b4 = base4_by_zak.get(zk, {})
+                    sp1, sp2 = sp_by_zak.get(zk, [0, 0])
+
+                    d_ship = (parse_db_date(r11.get(c11_ship)) if (r11 and c11_ship) else None) or (
+                        parse_db_date(r1.get(c1_ship)) if (r1 and c1_ship) else None
+                    )
+                    d_zay = (parse_db_date(r1.get(c1_date)) if (r1 and c1_date) else None) or (
+                        parse_db_date(r11.get(c11_date)) if (r11 and c11_date) else None
+                    )
+
+                    # Отсекаем старые заказы (<= MIN_SHIP_DATE), но заказы с пустой датой отгрузки оставляем
+                    if d_ship is not None:
+                        if d_ship <= MIN_SHIP_DATE:
+                            continue
+                    elif d_zay is not None:
+                        if d_zay <= MIN_SHIP_DATE:
                             continue
 
-                        r1 = list1_by_zak.get(zk, {})
-                        b1 = base1_by_zak.get(zk, {})
-                        b4 = base4_by_zak.get(zk, {})
-                        sp1, sp2 = sp_by_zak.get(zk, [0, 0])
+                    proizvod_str = clean_str(r11.get('Проф')) or clean_str(r1.get('Проф'))
+                    if proizvod_str.lower() in ('ав', 'алюминий'):
+                        continue
 
-                        d_ship = parse_db_date(r11.get(c11_ship)) if c11_ship else None
-                        d_zay = (parse_db_date(r11.get(c11_date)) if c11_date else None) or parse_db_date(r1.get('дата заявки'))
+                    zay_val = clean_str(r1.get(self.list1_zay_col))
+                    if zay_val.endswith('.0'):
+                        zay_val = zay_val[:-2]
 
-                        # Отсекаем старые заказы (<= MIN_SHIP_DATE), но заказы с пустой датой отгрузки оставляем
-                        if d_ship is not None:
-                            if d_ship <= MIN_SHIP_DATE:
-                                continue
-                        elif d_zay is not None:
-                            if d_zay <= MIN_SHIP_DATE:
-                                continue
+                    raskroi_raw = r1.get('RASKROI_NUM')
+                    raskroi_str = clean_str(raskroi_raw)
+                    if raskroi_str.endswith('.0'):
+                        raskroi_str = raskroi_str[:-2]
+                    if raskroi_str == "0":
+                        raskroi_str = ""
 
-                        seen_zaks.add(zk)
+                    konstr_raw = b4.get('KONSTR_SUM')
+                    if konstr_raw is None or float(konstr_raw or 0) == 0:
+                        konstr_raw = r11.get('Кол-во') if r11.get('Кол-во') is not None else r1.get('Кол-во')
+                    try:
+                        konstr_val = int(round(float(str(konstr_raw or 0).replace(',', '.'))))
+                    except ValueError:
+                        konstr_val = 0
+                    konstr_str = str(konstr_val) if konstr_val > 0 else ""
 
-                        proizvod_str = clean_str(r11.get('Проф')) or clean_str(r1.get('Проф'))
-                        if proizvod_str.lower() in ('ав', 'алюминий'):
-                            continue
+                    izdel_val = izdel_by_zak.get(zk, 0)
+                    if izdel_val <= 0:
+                        izdel_val = konstr_val
+                    izdel_str = str(izdel_val) if izdel_val > 0 else ""
 
-                        zay_val = clean_str(r1.get(self.list1_zay_col))
-
-                        raskroi_raw = r1.get('RASKROI_NUM')
-                        raskroi_str = clean_str(raskroi_raw)
-                        if raskroi_str.endswith('.0'):
-                            raskroi_str = raskroi_str[:-2]
-                        if raskroi_str == "0":
-                            raskroi_str = ""
-
-                        konstr_raw = b4.get('KONSTR_SUM')
-                        if konstr_raw is None or float(konstr_raw or 0) == 0:
-                            konstr_raw = r11.get('Кол-во') if r11.get('Кол-во') is not None else r1.get('Кол-во')
+                    plosh_raw = r11.get('мкв') if r11.get('мкв') is not None else r1.get('мкв')
+                    if plosh_raw is None or str(plosh_raw).strip() in ('', '0', '0.0'):
+                        plosh_raw = b4.get('PLMKV_SUM')
+                    plosh_str = clean_str(plosh_raw)
+                    if plosh_str:
                         try:
-                            konstr_val = int(round(float(str(konstr_raw or 0).replace(',', '.'))))
+                            pl_f = float(plosh_str.replace(',', '.'))
+                            plosh_str = f"{pl_f:.2f}" if pl_f > 0 else ""
                         except ValueError:
-                            konstr_val = 0
-                        konstr_str = str(konstr_val) if konstr_val > 0 else ""
+                            pass
 
-                        izdel_val = izdel_by_zak.get(zk, 0)
-                        if izdel_val <= 0:
-                            izdel_val = konstr_val
-                        izdel_str = str(izdel_val) if izdel_val > 0 else ""
+                    ves_val = float(b4.get('VES_SUM') or 0.0)
+                    ves_str = f"{ves_val:.1f}" if ves_val > 0 else ""
 
-                        plosh_raw = r11.get('мкв') if r11.get('мкв') is not None else r1.get('мкв')
-                        plosh_str = clean_str(plosh_raw)
-                        if plosh_str:
-                            try:
-                                plosh_str = f"{float(plosh_str.replace(',', '.')):.2f}"
-                            except ValueError:
-                                pass
+                    pl_sp_val = float(b4.get('PL_SP_SUM') or 0.0)
+                    pl_sp_str = f"{pl_sp_val:.2f}" if pl_sp_val > 0 else ""
 
-                        ves_val = float(b4.get('VES_SUM') or 0.0)
-                        ves_str = f"{ves_val:.1f}" if ves_val > 0 else ""
+                    sp1_str = str(sp1) if sp1 > 0 else ""
+                    sp2_str = str(sp2) if sp2 > 0 else ""
 
-                        pl_sp_val = float(b4.get('PL_SP_SUM') or 0.0)
-                        pl_sp_str = f"{pl_sp_val:.2f}" if pl_sp_val > 0 else ""
+                    seriya_str = clean_str(r11.get('SERIES')) or clean_str(b1.get('SERIES'))
+                    color_str  = clean_str(r11.get('COLORNAME')) or clean_str(b1.get('COLORNAME'))
 
-                        sp1_str = str(sp1) if sp1 > 0 else ""
-                        sp2_str = str(sp2) if sp2 > 0 else ""
+                    has_arka = is_non_zero_flag(r11.get('KONISARKA')) or is_non_zero_flag(b1.get('KONISARKA'))
+                    has_nepr = is_non_zero_flag(r11.get('KONISNOSQ')) or is_non_zero_flag(b1.get('KONISNOSQ'))
+                    has_dver = is_non_zero_flag(r11.get('KONISDOOR')) or is_non_zero_flag(b1.get('KONISDOOR'))
+                    has_plen = is_non_zero_flag(r11.get('KONISPLENK')) or is_non_zero_flag(b1.get('KONISPLENK'))
+                    has_shtu = is_non_zero_flag(r11.get('KONHASSTLP')) or is_non_zero_flag(b1.get('KONHASSTLP'))
 
-                        seriya_str = clean_str(r11.get('SERIES')) or clean_str(b1.get('SERIES'))
-                        color_str  = clean_str(r11.get('COLORNAME')) or clean_str(b1.get('COLORNAME'))
+                    prim_str   = clean_str(r11.get('комент')) or clean_str(r1.get('комент'))
+                    adress_str = clean_str(r11.get('ADRESS')) or clean_str(b1.get('ADRESS'))
 
-                        has_arka = is_non_zero_flag(r11.get('KONISARKA')) or is_non_zero_flag(b1.get('KONISARKA'))
-                        has_nepr = is_non_zero_flag(r11.get('KONISNOSQ')) or is_non_zero_flag(b1.get('KONISNOSQ'))
-                        has_dver = is_non_zero_flag(r11.get('KONISDOOR')) or is_non_zero_flag(b1.get('KONISDOOR'))
-                        has_plen = is_non_zero_flag(r11.get('KONISPLENK')) or is_non_zero_flag(b1.get('KONISPLENK'))
-                        has_shtu = is_non_zero_flag(r11.get('KONHASSTLP')) or is_non_zero_flag(b1.get('KONHASSTLP'))
+                    s_checked = is_non_zero_flag(r1.get('списан'))
+                    s4_done = is_non_zero_flag(r1.get('stage_4')) or bool(raskroi_str)
+                    stages = (
+                        s_checked,
+                        is_non_zero_flag(r1.get('stage_1')),
+                        is_non_zero_flag(r1.get('stage_2')),
+                        is_non_zero_flag(r1.get('stage_3')),
+                        s4_done,
+                        is_non_zero_flag(r1.get('stage_5')),
+                    )
 
-                        prim_str   = clean_str(r11.get('комент')) or clean_str(r1.get('комент'))
-                        adress_str = clean_str(r11.get('ADRESS')) or clean_str(b1.get('ADRESS'))
-
-                        s_checked = is_non_zero_flag(r1.get('списан'))
-                        s4_done = is_non_zero_flag(r1.get('stage_4')) or bool(raskroi_str)
-                        stages = (
-                            s_checked,
-                            is_non_zero_flag(r1.get('stage_1')),
-                            is_non_zero_flag(r1.get('stage_2')),
-                            is_non_zero_flag(r1.get('stage_3')),
-                            s4_done,
-                            is_non_zero_flag(r1.get('stage_5')),
-                        )
-
-                        order_dict = {
-                            'zaknum': zk,
-                            'stages': stages,
-                            'status_score': sum(1 for s in stages if s),
-                            'date_zay_obj': d_zay,
-                            'date_ship_obj': d_ship,
-                            'date_zay': format_date_obj(d_zay),
-                            'date_ship': format_date_obj(d_ship),
-                            'zayavka': zay_val,
-                            'raskroi_num': raskroi_str,
-                            'konstr': konstr_str,
-                            'izdel': izdel_str,
-                            'plosh': plosh_str,
-                            'ves': ves_str,
-                            'sp_1k': sp1_str,
-                            'sp_2k': sp2_str,
-                            'shpros': "⬜" if (zk in shpros_zaks) else "",
-                            'plosh_sp': pl_sp_str,
-                            'proizvod': proizvod_str,
-                            'seriya': seriya_str,
-                            'color': color_str,
-                            'arka': "🟨" if has_arka else "",
-                            'nepryamoe': "🟨" if has_nepr else "",
-                            'dver': "🟨" if has_dver else "",
-                            'plenka': "🟨" if has_plen else "",
-                            'shtulp': "🟨" if has_shtu else "",
-                            'prim': prim_str,
-                            'adress': adress_str,
-                        }
-                        self.all_orders.append(order_dict)
-                        self.order_by_zaknum[zk] = order_dict
+                    order_dict = {
+                        'zaknum': zk,
+                        'stages': stages,
+                        'status_score': sum(1 for s in stages if s),
+                        'date_zay_obj': d_zay,
+                        'date_ship_obj': d_ship,
+                        'date_zay': format_date_obj(d_zay),
+                        'date_ship': format_date_obj(d_ship),
+                        'zayavka': zay_val,
+                        'raskroi_num': raskroi_str,
+                        'konstr': konstr_str,
+                        'izdel': izdel_str,
+                        'plosh': plosh_str,
+                        'ves': ves_str,
+                        'sp_1k': sp1_str,
+                        'sp_2k': sp2_str,
+                        'shpros': "⬜" if (zk in shpros_zaks) else "",
+                        'plosh_sp': pl_sp_str,
+                        'proizvod': proizvod_str,
+                        'seriya': seriya_str,
+                        'color': color_str,
+                        'arka': "🟨" if has_arka else "",
+                        'nepryamoe': "🟨" if has_nepr else "",
+                        'dver': "🟨" if has_dver else "",
+                        'plenka': "🟨" if has_plen else "",
+                        'shtulp': "🟨" if has_shtu else "",
+                        'prim': prim_str,
+                        'adress': adress_str,
+                    }
+                    self.all_orders.append(order_dict)
+                    self.order_by_zaknum[zk] = order_dict
 
             step(f"26a. load_orders_data(): loaded {len(self.all_orders)} orders, refreshing tree")
             self.refresh_orders_tree()
@@ -1649,26 +1768,26 @@ class WindowProductionERP(tk.Tk):
                 except Exception:
                     pass
 
-    # ================== ВРЕМЕННОЕ ОБНОВЛЕНИЕ ИЗ ACCESS ==================
+    # ================== ОБНОВЛЕНИЕ ОТГРУЗОК ИЗ ACCESS (2010.mdb -> LIST11) ==================
     def _on_refresh_from_access(self):
         if self._is_read_only():
             return
         if not messagebox.askyesno(
-            "Обновление из ACCESS",
-            "Полностью обновить в БД:\n"
-            "• «Дата отгрузки» из 2010.mdb (Лист1)\n"
-            "• «Заявка» из СПИСАНИЕ 2007.mdb (Лист1)?",
+            "Обновление LIST11 из 2010.mdb",
+            "Обновить таблицу отгрузок LIST11 (даты отгрузки и номера машин) напрямую из 2010.mdb [Лист1]?\n"
+            "(Заявки, статусы и номера раскроя в LIST1 не изменяются.)",
             parent=self,
         ):
             return
 
         self.btn_refresh_access.configure(state=tk.DISABLED, text="⏳ Обновление...")
-        self.lbl_vybor_status.configure(text="Чтение 2010.mdb и СПИСАНИЕ 2007.mdb...")
+        self.lbl_vybor_status.configure(text="Чтение 2010.mdb [Лист1] → CCALC.LIST11...")
+        sync_fn = self._get_list11_sync_fn()
 
         def _worker():
             try:
-                stats = force_update_ship_date_and_zayavka()
-                self.after(0, lambda: self._on_refresh_from_access_done(stats, None))
+                stats = sync_fn()
+                self.after(0, lambda s=stats: self._on_refresh_from_access_done(s, None))
             except Exception as exc:
                 self.after(0, lambda e=exc: self._on_refresh_from_access_done(None, e))
 
@@ -1683,16 +1802,20 @@ class WindowProductionERP(tk.Tk):
                 text="📥 Обновить из ACCESS",
             )
         if error:
-            self.lbl_vybor_status.configure(text="Ошибка обновления из ACCESS")
-            messagebox.showerror("Ошибка обновления из ACCESS", str(error), parent=self)
+            self.lbl_vybor_status.configure(text="Ошибка обновления LIST11 из 2010.mdb")
+            messagebox.showerror("Ошибка обновления LIST11", str(error), parent=self)
             return
 
         self.load_orders_data()
+        if self._active_section == "Сводная":
+            self.svodnaya_screen.refresh_all()
+        rows_l11 = stats.get('list11_rows', stats.get('ship_date', 0)) if isinstance(stats, dict) else stats
+        upd_l1 = stats.get('list1_updated', 0) if isinstance(stats, dict) else 0
         messagebox.showinfo(
-            "Обновление из ACCESS завершено",
-            f"Обработано записей:\n"
-            f"• Дата отгрузки (2010.mdb): {stats['ship_date']}\n"
-            f"• Заявка (СПИСАНИЕ 2007.mdb): {stats['zayavka']}",
+            "Обновление LIST11 завершено",
+            f"Отгрузки обновлены из 2010.mdb [Лист1]:\n"
+            f"• Строк загружено в LIST11: {rows_l11}\n"
+            f"• Обновлено отгрузок в LIST1: {upd_l1}",
             parent=self,
         )
 
@@ -2089,17 +2212,40 @@ class WindowProductionERP(tk.Tk):
         if not clean_zaks:
             return
 
+        raw_str = str(new_zayavka or "").strip()
+        if raw_str == "":
+            db_val = None
+            disp_val = ""
+            reset_stage1 = True
+        elif raw_str.isdigit():
+            db_val = int(raw_str)
+            disp_val = str(db_val)
+            reset_stage1 = db_val in (0, 999)
+        else:
+            messagebox.showwarning(
+                "Некорректный номер заявки",
+                f"Поле «Заявка» должно быть целым числом (0 — просчёт/снят, 999 — не распределён, либо номер сводной).\nПолучено: «{raw_str}»"
+            )
+            return
+
         conn = None
         try:
             conn = connect_db(SRC_DB)
             with conn.cursor() as cur:
                 self._ensure_list1_rows(cur, clean_zaks)
                 ph = ", ".join(["%s"] * len(clean_zaks))
-                cur.execute(
-                    f"UPDATE `{SRC_DB}`.`LIST1` SET `{self.list1_zay_col}` = %s "
-                    f"WHERE `{self.list1_zak_col}` IN ({ph})",
-                    tuple([new_zayavka] + clean_zaks)
-                )
+                if reset_stage1:
+                    cur.execute(
+                        f"UPDATE `{SRC_DB}`.`LIST1` SET `{self.list1_zay_col}` = %s, `stage_1` = 0 "
+                        f"WHERE `{self.list1_zak_col}` IN ({ph})",
+                        tuple([db_val] + clean_zaks)
+                    )
+                else:
+                    cur.execute(
+                        f"UPDATE `{SRC_DB}`.`LIST1` SET `{self.list1_zay_col}` = %s "
+                        f"WHERE `{self.list1_zak_col}` IN ({ph})",
+                        tuple([db_val] + clean_zaks)
+                    )
                 conn.commit()
         except Exception as e:
             if conn:
@@ -2107,7 +2253,7 @@ class WindowProductionERP(tk.Tk):
                     conn.rollback()
                 except Exception:
                     pass
-            messagebox.showerror("Ошибка записи в LIST1", f"Не удалось сохранить заявку «{new_zayavka}» в БД:\n{e}")
+            messagebox.showerror("Ошибка записи в LIST1", f"Не удалось сохранить заявку «{disp_val}» в БД:\n{e}")
             return
         finally:
             if conn:
@@ -2117,16 +2263,25 @@ class WindowProductionERP(tk.Tk):
                     pass
 
         for zk in clean_zaks:
-            if zk in self.order_by_zaknum:
-                self.order_by_zaknum[zk]['zayavka'] = new_zayavka
+            order = self.order_by_zaknum.get(zk)
+            if order:
+                order['zayavka'] = disp_val
+                if reset_stage1:
+                    stages = list(order['stages'])
+                    stages[1] = False
+                    order['stages'] = tuple(stages)
+                    order['status_score'] = sum(1 for x in stages if x)
             iid = f"zak_{zk}"
             if self.tree_orders.exists(iid):
                 vals = list(self.tree_orders.item(iid, "values"))
-                vals[3] = new_zayavka
-                self.tree_orders.item(iid, values=vals)
+                vals[3] = disp_val
+                if order and reset_stage1:
+                    self.tree_orders.item(iid, image=self.status_icons.get_icon(order['stages']), values=vals)
+                else:
+                    self.tree_orders.item(iid, values=vals)
 
         self.lbl_vybor_status.configure(
-            text=f"✅ Заявка «{new_zayavka}» сохранена в LIST1 для заказов: {', '.join(clean_zaks[:5])}"
+            text=f"✅ Заявка «{disp_val}» сохранена в LIST1 для заказов: {', '.join(clean_zaks[:5])}"
         )
 
 
