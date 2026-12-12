@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 22: screen_svodnaya.py (v1.0)
+Модуль 22: screen_svodnaya.py (v1.1 — многопользовательский режим)
 Экран раздела «Сводная»:
   - Вкладка «Очередь (999)»: нераспределённые заказы (заявка=999), фильтры (проверенные, дата отгрузки,
     машина, поиск), мультивыделение, кнопка «Сформировать сводную №...», перевод в 0 (просчёт/снят),
     просмотр эскизов по ПКМ.
-  - Вкладка «Состав сводной»: заказы выбранной сводной, возврат заказа в 999 / перевод в 0, переход в Раскрой.
+  - Обработка конфликтов (SvodConflictError): если другой ПК уже забрал часть заказов из очереди 999,
+    выводится подробный список конфликтов с предложением оформить сводную по оставшимся свободным заказам.
+  - Автоматическое тихое обновление (`refresh_if_idle`) при изменениях с других компьютеров.
   - 6 вкладок ведомостей: «Длинномер», «Штучка», «Пакетики», «Москитные сетки»,
-    «Дверные петли», «Штапик» с печатью A4 (ч/б PDF), сохранением PDF и экспортом всей сводной в Excel.
-  - Кнопка «Пакетики (NOM.PACET)» — встроенный редактор флага PACET в CCALC.NOM.
-  - Кнопка «Обновить LIST11 (2010.mdb)» — обновление LIST11 напрямую из 2010.mdb [Лист1].
+    «Дверные петли», «Штапик» с печатью A4 (ч/б PDF), сохранением PDF и экспортом в Excel.
 """
 
 import tempfile
@@ -25,6 +25,7 @@ import migration_engine
 from svod_engine import (
     UNASSIGNED_ZAYAVKA,
     CANCELLED_ZAYAVKA,
+    SvodConflictError,
     ensure_svod_schema,
     get_next_svod_num,
     fetch_saved_svods_summary,
@@ -219,6 +220,7 @@ class SvodnayaFrame(ttk.Frame):
         self.current_svod_num = None
         self.current_bundle = None
         self._preview_popup = None
+        self._pacet_dlg = None
         self._busy_sync = False
 
         self._build_ui()
@@ -229,7 +231,7 @@ class SvodnayaFrame(ttk.Frame):
         top1.pack(side=tk.TOP, fill=tk.X)
 
         if self.on_back_to_vybor:
-            ttk.Button(top1, text="← К Выбору заказов", command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 8))
+            ttk.Button(top1, text="← К Заказам", command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 8))
 
         ttk.Label(top1, text="Сводная №:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
         self.var_svod_choice = tk.StringVar()
@@ -295,7 +297,6 @@ class SvodnayaFrame(ttk.Frame):
         )
         self.lbl_status.pack(side=tk.BOTTOM, fill=tk.X)
 
-    # ---------- ВСПОМОГАТЕЛЬНЫЙ ПОСТРОИТЕЛЬ ТАБЛИЦЫ ----------
     @staticmethod
     def _make_tree(parent, cols_spec, selectmode="extended"):
         frame = ttk.Frame(parent)
@@ -316,7 +317,6 @@ class SvodnayaFrame(ttk.Frame):
         tree.tag_configure("warn", background="#fef3c7")
         return tree
 
-    # ---------- ВКЛАДКА 0: ОЧЕРЕДЬ (999) ----------
     def _build_tab_queue(self):
         tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(tab, text=" 📋 Очередь (999) ")
@@ -371,7 +371,6 @@ class SvodnayaFrame(ttk.Frame):
         self.lbl_queue_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_queue_footer.pack(side=tk.BOTTOM, fill=tk.X)
 
-    # ---------- ВКЛАДКА 1: СОСТАВ СВОДНОЙ ----------
     def _build_tab_svod_orders(self):
         tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(tab, text=" 📦 Состав сводной ")
@@ -395,7 +394,6 @@ class SvodnayaFrame(ttk.Frame):
         self.lbl_svod_orders_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_svod_orders_footer.pack(side=tk.BOTTOM, fill=tk.X)
 
-    # ---------- ВКЛАДКА 2: ДЛИННОМЕР ----------
     def _build_tab_dlinnomer(self):
         tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(tab, text=" 📏 Длинномер ")
@@ -411,7 +409,6 @@ class SvodnayaFrame(ttk.Frame):
         self.lbl_dlin_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_dlin_footer.pack(side=tk.BOTTOM, fill=tk.X)
 
-    # ---------- ВКЛАДКА 3: ШТУЧКА ----------
     def _build_tab_shtuchka(self):
         tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(tab, text=" 🔩 Штучка ")
@@ -428,7 +425,6 @@ class SvodnayaFrame(ttk.Frame):
         self.lbl_sht_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_sht_footer.pack(side=tk.BOTTOM, fill=tk.X)
 
-    # ---------- ВКЛАДКА 4: ПАКЕТИКИ ----------
     def _build_tab_packets(self):
         tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(tab, text=" 🛍 Пакетики ")
@@ -445,7 +441,6 @@ class SvodnayaFrame(ttk.Frame):
         self.lbl_packets_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_packets_footer.pack(side=tk.BOTTOM, fill=tk.X)
 
-    # ---------- ВКЛАДКА 5: МОСКИТНЫЕ СЕТКИ ----------
     def _build_tab_moskitki(self):
         tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(tab, text=" 🦟 Москитные сетки ")
@@ -466,7 +461,6 @@ class SvodnayaFrame(ttk.Frame):
         self.lbl_ms_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_ms_footer.pack(side=tk.BOTTOM, fill=tk.X)
 
-    # ---------- ВКЛАДКА 6: ДВЕРНЫЕ ПЕТЛИ ----------
     def _build_tab_petli(self):
         tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(tab, text=" 🚪 Дверные петли ")
@@ -482,7 +476,6 @@ class SvodnayaFrame(ttk.Frame):
         self.lbl_petli_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_petli_footer.pack(side=tk.BOTTOM, fill=tk.X)
 
-    # ---------- ВКЛАДКА 7: ШТАПИК ----------
     def _build_tab_shtapik(self):
         tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(tab, text=" 📐 Штапик ")
@@ -517,7 +510,30 @@ class SvodnayaFrame(ttk.Frame):
                 self.tree_queue.see(iids[0])
                 self._update_queue_footer()
 
-    def refresh_all(self, select_svod_num=None):
+    def refresh_if_idle(self, remote_notice: str = ""):
+        """Тихое обновление от шины sync_bus с сохранением выделения в очереди."""
+        if self._busy_sync:
+            return
+        if self._pacet_dlg is not None:
+            try:
+                if self._pacet_dlg.winfo_exists():
+                    return
+            except tk.TclError:
+                pass
+        prev_sel = list(self.tree_queue.selection())
+        prev_y = self.tree_queue.yview()[0]
+        self.refresh_all(select_svod_num=self.current_svod_num, silent_errors=True)
+        still_here = [z for z in prev_sel if self.tree_queue.exists(z)]
+        if still_here:
+            self.tree_queue.selection_set(still_here)
+        try:
+            self.tree_queue.yview_moveto(prev_y)
+        except Exception:
+            pass
+        if remote_notice:
+            self.lbl_status.configure(text=remote_notice)
+
+    def refresh_all(self, select_svod_num=None, silent_errors=False):
         target_num = select_svod_num if select_svod_num is not None else self.current_svod_num
         try:
             next_num = get_next_svod_num()
@@ -559,7 +575,8 @@ class SvodnayaFrame(ttk.Frame):
                 text=f"Очередь (999): {len(self.queue_orders)} зак.  |  Всего сводных: {len(self.saved_svods)}"
             )
         except Exception as e:
-            messagebox.showerror("Ошибка загрузки Сводной", str(e), parent=self)
+            if not silent_errors:
+                messagebox.showerror("Ошибка загрузки Сводной", str(e), parent=self)
 
     def _populate_queue_filter_lists(self):
         ships = sorted({o["date_ship"] for o in self.queue_orders if o.get("date_ship")})
@@ -674,7 +691,6 @@ class SvodnayaFrame(ttk.Frame):
         self.current_bundle = bundle
         self._clear_svod_tabs()
 
-        # 1. Состав сводной
         orders = bundle.get("orders") or []
         for idx, o in enumerate(orders):
             self.tree_svod_orders.insert(
@@ -694,7 +710,6 @@ class SvodnayaFrame(ttk.Frame):
             text=f"Сводная № {svod_num}: заказов {len(orders)}, конструкций {tot_k}, площадь {_fmt_num(tot_p, 2)} м²"
         )
 
-        # 2. Длинномер
         dlin = bundle.get("dlinnomer") or []
         for idx, r in enumerate(dlin):
             self.tree_dlin.insert(
@@ -711,7 +726,6 @@ class SvodnayaFrame(ttk.Frame):
             )
         self.lbl_dlin_footer.configure(text=f"Длинномер (м/п., м.кв.): {len(dlin)} поз.")
 
-        # 3. Штучка
         sht = bundle.get("shtuchka") or []
         for idx, r in enumerate(sht):
             self.tree_sht.insert(
@@ -729,7 +743,6 @@ class SvodnayaFrame(ttk.Frame):
             )
         self.lbl_sht_footer.configure(text=f"Штучка (склад штучных материалов): {len(sht)} поз.")
 
-        # 4. Пакетики
         pkts = bundle.get("packets") or []
         p_idx = 0
         for pkt in pkts:
@@ -749,7 +762,6 @@ class SvodnayaFrame(ttk.Frame):
             text=f"Пакетики (NOM.PACET = Да): заказов {len(pkts)}, позиций {p_idx}"
         )
 
-        # 5. Москитные сетки
         ms_list = bundle.get("moskitki") or []
         for idx, r in enumerate(ms_list):
             self.tree_ms.insert(
@@ -765,7 +777,6 @@ class SvodnayaFrame(ttk.Frame):
         tot_ms = sum(int(r.get("KOLVO") or 0) for r in ms_list)
         self.lbl_ms_footer.configure(text=f"Москитные сетки (BASE10): {len(ms_list)} строк, всего {tot_ms} шт.")
 
-        # 6. Дверные петли
         petli = bundle.get("petli") or []
         for idx, r in enumerate(petli):
             self.tree_petli.insert(
@@ -780,7 +791,6 @@ class SvodnayaFrame(ttk.Frame):
         tot_pet = sum(_to_float(r.get("KOLVO"), 0.0) for r in petli)
         self.lbl_petli_footer.configure(text=f"Дверные петли (правило ЗП): {len(petli)} строк, всего {_fmt_num(tot_pet, 0)} шт.")
 
-        # 7. Штапик
         shtap = bundle.get("shtapik") or []
         for idx, r in enumerate(shtap):
             self.tree_shtapik.insert(
@@ -820,8 +830,37 @@ class SvodnayaFrame(ttk.Frame):
         ):
             return
 
+        res = None
         try:
-            res = create_svodnaya(sel)
+            res = create_svodnaya(sel, require_unassigned=True)
+        except SvodConflictError as cerr:
+            self.refresh_all(select_svod_num=self.current_svod_num)
+            if self.on_svod_changed:
+                try:
+                    self.on_svod_changed()
+                except Exception:
+                    pass
+            if cerr.free_zaknums:
+                cont = messagebox.askyesno(
+                    "Конфликт: заказы уже изменены",
+                    f"{cerr}\n\n"
+                    f"Сформировать сводную только для оставшихся свободных заказов ({len(cerr.free_zaknums)} шт.)?",
+                    parent=self,
+                )
+                if not cont:
+                    return
+                try:
+                    res = create_svodnaya(cerr.free_zaknums, require_unassigned=True)
+                except Exception as e2:
+                    messagebox.showerror("Ошибка формирования сводной", str(e2), parent=self)
+                    return
+            else:
+                messagebox.showwarning(
+                    "Конфликт: заказы уже распределены",
+                    f"{cerr}\n\nСписок очереди обновлён.",
+                    parent=self,
+                )
+                return
         except Exception as e:
             messagebox.showerror("Ошибка формирования сводной", str(e), parent=self)
             return
@@ -918,8 +957,8 @@ class SvodnayaFrame(ttk.Frame):
         if self._busy_sync:
             return
         sync_fn = (
-            getattr(migration_engine, "sync_list11_from_2010_mdb", None)
-            or getattr(migration_engine, "sync_list11_from_2010", None)
+            getattr(migration_engine, "sync_list11_from_2010", None)
+            or getattr(migration_engine, "sync_list11_from_2010_mdb", None)
             or getattr(migration_engine, "force_update_ship_date_and_zayavka", None)
         )
         if sync_fn is None:
@@ -958,7 +997,7 @@ class SvodnayaFrame(ttk.Frame):
         self.lbl_status.configure(text=f"✅ LIST11 обновлён из 2010.mdb (строк: {rows_cnt})")
 
     def _open_pacet_editor(self):
-        PacetNomEditorDialog(
+        self._pacet_dlg = PacetNomEditorDialog(
             self,
             on_changed=lambda: self._load_svod_bundle(self.current_svod_num) if self.current_svod_num else None,
         )
@@ -971,7 +1010,6 @@ class SvodnayaFrame(ttk.Frame):
             zaks = [o["zaknum"] for o in self.current_bundle["orders"]]
             self.on_open_raskroy(self.current_svod_num, zaks)
 
-    # ---------- ПКМ: ПРЕДПРОСМОТР КОНСТРУКЦИЙ ----------
     def _open_preview(self, zaknum, order_info):
         if self._preview_popup is not None:
             try:
@@ -994,7 +1032,6 @@ class SvodnayaFrame(ttk.Frame):
             self._open_preview(iid, info)
             return "break"
 
-    # ---------- ПЕЧАТЬ PDF И ЭКСПОРТ В EXCEL ----------
     def _get_active_form_key(self):
         tab_idx = self.notebook.index(self.notebook.select())
         return self.TAB_TO_FORM_KEY.get(tab_idx)

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 4 (Точка входа): main_erp.py (Версия 7.5 — окно «Заказы», меню «Настройки», точность чисел)
+Модуль 4 (Точка входа): main_erp.py (Версия 7.7 — многопользовательский режим в стиле MS Access: автообновление + защита конфликтов)
 Главное окно приложения с авторизацией пользователей, разграничением прав доступа
 (CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
 разделов с меню «Настройки» и информационным экраном «Заказы» (точечная коррекция
@@ -17,7 +17,7 @@ import json
 import os
 import re
 import threading
-from datetime import date
+from datetime import date, datetime
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -49,6 +49,15 @@ from auth_users import (
     apply_readonly_mode,
 )
 
+step("03a. Importing sync_bus")
+import sync_bus
+from sync_bus import (
+    CLIENT_ID,
+    set_current_user_name,
+    bump_sync_state,
+    fetch_sync_state,
+)
+
 step("04. Importing migration_engine")
 import migration_engine
 from migration_engine import force_update_ship_date_and_zayavka
@@ -66,7 +75,7 @@ step("08. Importing screen_cnc")
 from screen_cnc import CNCFrame
 
 step("09. Importing screen_migration")
-from screen_migration import MigrationFrame
+from screen_migration import MigrationDialog
 
 step("10. Importing screen_about")
 from screen_about import AboutFrame
@@ -95,6 +104,7 @@ DEFAULT_APP_SETTINGS = {
     "filter_min_zay_enabled": False,
     "min_zay_date": format_date_obj(MIN_SHIP_DATE) or "01.08.2026",
     "auto_sync_list11_min": 20,
+    "sync_poll_sec": 12,
     "precision_plosh": 2,
     "precision_ves": 1,
     "precision_plosh_sp": 2,
@@ -122,6 +132,10 @@ def load_app_settings() -> dict:
         cfg["auto_sync_list11_min"] = max(0, min(180, int(cfg.get("auto_sync_list11_min", 20))))
     except (ValueError, TypeError):
         cfg["auto_sync_list11_min"] = 20
+    try:
+        cfg["sync_poll_sec"] = max(0, min(300, int(cfg.get("sync_poll_sec", 12))))
+    except (ValueError, TypeError):
+        cfg["sync_poll_sec"] = 12
 
     for pkey, pdef in (("precision_plosh", 2), ("precision_ves", 1), ("precision_plosh_sp", 2)):
         try:
@@ -156,7 +170,7 @@ class AppSettingsDialog(tk.Toplevel):
     def __init__(self, parent, current_settings: dict, on_apply, initial_tab: int = 0):
         super().__init__(parent)
         self.title("Настройки программы и среды")
-        self.geometry("540x430")
+        self.geometry("560x470")
         self.minsize(480, 380)
         self.transient(parent)
         self.grab_set()
@@ -225,13 +239,19 @@ class AppSettingsDialog(tk.Toplevel):
         self.w_min_zay, self._var_min_zay = self._make_date_field(row2, str(self.cur.get("min_zay_date") or ""))
         self.w_min_zay.pack(side=tk.RIGHT)
 
-        sync_box = ttk.LabelFrame(tab_env, text="Фоновое обновление отгрузок (LIST11 из 2010.mdb)", padding=(10, 8))
+        sync_box = ttk.LabelFrame(tab_env, text="Многопользовательская синхронизация и отгрузки", padding=(10, 8))
         sync_box.pack(side=tk.TOP, fill=tk.X)
         row_sync = ttk.Frame(sync_box)
-        row_sync.pack(fill=tk.X)
-        ttk.Label(row_sync, text="Интервал автообновления, минут (0 = отключить):").pack(side=tk.LEFT)
+        row_sync.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(row_sync, text="Автообновление LIST11 (2010.mdb), мин (0 = выкл):").pack(side=tk.LEFT)
         self.var_sync_min = tk.IntVar(value=int(self.cur.get("auto_sync_list11_min", 20)))
         ttk.Spinbox(row_sync, from_=0, to=180, increment=5, textvariable=self.var_sync_min, width=7).pack(side=tk.RIGHT)
+
+        row_poll = ttk.Frame(sync_box)
+        row_poll.pack(fill=tk.X)
+        ttk.Label(row_poll, text="Проверка изменений других ПК (MySQL), сек (0 = выкл):").pack(side=tk.LEFT)
+        self.var_poll_sec = tk.IntVar(value=int(self.cur.get("sync_poll_sec", 12)))
+        ttk.Spinbox(row_poll, from_=0, to=300, increment=2, textvariable=self.var_poll_sec, width=7).pack(side=tk.RIGHT)
 
         # --- ВКЛАДКА 2: ТОЧНОСТЬ ВЫВОДИМЫХ РЕЗУЛЬТАТОВ ---
         tab_prec = ttk.Frame(nb, padding=12)
@@ -307,6 +327,7 @@ class AppSettingsDialog(tk.Toplevel):
         self.var_zay_en.set(d["filter_min_zay_enabled"])
         self._set_date_widget(self.w_min_zay, self._var_min_zay, d["min_zay_date"])
         self.var_sync_min.set(d["auto_sync_list11_min"])
+        self.var_poll_sec.set(d["sync_poll_sec"])
         self.var_p_plosh.set(d["precision_plosh"])
         self.var_p_ves.set(d["precision_ves"])
         self.var_p_sp.set(d["precision_plosh_sp"])
@@ -326,6 +347,7 @@ class AppSettingsDialog(tk.Toplevel):
 
         try:
             sync_min = max(0, min(180, int(self.var_sync_min.get())))
+            poll_sec = max(0, min(300, int(self.var_poll_sec.get())))
             p_plosh = max(0, min(4, int(self.var_p_plosh.get())))
             p_ves = max(0, min(4, int(self.var_p_ves.get())))
             p_sp = max(0, min(4, int(self.var_p_sp.get())))
@@ -340,6 +362,7 @@ class AppSettingsDialog(tk.Toplevel):
             "filter_min_zay_enabled": bool(self.var_zay_en.get()),
             "min_zay_date": format_date_obj(d_zay) if d_zay else str(self.cur.get("min_zay_date") or "01.08.2026"),
             "auto_sync_list11_min": sync_min,
+            "sync_poll_sec": poll_sec,
             "precision_plosh": p_plosh,
             "precision_ves": p_ves,
             "precision_plosh_sp": p_sp,
@@ -364,7 +387,6 @@ class WindowProductionERP(tk.Tk):
 
     SECTIONS = [
         "Заказы",
-        "Добавление данных",
         "Сводная",
         "Наличие из 1С",
         "Выгрузка в 1С",
@@ -380,7 +402,6 @@ class WindowProductionERP(tk.Tk):
 
     ACTIVE_SECTIONS = {
         "Заказы",
-        "Добавление данных",
         "Сводная",
         "Раскрой",
         "Раскрой стекла",
@@ -445,12 +466,18 @@ class WindowProductionERP(tk.Tk):
         self._updating_selection = False
         self._inline_entry = None
         self._order_preview_popup = None
+        self._migration_dialog = None
         self.selected_zaknums_for_cut = []
         self._active_section = None
         self._auto_sync_after_id = None
+        self._poll_after_id = None
+        self._poll_running = False
+        self._last_sync_revs = {}
+        self._deferred_remote_notice = None
         self._summary_sync_pending = False
         self.app_settings = load_app_settings()
         self.AUTO_SYNC_LIST11_MS = int(self.app_settings.get("auto_sync_list11_min", 20)) * 60 * 1000
+        self.SYNC_POLL_MS = int(self.app_settings.get("sync_poll_sec", 12)) * 1000
 
         # 1. Инициализация таблицы пользователей и окно входа
         step("17. Calling ensure_users_table()")
@@ -497,6 +524,7 @@ class WindowProductionERP(tk.Tk):
         self.deiconify()
         self.after(150, self.load_orders_data)
         self._schedule_list11_auto_sync()
+        self._schedule_sync_poll(initial=True)
         step("25. WindowProductionERP.__init__ finished")
 
     def _setup_styles(self):
@@ -588,11 +616,15 @@ class WindowProductionERP(tk.Tk):
             )
         )
         sync_changed = old_cfg.get("auto_sync_list11_min") != new_cfg.get("auto_sync_list11_min")
+        poll_changed = old_cfg.get("sync_poll_sec") != new_cfg.get("sync_poll_sec")
 
         self.app_settings = dict(new_cfg)
         self.AUTO_SYNC_LIST11_MS = int(self.app_settings.get("auto_sync_list11_min", 20)) * 60 * 1000
+        self.SYNC_POLL_MS = int(self.app_settings.get("sync_poll_sec", 12)) * 1000
         if sync_changed:
             self._schedule_list11_auto_sync()
+        if poll_changed:
+            self._schedule_sync_poll()
 
         if date_changed:
             self.load_orders_data()
@@ -636,6 +668,7 @@ class WindowProductionERP(tk.Tk):
         if not user:
             return
 
+        set_current_user_name(user.username)
         role_tag = "Администратор" if user.is_admin else ("Только просмотр" if user.read_only else "Рабочий режим")
         env_tag = f"{config_db.APP_ENV}: {config_db.DB_HOST}"
         self.title(f"Управление производством окон ПВХ [{env_tag}] — {user.username} ({role_tag})")
@@ -653,6 +686,12 @@ class WindowProductionERP(tk.Tk):
         ro = self._is_read_only()
         if hasattr(self, "btn_refresh_access"):
             self.btn_refresh_access.configure(state=tk.DISABLED if ro else tk.NORMAL)
+        if hasattr(self, "btn_add_data"):
+            can_add = self._can_access_section("Добавление данных")
+            self.btn_add_data.pack_forget()
+            if can_add:
+                self.btn_add_data.pack(side=tk.RIGHT, padx=4)
+                self.btn_add_data.configure(state=tk.DISABLED if ro else tk.NORMAL)
 
         for sec_name, screen in self.screens.items():
             if sec_name != "Заказы":
@@ -835,15 +874,20 @@ class WindowProductionERP(tk.Tk):
             return
         self._auto_sync_running = True
         sync_fn = self._get_list11_sync_fn()
+        sync_min = int(self.app_settings.get("auto_sync_list11_min", 20))
+        fresh_guard = max(1, sync_min - 2) if sync_min > 2 else 1
 
         def _worker():
             err = None
             res = None
             try:
                 try:
-                    res = sync_fn(silent=True)
+                    res = sync_fn(silent=True, skip_if_fresh_minutes=fresh_guard)
                 except TypeError:
-                    res = sync_fn()
+                    try:
+                        res = sync_fn(silent=True)
+                    except TypeError:
+                        res = sync_fn()
             except Exception as exc:
                 err = exc
             self.after(0, lambda r=res, e=err: self._on_background_list11_done(r, e))
@@ -854,23 +898,110 @@ class WindowProductionERP(tk.Tk):
         self._auto_sync_running = False
         if not self.winfo_exists():
             return
-        if err is None:
-            self.load_orders_data()
+        skipped = isinstance(res, dict) and bool(res.get("skipped"))
+        if err is None and not skipped:
+            self.load_orders_data(preserve_view=True)
             if self._active_section == "Сводная":
-                self.svodnaya_screen.refresh_all()
+                self.svodnaya_screen.refresh_if_idle()
         self._schedule_list11_auto_sync()
+
+    # ================== МНОГОПОЛЬЗОВАТЕЛЬСКИЙ ОПРОС РЕВИЗИЙ (ERP_SYNC_STATE) ==================
+    def _schedule_sync_poll(self, initial: bool = False):
+        if getattr(self, "_poll_after_id", None) is not None:
+            try:
+                self.after_cancel(self._poll_after_id)
+            except Exception:
+                pass
+            self._poll_after_id = None
+        if self.SYNC_POLL_MS and self.SYNC_POLL_MS > 0:
+            delay = 2500 if initial else self.SYNC_POLL_MS
+            self._poll_after_id = self.after(delay, self._run_sync_poll)
+
+    def _run_sync_poll(self):
+        self._poll_after_id = None
+        if not self.winfo_exists():
+            return
+        if self._poll_running:
+            self._schedule_sync_poll()
+            return
+        self._poll_running = True
+
+        def _worker():
+            state = None
+            try:
+                state = fetch_sync_state()
+            except Exception:
+                state = None
+            self.after(0, lambda st=state: self._on_sync_poll_done(st))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _is_user_editing_orders(self) -> bool:
+        if self._inline_entry is not None:
+            try:
+                if self._inline_entry.winfo_exists():
+                    return True
+            except tk.TclError:
+                pass
+        if self._filter_popup is not None:
+            try:
+                if self._filter_popup.winfo_exists():
+                    return True
+            except tk.TclError:
+                pass
+        return False
+
+    def _on_sync_poll_done(self, state):
+        self._poll_running = False
+        if not self.winfo_exists():
+            return
+
+        if isinstance(state, dict) and state:
+            if not self._last_sync_revs:
+                self._last_sync_revs = {k: v["rev"] for k, v in state.items()}
+            else:
+                changed_remote = []
+                for area, info in state.items():
+                    new_rev = int(info.get("rev") or 0)
+                    old_rev = int(self._last_sync_revs.get(area, 0))
+                    if new_rev > old_rev:
+                        self._last_sync_revs[area] = new_rev
+                        if info.get("last_client_id") != CLIENT_ID:
+                            changed_remote.append((area, info))
+
+                if changed_remote:
+                    last_info = changed_remote[-1][1]
+                    who = last_info.get("updated_by") or "другой ПК"
+                    note = last_info.get("note") or ", ".join(a for a, _ in changed_remote)
+                    t_str = datetime.now().strftime("%H:%M:%S")
+                    notice = f"🔄 Обновлено ({t_str}): {who} — {note}"
+                    changed_areas = {a for a, _ in changed_remote}
+
+                    if self._is_user_editing_orders():
+                        self._deferred_remote_notice = notice
+                        self.lbl_vybor_status.configure(
+                            text=f"⚠ {notice} (обновится сразу после завершения ввода)"
+                        )
+                    else:
+                        self._apply_remote_refresh(changed_areas, notice)
+
+        self._schedule_sync_poll()
+
+    def _apply_remote_refresh(self, changed_areas: set, notice: str):
+        self._deferred_remote_notice = None
+        if changed_areas & {"ORDERS", "SVOD", "RASKROI", "LIST11"}:
+            self.load_orders_data(preserve_view=True, status_override=notice)
+        if self._active_section == "Сводная" and (changed_areas & {"SVOD", "ORDERS", "LIST11", "NOM", "RASKROI"}):
+            try:
+                self.svodnaya_screen.refresh_if_idle(remote_notice=notice)
+            except Exception:
+                pass
 
     def _build_screens_container(self):
         self.container = ttk.Frame(self)
         self.container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
         self.vybor_screen = ttk.Frame(self.container)
-
-        step("22a. Init MigrationFrame")
-        self.migration_screen = MigrationFrame(
-            self.container,
-            on_back_to_vybor=lambda: self.switch_screen("Заказы")
-        )
 
         step("22a1. Init SvodnayaFrame")
         self.svodnaya_screen = SvodnayaFrame(
@@ -920,7 +1051,6 @@ class WindowProductionERP(tk.Tk):
 
         self.screens = {
             "Заказы": self.vybor_screen,
-            "Добавление данных": self.migration_screen,
             "Сводная": self.svodnaya_screen,
             "Раскрой": self.raskroy_screen,
             "Раскрой стекла": self.glass_raskroy_screen,
@@ -958,7 +1088,7 @@ class WindowProductionERP(tk.Tk):
         ).pack(side=tk.LEFT, padx=(0, 6))
 
         ttk.Button(
-            toolbar, text="🔄 Обновить БД", command=self.load_orders_data
+            toolbar, text="🔄 Обновить список", command=lambda: self.load_orders_data(preserve_view=True)
         ).pack(side=tk.RIGHT, padx=4)
 
         if ENABLE_TEMP_ACCESS_BTN:
@@ -966,6 +1096,11 @@ class WindowProductionERP(tk.Tk):
                 toolbar, text="📥 Обновить из ACCESS", command=self._on_refresh_from_access
             )
             self.btn_refresh_access.pack(side=tk.RIGHT, padx=4)
+
+        self.btn_add_data = ttk.Button(
+            toolbar, text="➕ Добавление данных", command=self.open_migration_dialog
+        )
+        self.btn_add_data.pack(side=tk.RIGHT, padx=4)
 
         tree_container = ttk.Frame(parent, padding=(8, 2))
         tree_container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -1713,6 +1848,11 @@ class WindowProductionERP(tk.Tk):
                         tuple(orphan_zaks)
                     )
 
+                bump_sync_state(
+                    ["ORDERS", "RASKROI", "SVOD"],
+                    note=f"Раскрой № {raskroi_num} ({len(clean_zaks)} зак.)",
+                    conn=conn,
+                )
                 conn.commit()
         except Exception as e:
             if conn:
@@ -1765,8 +1905,15 @@ class WindowProductionERP(tk.Tk):
             text=f"✅ Сохранен Раскрой № {raskroi_num} для: {', '.join(clean_zaks[:5])}{orphan_msg}"
         )
 
-    def load_orders_data(self):
+    def load_orders_data(self, preserve_view: bool = False, status_override: str = None):
         step("26. load_orders_data(): connecting to DB")
+        saved_y = saved_x = None
+        if preserve_view and hasattr(self, "tree_orders"):
+            try:
+                saved_y = self.tree_orders.yview()[0]
+                saved_x = self.tree_orders.xview()[0]
+            except Exception:
+                saved_y = saved_x = None
         self.all_orders.clear()
         self.order_by_zaknum.clear()
 
@@ -2071,6 +2218,19 @@ class WindowProductionERP(tk.Tk):
 
             step(f"26a. load_orders_data(): loaded {len(self.all_orders)} orders, refreshing tree")
             self.refresh_orders_tree()
+            if saved_y is not None:
+                try:
+                    self.tree_orders.yview_moveto(saved_y)
+                except Exception:
+                    pass
+            if saved_x is not None:
+                try:
+                    self.tree_orders.xview_moveto(saved_x)
+                    self.tree_summary.xview_moveto(saved_x)
+                except Exception:
+                    pass
+            if status_override:
+                self.lbl_vybor_status.configure(text=status_override)
             step("26b. load_orders_data(): tree refreshed OK")
         except Exception as e:
             log_exception("load_orders_data", type(e), e, e.__traceback__)
@@ -2081,6 +2241,42 @@ class WindowProductionERP(tk.Tk):
                     conn.close()
                 except Exception:
                     pass
+
+    # ================== ВСПЛЫВАЮЩЕЕ ОКНО МИГРАЦИИ «ДОБАВЛЕНИЕ ДАННЫХ» ==================
+    def open_migration_dialog(self):
+        if self._is_read_only():
+            return
+        if self.current_user and not self._can_access_section("Добавление данных"):
+            messagebox.showwarning(
+                "Доступ ограничен",
+                f"У пользователя «{self.current_user.username}» нет прав для раздела «Добавление данных».",
+                parent=self,
+            )
+            return
+
+        if self._migration_dialog is not None:
+            try:
+                if self._migration_dialog.winfo_exists():
+                    self._migration_dialog.deiconify()
+                    self._migration_dialog.lift()
+                    self._migration_dialog.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self._migration_dialog = None
+
+        self._migration_dialog = MigrationDialog(
+            self,
+            on_migration_finished=self._on_migration_finished,
+        )
+
+    def _on_migration_finished(self, success: bool):
+        if not self.winfo_exists():
+            return
+        if success:
+            self.load_orders_data()
+            if self._active_section == "Сводная":
+                self.svodnaya_screen.refresh_all()
 
     # ================== ОБНОВЛЕНИЕ ОТГРУЗОК ИЗ ACCESS (2010.mdb -> LIST11) ==================
     def _on_refresh_from_access(self):
@@ -2368,17 +2564,39 @@ class WindowProductionERP(tk.Tk):
             return
 
         stages = list(order['stages'])
-        new_status = not stages[0]
+        old_status = bool(stages[0])
+        new_status = not old_status
+        conflict_notice = None
 
         conn = None
         try:
             conn = connect_db(SRC_DB)
-            with conn.cursor() as cur:
+            with conn.cursor(buffered=True) as cur:
                 self._ensure_list1_rows(cur, [zaknum])
                 cur.execute(
-                    f"UPDATE `{SRC_DB}`.`LIST1` SET `списан` = %s WHERE `{self.list1_zak_col}` = %s",
-                    (int(new_status), zaknum)
+                    f"UPDATE `{SRC_DB}`.`LIST1` SET `списан` = %s "
+                    f"WHERE `{self.list1_zak_col}` = %s AND COALESCE(`списан`, 0) = %s",
+                    (int(new_status), zaknum, int(old_status))
                 )
+                if cur.rowcount == 0:
+                    # Запись была изменена с другого компьютера — считываем фактический статус
+                    cur.execute(
+                        f"SELECT COALESCE(`списан`, 0) FROM `{SRC_DB}`.`LIST1` WHERE `{self.list1_zak_col}` = %s",
+                        (zaknum,)
+                    )
+                    row = cur.fetchone()
+                    actual_status = bool(row and is_non_zero_flag(row[0]))
+                    new_status = actual_status
+                    conflict_notice = (
+                        f"⚠ Заказ {zaknum}: статус «Проверен» уже изменён другим пользователем "
+                        f"→ синхронизировано ({'✓ Проверен' if actual_status else 'Не проверен'})"
+                    )
+                else:
+                    bump_sync_state(
+                        ["ORDERS", "SVOD"],
+                        note=f"Статус «Проверен» {zaknum} -> {'Да' if new_status else 'Нет'}",
+                        conn=conn,
+                    )
                 conn.commit()
         except Exception as e:
             if conn:
@@ -2400,6 +2618,8 @@ class WindowProductionERP(tk.Tk):
         order['status_score'] = sum(1 for s in stages if s)
         icon = self.status_icons.get_icon(order['stages'])
         self.tree_orders.item(iid, image=icon)
+        if conflict_notice:
+            self.lbl_vybor_status.configure(text=conflict_notice)
 
     def on_order_tree_select(self, event=None):
         if self._updating_selection:
@@ -2447,24 +2667,32 @@ class WindowProductionERP(tk.Tk):
         entry.focus_set()
         self._inline_entry = entry
 
+        def _flush_deferred():
+            if self._deferred_remote_notice:
+                notice = self._deferred_remote_notice
+                self._apply_remote_refresh({"ORDERS", "SVOD"}, notice)
+
         def _commit(event=None):
             if not self._inline_entry:
                 return
             new_val = self._inline_entry.get().strip()
             self._inline_entry.destroy()
             self._inline_entry = None
-            self._save_zayavka_for_orders([zaknum], new_val)
+            if new_val != cur_zay:
+                self._save_zayavka_for_orders([zaknum], new_val, expected_old_map={zaknum: cur_zay})
+            _flush_deferred()
 
         def _cancel(event=None):
             if self._inline_entry:
                 self._inline_entry.destroy()
                 self._inline_entry = None
+            _flush_deferred()
 
         entry.bind("<Return>", _commit)
         entry.bind("<FocusOut>", _commit)
         entry.bind("<Escape>", _cancel)
 
-    def _save_zayavka_for_orders(self, zaknums, new_zayavka):
+    def _save_zayavka_for_orders(self, zaknums, new_zayavka, expected_old_map=None):
         if self._is_read_only():
             return
         clean_zaks = [str(z).strip() for z in zaknums if str(z).strip()]
@@ -2490,9 +2718,46 @@ class WindowProductionERP(tk.Tk):
         conn = None
         try:
             conn = connect_db(SRC_DB)
-            with conn.cursor() as cur:
+            with conn.cursor(buffered=True) as cur:
                 self._ensure_list1_rows(cur, clean_zaks)
                 ph = ", ".join(["%s"] * len(clean_zaks))
+
+                # Оптимистичная проверка конфликта (аналог MS Access)
+                if expected_old_map:
+                    cur.execute(
+                        f"SELECT `{self.list1_zak_col}`, `{self.list1_zay_col}` "
+                        f"FROM `{SRC_DB}`.`LIST1` WHERE `{self.list1_zak_col}` IN ({ph})",
+                        tuple(clean_zaks),
+                    )
+                    conflicts = []
+                    for row_zk, row_zay in cur.fetchall():
+                        rzk = clean_str(row_zk)
+                        cur_db_s = clean_str(row_zay)
+                        if cur_db_s.endswith(".0"):
+                            cur_db_s = cur_db_s[:-2]
+                        exp_s = clean_str(expected_old_map.get(rzk))
+                        if cur_db_s != exp_s and cur_db_s != disp_val:
+                            conflicts.append((rzk, exp_s or "(пусто)", cur_db_s or "(пусто)"))
+
+                    if conflicts:
+                        c_lines = "\n".join(
+                            f"• {rzk}: на экране было «{exp_s}», в БД уже «{cur_s}»"
+                            for rzk, exp_s, cur_s in conflicts[:6]
+                        )
+                        overwrite = messagebox.askyesno(
+                            "Конфликт редактирования (изменено другим пользователем)",
+                            f"Запись была изменена с другого компьютера до вашего сохранения:\n\n"
+                            f"{c_lines}\n\n"
+                            f"Вы пытаетесь записать: «{disp_val or '(пусто)'}».\n\n"
+                            f"• Да — перезаписать вашим значением («{disp_val or '(пусто)'}»)\n"
+                            f"• Нет — оставить актуальное значение из БД и обновить экран",
+                            parent=self,
+                        )
+                        if not overwrite:
+                            conn.rollback()
+                            self.load_orders_data(preserve_view=True)
+                            return
+
                 if reset_stage1:
                     cur.execute(
                         f"UPDATE `{SRC_DB}`.`LIST1` SET `{self.list1_zay_col}` = %s, `stage_1` = 0 "
@@ -2505,6 +2770,12 @@ class WindowProductionERP(tk.Tk):
                         f"WHERE `{self.list1_zak_col}` IN ({ph})",
                         tuple([db_val] + clean_zaks)
                     )
+
+                bump_sync_state(
+                    ["ORDERS", "SVOD"],
+                    note=f"Заявка {', '.join(clean_zaks[:3])} -> {disp_val or 'пусто'}",
+                    conn=conn,
+                )
                 conn.commit()
         except Exception as e:
             if conn:

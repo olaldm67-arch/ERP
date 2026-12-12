@@ -1,19 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 21: svod_engine.py (v1.0)
+Модуль 21: svod_engine.py (v1.1 — многопользовательская защита + sync_bus)
 Движок формирования сводных заявок на материалы (CCALC.SVOD), ведомостей для цехов и складов:
   - Автоматическая инициализация таблицы CCALC.SVOD и флага NOM.PACET (TINYINT(1), не затирается при миграции).
   - Выдача очередного номера сводной под GET_LOCK (MAX(заявка) + 1, исключая 999 и 0).
-  - Агрегация материалов из BASE3 по ключу MATART (SUM(KOLVO)) с делением на:
-      * DLINNOMER (е_и в NOM содержит м/п, м.п, м.кв, м² и т.п.);
-      * SHTUCHKA  (остальные единицы измерения).
-  - Формирование данных для 6 ведомостей:
-      1. Заявка на материалы (Длинномер) — из CCALC.SVOD.
-      2. Заявка на материалы (Штучка)    — из CCALC.SVOD.
-      3. Пакетики на монтаж по заказам   — BASE3 + NOM.PACET = 1.
-      4. Москитные сетки (М/С)           — BASE10 (вычет 64 мм оконные / 50 мм дверные).
-      5. Дверные петли                   — BASE3 по правилу ZP_RULES.PETLI_DVER_SHT.
-      6. Штапик                          — BASE3 (штапик в м/п.).
+  - Оптимистичная проверка перед формированием сводной (SvodConflictError): не позволяет
+    перехватить заказы, которые другой пользователь уже забрал в другую сводную или перевёл в 0.
+  - Уведомление всех рабочих мест о каждом изменении через CCALC.ERP_SYNC_STATE (sync_bus).
+  - Агрегация материалов из BASE3 строго по ключу MATART (SUM(KOLVO)) с делением по NOM.е_и:
+      * DLINNOMER (м/п., м.кв. и т.д.)
+      * SHTUCHKA (остальные единицы измерения)
+  - 6 ведомостей: Длинномер, Штучка, Пакетики (BASE3 + NOM.PACET=1), Москитные сетки (BASE10,
+    вычет 64 мм оконные / 50 мм дверные), Дверные петли (правило ZP_RULES.PETLI_DVER_SHT), Штапик.
   - Генерация ч/б печатных PDF (A4, ReportLab), прямая печать и экспорт в Excel (.xlsx).
 """
 
@@ -21,8 +19,6 @@ import io
 import os
 import re
 import sys
-import uuid
-import tempfile
 from pathlib import Path
 from datetime import datetime, date
 
@@ -35,6 +31,7 @@ from config_db import (
     is_non_zero_flag,
     clean_str,
 )
+from sync_bus import bump_sync_state, acquire_named_lock, release_named_lock
 
 try:
     from zp_engine import load_zp_rules
@@ -57,7 +54,6 @@ try:
 except ImportError:
     pdfium = Image = None
 
-
 SVOD_LOCK_NAME = "erp_svod_create_lock"
 UNASSIGNED_ZAYAVKA = 999
 CANCELLED_ZAYAVKA = 0
@@ -65,6 +61,22 @@ CANCELLED_ZAYAVKA = 0
 FONT_REG = "SvodFont"
 FONT_BOLD = "SvodFont-Bold"
 _FONTS_REGISTERED = False
+
+
+class SvodConflictError(RuntimeError):
+    """Исключение конфликта: часть заказов уже переведена другим пользователем из 999."""
+    def __init__(self, conflicts, free_zaknums):
+        self.conflicts = list(conflicts)        # [(zaknum, current_zay_str), ...]
+        self.free_zaknums = list(free_zaknums)  # заказы, оставшиеся в 999
+        lines = [f"• {zk} → сейчас в заявке «{cur_z}»" for zk, cur_z in self.conflicts[:12]]
+        if len(self.conflicts) > 12:
+            lines.append(f"... и ещё {len(self.conflicts) - 12} заказ(ов)")
+        msg = (
+            "Конфликт многопользовательской работы!\n"
+            "Часть выбранных заказов уже была изменена другим пользователем:\n\n"
+            + "\n".join(lines)
+        )
+        super().__init__(msg)
 
 
 # ================= ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ =================
@@ -94,10 +106,7 @@ def _find_col(cols, exact_candidates, substr_candidates=()):
 
 
 def _is_dlinnomer_edizm(edizm):
-    """
-    Длинномер: м/п., м.п., мп, м, м.кв., м/кв, м², м2, мкв.
-    Остальное (шт., кг., компл. и т.д.) — Штучка.
-    """
+    """Длинномер: м/п., м.п., мп, м, м.кв., м/кв, м², м2, мкв. Остальное — Штучка."""
     e = _norm_spaces(edizm).replace(" ", "")
     if not e:
         return False
@@ -128,7 +137,7 @@ def _format_machine_short(val):
 
 
 def format_ship_and_car(ship_date_val, machine_val):
-    """Форматирует дату отгрузки (ДД.ММ) и номер машины для ведомостей М/С, петель, штапика."""
+    """Форматирует дату отгрузки (ДД.ММ) + номер машины для ведомостей М/С, петель, штапика."""
     d_s = _format_ship_dm(ship_date_val)
     m_s = _format_machine_short(machine_val)
     return " ".join(p for p in (d_s, m_s) if p)
@@ -225,7 +234,7 @@ def ensure_svod_schema(conn=None):
                             cur.execute(f"ALTER TABLE `{SRC_DB}`.`LIST1` ADD COLUMN `{col_name}` {col_def}")
                         except Exception:
                             pass
-
+        if own:
             conn.commit()
     finally:
         if own and conn:
@@ -330,7 +339,6 @@ def get_next_svod_num(conn=None):
                     max_n = max(max_n, int(row[0]))
             except Exception:
                 pass
-
         return max_n + 1
     finally:
         if own and conn:
@@ -355,7 +363,7 @@ def fetch_saved_svods_summary():
                     MAX(`CREATED_AT`) AS created_at,
                     COUNT(*) AS items_cnt,
                     SUM(CASE WHEN `STORAGE_GROUP` = 'DLINNOMER' THEN 1 ELSE 0 END) AS dlin_cnt,
-                    SUM(CASE WHEN `STORAGE_GROUP` = 'SHTUCHKA' THEN 1 ELSE 0 END) AS sht_cnt
+                    SUM(CASE WHEN `STORAGE_GROUP` = 'SHTUCHKA'  THEN 1 ELSE 0 END) AS sht_cnt
                 FROM `{SRC_DB}`.`SVOD`
                 GROUP BY `SVOD_NUM`
             """)
@@ -371,9 +379,10 @@ def fetch_saved_svods_summary():
                     "in_svod_table": True,
                 }
 
-            with conn.cursor(buffered=True) as cur_m:
-                _, zak_col, zay_col = _get_list1_meta(cur_m)
+        with conn.cursor(buffered=True) as cur_m:
+            _, zak_col, zay_col = _get_list1_meta(cur_m)
 
+        with conn.cursor(dictionary=True, buffered=True) as cur:
             cur.execute(f"""
                 SELECT `{zay_col}` AS zay, COUNT(DISTINCT `{zak_col}`) AS ord_cnt
                 FROM `{SRC_DB}`.`LIST1`
@@ -444,8 +453,8 @@ def fetch_orders_by_zayavka(zayavka_num=UNASSIGNED_ZAYAVKA, include_empty_as_999
             zaks = sorted({clean_str(r.get(zak_col)) for r in rows1 if clean_str(r.get(zak_col))})
             if not zaks:
                 return []
-
             ph = ", ".join(["%s"] * len(zaks))
+
             b1_map, b4_map = {}, {}
             try:
                 cur.execute(
@@ -470,6 +479,9 @@ def fetch_orders_by_zayavka(zayavka_num=UNASSIGNED_ZAYAVKA, include_empty_as_999
             except Exception:
                 pass
 
+            import config_db as _cfg_live
+            min_dt_live = getattr(_cfg_live, "MIN_SHIP_DATE", MIN_SHIP_DATE)
+
             result = []
             for r1 in rows1:
                 zk = clean_str(r1.get(zak_col))
@@ -482,10 +494,10 @@ def fetch_orders_by_zayavka(zayavka_num=UNASSIGNED_ZAYAVKA, include_empty_as_999
                 d_ship = l11.get("date_ship") or parse_db_date(r1.get("Дата отгрузки"))
                 d_zay = parse_db_date(r1.get("Дата заявки")) or l11.get("date_zay")
 
-                if target_num == UNASSIGNED_ZAYAVKA:
-                    if d_ship is not None and d_ship <= MIN_SHIP_DATE:
+                if target_num == UNASSIGNED_ZAYAVKA and min_dt_live is not None:
+                    if d_ship is not None and d_ship < min_dt_live:
                         continue
-                    if d_ship is None and d_zay is not None and d_zay <= MIN_SHIP_DATE:
+                    if d_ship is None and d_zay is not None and d_zay < min_dt_live:
                         continue
 
                 prof = clean_str(l11.get("prof")) or clean_str(r1.get("Проф"))
@@ -495,12 +507,11 @@ def fetch_orders_by_zayavka(zayavka_num=UNASSIGNED_ZAYAVKA, include_empty_as_999
                 konstr = int(round(_to_float(b4.get("KONSTR"), 0.0)))
                 if konstr <= 0:
                     konstr = int(round(_to_float(r1.get("Кол-во"), 0.0)))
-
                 plosh = _to_float(b4.get("PLMKV"), 0.0)
                 if plosh <= 0:
                     plosh = _to_float(r1.get("мкв"), 0.0)
-
                 ves = _to_float(b4.get("VES"), 0.0)
+
                 car_val = clean_str(l11.get("machine")) or clean_str(r1.get("Отливы"))
                 if car_val.endswith(".0"):
                     car_val = car_val[:-2]
@@ -548,6 +559,16 @@ def fetch_orders_by_zayavka(zayavka_num=UNASSIGNED_ZAYAVKA, include_empty_as_999
 # ================= СОЗДАНИЕ / ПЕРЕСЧЁТ / УПРАВЛЕНИЕ СВОДНОЙ =================
 def _rebuild_svod_rows_in_tx(cur, svod_num, zaknums):
     """Внутри активной транзакции пересчитывает CCALC.SVOD для указанного svod_num по списку заказов."""
+    # Сохраняем ранее заполненные остатки OSTATOK_1C при пересчёте
+    prev_ost = {}
+    cur.execute(
+        f"SELECT `MATART`, `OSTATOK_1C` FROM `{SRC_DB}`.`SVOD` "
+        f"WHERE `SVOD_NUM` = %s AND `OSTATOK_1C` IS NOT NULL",
+        (int(svod_num),),
+    )
+    for ma, ost in cur.fetchall():
+        prev_ost[clean_str(ma).lower()] = ost
+
     cur.execute(f"DELETE FROM `{SRC_DB}`.`SVOD` WHERE `SVOD_NUM` = %s", (int(svod_num),))
     clean_z = sorted({clean_str(z) for z in (zaknums or []) if clean_str(z)})
     if not clean_z:
@@ -600,8 +621,8 @@ def _rebuild_svod_rows_in_tx(cur, svod_num, zaknums):
 
     now_dt = datetime.now()
     rows_to_insert = []
-    # Объединяем регистронезависимо, чтобы исключить дубли по MATART
     merged = {}
+
     for row in cur.fetchall():
         art_raw = clean_str(row[0])
         if not art_raw:
@@ -635,6 +656,7 @@ def _rebuild_svod_rows_in_tx(cur, svod_num, zaknums):
         art_1c = nom.get("art_1c") or ""
         is_pacet = int(nom.get("is_pacet") or 0)
         storage_group = "DLINNOMER" if _is_dlinnomer_edizm(edizm) else "SHTUCHKA"
+        ost_val = prev_ost.get(k_low)
 
         rows_to_insert.append((
             int(svod_num),
@@ -647,6 +669,7 @@ def _rebuild_svod_rows_in_tx(cur, svod_num, zaknums):
             storage_group,
             is_pacet,
             round(item["kolvo"], 4),
+            ost_val,
         ))
 
     if rows_to_insert:
@@ -654,20 +677,23 @@ def _rebuild_svod_rows_in_tx(cur, svod_num, zaknums):
             f"""
             INSERT INTO `{SRC_DB}`.`SVOD`
                 (`SVOD_NUM`, `CREATED_AT`, `MATART`, `MATNAME`, `EDIZM`, `MATCOLOR`,
-                 `ART_1C`, `STORAGE_GROUP`, `IS_PACET`, `KOLVO`)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 `ART_1C`, `STORAGE_GROUP`, `IS_PACET`, `KOLVO`, `OSTATOK_1C`)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             rows_to_insert,
         )
     return len(rows_to_insert)
 
 
-def create_svodnaya(zaknums, forced_svod_num=None):
+def create_svodnaya(zaknums, forced_svod_num=None, require_unassigned=True):
     """
     Под GET_LOCK создаёт новую сводную для выбранных заказов:
-      1) Определяет очередной номер N (или использует forced_svod_num).
-      2) Проставляет в LIST1: заявка = N, stage_1 = 1.
-      3) Суммирует материалы из BASE3 по MATART и записывает в CCALC.SVOD.
+      1) Проверяет, что все выбранные заказы всё ещё в очереди 999 (если require_unassigned=True) —
+         при конфликте бросает SvodConflictError, чтобы не перехватить заказы другого пользователя.
+      2) Определяет очередной номер N (или использует forced_svod_num).
+      3) Проставляет в LIST1: заявка = N, stage_1 = 1.
+      4) Суммирует материалы из BASE3 по MATART и записывает в CCALC.SVOD.
+      5) Уведомляет все рабочие места через ERP_SYNC_STATE (sync_bus).
     """
     clean_z = sorted({clean_str(z) for z in (zaknums or []) if clean_str(z)})
     if not clean_z:
@@ -681,16 +707,35 @@ def create_svodnaya(zaknums, forced_svod_num=None):
         ensure_svod_schema(conn)
 
         with conn.cursor(buffered=True) as cur:
-            cur.execute("SELECT GET_LOCK(%s, 10)", (SVOD_LOCK_NAME,))
-            lock_res = cur.fetchone()
-            got_lock = bool(lock_res and lock_res[0] == 1)
+            got_lock = acquire_named_lock(cur, SVOD_LOCK_NAME, 10)
             if not got_lock:
                 raise RuntimeError("Другой пользователь сейчас формирует сводную. Повторите через пару секунд.")
 
-            svod_num = int(forced_svod_num) if forced_svod_num is not None else get_next_svod_num(conn)
             _, zak_col, zay_col = _get_list1_meta(cur)
-
             ph = ", ".join(["%s"] * len(clean_z))
+
+            # Оптимистичная проверка: не забрал ли другой ПК часть заказов из 999
+            if require_unassigned:
+                cur.execute(
+                    f"SELECT `{zak_col}`, `{zay_col}` FROM `{SRC_DB}`.`LIST1` WHERE `{zak_col}` IN ({ph})",
+                    tuple(clean_z),
+                )
+                db_zay = {clean_str(r[0]): clean_str(r[1]) for r in cur.fetchall()}
+                conflicts = []
+                free_z = []
+                for zk in clean_z:
+                    cur_v = db_zay.get(zk, "")
+                    if cur_v.endswith(".0"):
+                        cur_v = cur_v[:-2]
+                    if cur_v not in ("", str(UNASSIGNED_ZAYAVKA)):
+                        conflicts.append((zk, cur_v))
+                    else:
+                        free_z.append(zk)
+                if conflicts:
+                    raise SvodConflictError(conflicts, free_z)
+
+            svod_num = int(forced_svod_num) if forced_svod_num is not None else get_next_svod_num(conn)
+
             cur.execute(
                 f"UPDATE `{SRC_DB}`.`LIST1` "
                 f"SET `{zay_col}` = %s, `stage_1` = 1 "
@@ -705,13 +750,18 @@ def create_svodnaya(zaknums, forced_svod_num=None):
             all_svod_zaks = [clean_str(r[0]) for r in cur.fetchall() if clean_str(r[0])]
             items_cnt = _rebuild_svod_rows_in_tx(cur, svod_num, all_svod_zaks)
 
-            conn.commit()
-            return {
-                "svod_num": svod_num,
-                "orders_cnt": len(all_svod_zaks),
-                "items_cnt": items_cnt,
-                "zaknums": all_svod_zaks,
-            }
+        bump_sync_state(
+            ["SVOD", "ORDERS"],
+            note=f"Создана Сводная № {svod_num} ({len(all_svod_zaks)} зак.)",
+            conn=conn,
+        )
+        conn.commit()
+        return {
+            "svod_num": svod_num,
+            "orders_cnt": len(all_svod_zaks),
+            "items_cnt": items_cnt,
+            "zaknums": all_svod_zaks,
+        }
     except Exception:
         if conn:
             try:
@@ -722,11 +772,7 @@ def create_svodnaya(zaknums, forced_svod_num=None):
     finally:
         if conn:
             if got_lock:
-                try:
-                    with conn.cursor(buffered=True) as cur_u:
-                        cur_u.execute("SELECT RELEASE_LOCK(%s)", (SVOD_LOCK_NAME,))
-                except Exception:
-                    pass
+                release_named_lock(conn, SVOD_LOCK_NAME)
             try:
                 conn.close()
             except Exception:
@@ -737,11 +783,15 @@ def recalculate_svodnaya(svod_num):
     """Пересчитывает CCALC.SVOD по текущему составу заказов в LIST1 с заявка = svod_num."""
     target = int(svod_num)
     conn = None
+    got_lock = False
     try:
         conn = connect_db(SRC_DB)
         conn.autocommit = False
         ensure_svod_schema(conn)
         with conn.cursor(buffered=True) as cur:
+            got_lock = acquire_named_lock(cur, SVOD_LOCK_NAME, 10)
+            if not got_lock:
+                raise RuntimeError("Другой пользователь сейчас работает со сводной. Повторите через пару секунд.")
             _, zak_col, zay_col = _get_list1_meta(cur)
             cur.execute(
                 f"SELECT DISTINCT `{zak_col}` FROM `{SRC_DB}`.`LIST1` WHERE `{zay_col}` = %s",
@@ -755,8 +805,9 @@ def recalculate_svodnaya(svod_num):
                     f"UPDATE `{SRC_DB}`.`LIST1` SET `stage_1` = 1 WHERE `{zak_col}` IN ({ph})",
                     tuple(zaks),
                 )
-            conn.commit()
-            return {"svod_num": target, "orders_cnt": len(zaks), "items_cnt": items_cnt}
+        bump_sync_state(["SVOD", "ORDERS"], note=f"Пересчитана Сводная № {target}", conn=conn)
+        conn.commit()
+        return {"svod_num": target, "orders_cnt": len(zaks), "items_cnt": items_cnt}
     except Exception:
         if conn:
             try:
@@ -766,6 +817,8 @@ def recalculate_svodnaya(svod_num):
         raise
     finally:
         if conn:
+            if got_lock:
+                release_named_lock(conn, SVOD_LOCK_NAME)
             try:
                 conn.close()
             except Exception:
@@ -775,7 +828,7 @@ def recalculate_svodnaya(svod_num):
 def set_orders_zayavka(zaknums, new_zayavka_num, rebuild_affected_svods=True):
     """
     Переводит выбранные заказы в указанный номер заявки (0 — просчёт/снят, 999 — вернуть в очередь).
-    Автоматически обновляет stage_1 и пересчитывает затронутые сводные.
+    Автоматически обновляет stage_1, пересчитывает затронутые сводные и уведомляет другие ПК.
     """
     clean_z = sorted({clean_str(z) for z in (zaknums or []) if clean_str(z)})
     if not clean_z:
@@ -784,11 +837,15 @@ def set_orders_zayavka(zaknums, new_zayavka_num, rebuild_affected_svods=True):
     new_stage1 = 0 if new_num in (UNASSIGNED_ZAYAVKA, CANCELLED_ZAYAVKA) else 1
 
     conn = None
+    got_lock = False
     try:
         conn = connect_db(SRC_DB)
         conn.autocommit = False
         ensure_svod_schema(conn)
         with conn.cursor(buffered=True) as cur:
+            got_lock = acquire_named_lock(cur, SVOD_LOCK_NAME, 10)
+            if not got_lock:
+                raise RuntimeError("Другой пользователь сейчас обновляет сводную. Повторите через пару секунд.")
             _, zak_col, zay_col = _get_list1_meta(cur)
             ph = ", ".join(["%s"] * len(clean_z))
 
@@ -824,8 +881,13 @@ def set_orders_zayavka(zaknums, new_zayavka_num, rebuild_affected_svods=True):
                 rem_zaks = [clean_str(r[0]) for r in cur.fetchall() if clean_str(r[0])]
                 _rebuild_svod_rows_in_tx(cur, s_num, rem_zaks)
 
-            conn.commit()
-            return updated
+        bump_sync_state(
+            ["SVOD", "ORDERS"],
+            note=f"Заявка {new_num} для {len(clean_z)} зак.",
+            conn=conn,
+        )
+        conn.commit()
+        return updated
     except Exception:
         if conn:
             try:
@@ -835,6 +897,8 @@ def set_orders_zayavka(zaknums, new_zayavka_num, rebuild_affected_svods=True):
         raise
     finally:
         if conn:
+            if got_lock:
+                release_named_lock(conn, SVOD_LOCK_NAME)
             try:
                 conn.close()
             except Exception:
@@ -880,6 +944,7 @@ def fetch_svod_bundle(svod_num):
 
     dlinnomer = fetch_svod_materials(target, "DLINNOMER")
     shtuchka = fetch_svod_materials(target, "SHTUCHKA")
+
     created_at = None
     for lst in (dlinnomer, shtuchka):
         if lst and lst[0].get("CREATED_AT"):
@@ -1085,7 +1150,6 @@ def fetch_nom_for_pacet_editor(search_text="", only_checked=False, limit=1500):
                 "OR LOWER(COALESCE(`Артикул`, '')) LIKE %s)"
             )
             params.extend([f"%{q}%", f"%{q}%", f"%{q}%"])
-
         having = "HAVING MAX(COALESCE(`PACET`, 0)) = 1" if only_checked else ""
         sql = f"""
             SELECT
@@ -1118,6 +1182,7 @@ def set_nom_pacet_flag(matart, is_pacet):
     art = clean_str(matart)
     if not art:
         return 0
+    val = 1 if is_pacet else 0
     conn = None
     try:
         conn = connect_db(SRC_DB)
@@ -1125,11 +1190,16 @@ def set_nom_pacet_flag(matart, is_pacet):
         with conn.cursor() as cur:
             cur.execute(
                 f"UPDATE `{SRC_DB}`.`NOM` SET `PACET` = %s WHERE TRIM(MATART) = %s",
-                (1 if is_pacet else 0, art),
+                (val, art),
             )
             cnt = cur.rowcount
-            conn.commit()
-            return cnt
+            cur.execute(
+                f"UPDATE `{SRC_DB}`.`SVOD` SET `IS_PACET` = %s WHERE TRIM(MATART) = %s",
+                (val, art),
+            )
+        bump_sync_state(["NOM", "SVOD"], note=f"NOM.PACET {art} -> {val}", conn=conn)
+        conn.commit()
+        return cnt
     finally:
         if conn:
             try:
@@ -1197,16 +1267,14 @@ def _draw_table_pdf(target, title, subtitle, columns, rows, footer_text="", land
         c.setStrokeColor(black)
         c.setFillColor(black)
         y_top = ph - margin_top
-
         c.setFont(FONT_BOLD, 12)
         c.drawString(margin_x, y_top - 4 * mm, title)
         c.setFont(FONT_REG, 8.5)
-        c.drawRightString(pw - margin_x, y_top - 4 * mm, f"{subtitle}   |   Стр. {page_num}")
+        c.drawRightString(pw - margin_x, y_top - 4 * mm, f"{subtitle}  |  Стр. {page_num}")
 
         y_hdr = y_top - 8.5 * mm
         c.setLineWidth(0.9)
         c.rect(margin_x, y_hdr - hdr_h, avail_w, hdr_h, stroke=1, fill=0)
-
         x_cur = margin_x
         c.setFont(FONT_BOLD, 8)
         for idx, (_key, col_title, _wmm, _align) in enumerate(columns):
@@ -1216,7 +1284,6 @@ def _draw_table_pdf(target, title, subtitle, columns, rows, footer_text="", land
             txt = _fit_text(c, col_title, FONT_BOLD, 8, cw - 2.5 * mm)
             c.drawCentredString(x_cur + cw / 2.0, y_hdr - hdr_h + 2.1 * mm, txt)
             x_cur += cw
-
         return y_hdr - hdr_h
 
     y_cur = _draw_page_header()
@@ -1248,7 +1315,6 @@ def _draw_table_pdf(target, title, subtitle, columns, rows, footer_text="", land
             else:
                 c.drawString(x_cur + 1.2 * mm, y_txt, txt)
             x_cur += cw
-
         y_cur -= row_h
 
     if footer_text:
@@ -1266,7 +1332,6 @@ def _draw_packets_pdf(target, bundle):
     if Canvas is None:
         raise RuntimeError("Библиотека reportlab не установлена.")
     _register_pdf_fonts()
-
     pw, ph = A4
     c = Canvas(target, pagesize=A4)
     svod_num = bundle["svod_num"]
@@ -1287,12 +1352,11 @@ def _draw_packets_pdf(target, bundle):
     gap_w = 3 * mm
     right_w = full_w - left_w - gap_w
     row_h = 5.0 * mm
-
     y_cur = ph - margin_top
 
     for pkt in packets:
         items = pkt.get("items") or []
-        card_h = max(46 * mm, (24 * mm + max(1, len(items)) * row_h + 15 * mm))
+        card_h = max(46 * mm, 24 * mm + max(1, len(items)) * row_h + 15 * mm)
         if y_cur - card_h < margin_bot:
             c.showPage()
             y_cur = ph - margin_top
@@ -1320,15 +1384,15 @@ def _draw_packets_pdf(target, bundle):
         c.setFont(FONT_BOLD, 14)
         c.drawString(lx, y_top - 6.5 * mm, f"ЗАКАЗ: {pkt['zaknum']}")
         c.setFont(FONT_BOLD, 9)
-        hdr_r = f"Сводная № {svod_num}" + (f"  |  {pkt['ship_car']}" if pkt.get("ship_car") else "")
+        hdr_r = f"Сводная № {svod_num}" + (f" | {pkt['ship_car']}" if pkt.get("ship_car") else "")
         c.drawRightString(lx + lw_in, y_top - 6.5 * mm, hdr_r)
 
         l_cols = [
-            ("MATART",   "Артикул", 20 * mm, "L"),
+            ("MATART",   "Артикул",      20 * mm, "L"),
             ("MATNAME",  "Наименование", lw_in - 56 * mm, "L"),
-            ("EDIZM",    "Ед.",     9 * mm, "C"),
-            ("KOLVO",    "Кол",    11 * mm, "R"),
-            ("MATCOLOR", "Цвет",   16 * mm, "L"),
+            ("EDIZM",    "Ед.",           9 * mm, "C"),
+            ("KOLVO",    "Кол",          11 * mm, "R"),
+            ("MATCOLOR", "Цвет",         16 * mm, "L"),
         ]
         yt = y_top - 9.5 * mm
         c.setLineWidth(0.7)
@@ -1349,7 +1413,11 @@ def _draw_packets_pdf(target, bundle):
             for ci, (ck, _, cw, al) in enumerate(l_cols):
                 if ci > 0:
                     c.line(xc, yt, xc, yt - row_h)
-                val = _fmt_num(it.get(ck), 0 if abs(_to_float(it.get(ck)) - round(_to_float(it.get(ck)))) < 1e-4 else 2) if ck == "KOLVO" else clean_str(it.get(ck))
+                if ck == "KOLVO":
+                    kv = _to_float(it.get(ck), 0.0)
+                    val = _fmt_num(kv, 0 if abs(kv - round(kv)) < 1e-4 else 2)
+                else:
+                    val = str(it.get(ck, "") or "")
                 fnt = FONT_BOLD if ck == "KOLVO" else FONT_REG
                 c.setFont(fnt, 7.6)
                 txt = _fit_text(c, val, fnt, 7.6, cw - 1.8 * mm)
@@ -1396,7 +1464,11 @@ def _draw_packets_pdf(target, bundle):
             for ci, (ck, _, cw, al) in enumerate(r_cols):
                 if ci > 0:
                     c.line(xc, ytr, xc, ytr - row_h)
-                val = _fmt_num(it.get(ck), 0 if abs(_to_float(it.get(ck)) - round(_to_float(it.get(ck)))) < 1e-4 else 2) if ck == "KOLVO" else clean_str(it.get(ck))
+                if ck == "KOLVO":
+                    kv = _to_float(it.get(ck), 0.0)
+                    val = _fmt_num(kv, 0 if abs(kv - round(kv)) < 1e-4 else 2)
+                else:
+                    val = str(it.get(ck, "") or "")
                 fnt = FONT_BOLD if ck == "KOLVO" else FONT_REG
                 c.setFont(fnt, 7.3)
                 txt = _fit_text(c, val, fnt, 7.3, cw - 1.5 * mm)
@@ -1408,9 +1480,8 @@ def _draw_packets_pdf(target, bundle):
             ytr -= row_h
 
         c.setFont(FONT_REG, 8.5)
-        c.drawString(rx, y_bot + 9.5 * mm, "Со склада выдал __________________")
-        c.drawString(rx, y_bot + 3.5 * mm, "Получил __________________________")
-
+        c.drawString(rx, y_bot + 9.5 * mm, "Со склада выдал _______________")
+        c.drawString(rx, y_bot + 3.5 * mm, "Получил _______________________")
         y_cur = y_bot - 4 * mm
 
     c.save()
@@ -1430,12 +1501,12 @@ def build_svod_form_pdf(bundle, form_key, target):
 
     if form_key == "dlinnomer":
         cols = [
-            ("MATART",     "Артикул",       32, "L"),
-            ("MATNAME",    "Наименование",  88, "L"),
-            ("KOLVO",      "Кол-во",        22, "R"),
-            ("EDIZM",      "Ед.",           12, "C"),
-            ("MATCOLOR",   "Цвет",          24, "L"),
-            ("OSTATOK_1C", "Остаток 1С",    18, "R"),
+            ("MATART",     "Артикул",      32, "L"),
+            ("MATNAME",    "Наименование", 88, "L"),
+            ("KOLVO",      "Кол-во",       22, "R"),
+            ("EDIZM",      "Ед.",          12, "C"),
+            ("MATCOLOR",   "Цвет",         24, "L"),
+            ("OSTATOK_1C", "Остаток 1С",   18, "R"),
         ]
         rows = [
             {
@@ -1451,21 +1522,21 @@ def build_svod_form_pdf(bundle, form_key, target):
         _draw_table_pdf(
             target,
             title=f"ЗАЯВКА НА МАТЕРИАЛЫ (ДЛИННОМЕР) № {svod_num}",
-            subtitle=f"{dt_str}  |  Позиций: {len(rows)}",
+            subtitle=f"{dt_str} | Позиций: {len(rows)}",
             columns=cols,
             rows=rows,
-            footer_text=f"Всего позиций длинномера: {len(rows)}   |   Выдал: ______________   Принял: ______________",
+            footer_text=f"Всего позиций длинномера: {len(rows)}  |  Выдал: _______________  Принял: _______________",
         )
         return
 
     if form_key == "shtuchka":
         cols = [
-            ("SVOD_NUM",   "Св.№",          14, "C"),
-            ("MATART",     "Артикул",       28, "L"),
-            ("MATNAME",    "Наименование",  82, "L"),
-            ("KOLVO",      "Кол-во",        20, "R"),
-            ("ART_1C",     "Артикул 1С",    32, "L"),
-            ("OSTATOK_1C", "Остаток 1С",    18, "R"),
+            ("SVOD_NUM",   "Св.№",         14, "C"),
+            ("MATART",     "Артикул",      28, "L"),
+            ("MATNAME",    "Наименование", 82, "L"),
+            ("KOLVO",      "Кол-во",       20, "R"),
+            ("ART_1C",     "Артикул 1С",   32, "L"),
+            ("OSTATOK_1C", "Остаток 1С",   18, "R"),
         ]
         rows = [
             {
@@ -1481,26 +1552,26 @@ def build_svod_form_pdf(bundle, form_key, target):
         _draw_table_pdf(
             target,
             title=f"ЗАЯВКА НА МАТЕРИАЛЫ (ШТУЧКА) № {svod_num}",
-            subtitle=f"{dt_str}  |  Позиций: {len(rows)}",
+            subtitle=f"{dt_str} | Позиций: {len(rows)}",
             columns=cols,
             rows=rows,
-            footer_text=f"Всего штучных позиций: {len(rows)}   |   Выдал: ______________   Принял: ______________",
+            footer_text=f"Всего штучных позиций: {len(rows)}  |  Выдал: _______________  Принял: _______________",
         )
         return
 
     if form_key == "moskitki":
         cols = [
-            ("SHIP_CAR",  "Отгр/Маш",      22, "C"),
-            ("ZAKNUM",    "Заказ",         28, "L"),
-            ("KONID",     "К",              9, "C"),
-            ("MATNAME",   "Наименование",  52, "L"),
-            ("L",         "L",             14, "R"),
-            ("H",         "H",             14, "R"),
-            ("KOLVO",     "Шт",            10, "C"),
-            ("L_CUT",     "L пил",         14, "R"),
-            ("H_CUT",     "H пил",         14, "R"),
-            ("DEDUCT",    "-мм",            9, "C"),
-            ("COLORNAME", "Цвет",          20, "L"),
+            ("SHIP_CAR",  "Отгр/Маш",     22, "C"),
+            ("ZAKNUM",    "Заказ",        28, "L"),
+            ("KONID",     "К",             9, "C"),
+            ("MATNAME",   "Наименование", 52, "L"),
+            ("L",         "L",            14, "R"),
+            ("H",         "H",            14, "R"),
+            ("KOLVO",     "Шт",           10, "C"),
+            ("L_CUT",     "L пил",        14, "R"),
+            ("H_CUT",     "H пил",        14, "R"),
+            ("DEDUCT",    "-мм",           9, "C"),
+            ("COLORNAME", "Цвет",         20, "L"),
         ]
         ms_list = bundle.get("moskitki") or []
         total_ms = sum(int(r.get("KOLVO") or 0) for r in ms_list)
@@ -1523,21 +1594,22 @@ def build_svod_form_pdf(bundle, form_key, target):
         _draw_table_pdf(
             target,
             title=f"ЗАДАНИЕ: МОСКИТНЫЕ СЕТКИ — Сводная № {svod_num}",
-            subtitle=f"{dt_str}  |  Всего М/С: {total_ms} шт.",
+            subtitle=f"{dt_str} | Всего М/С: {total_ms} шт.",
             columns=cols,
             rows=rows,
             footer_text=f"ИТОГО москитных сеток: {total_ms} шт.",
+            landscape_mode=True,
         )
         return
 
     if form_key == "petli":
         cols = [
-            ("SHIP_CAR", "Отгр/Маш",      24, "C"),
-            ("ZAKNUM",   "Заказ",         30, "L"),
-            ("MATART",   "Артикул",       26, "L"),
-            ("MATNAME",  "Наименование",  66, "L"),
-            ("MATCOLOR", "Цвет",          28, "L"),
-            ("KOLVO",    "Кол-во",        16, "R"),
+            ("SHIP_CAR", "Отгр/Маш",     24, "C"),
+            ("ZAKNUM",   "Заказ",        30, "L"),
+            ("MATART",   "Артикул",      26, "L"),
+            ("MATNAME",  "Наименование", 66, "L"),
+            ("MATCOLOR", "Цвет",         28, "L"),
+            ("KOLVO",    "Кол-во",       16, "R"),
         ]
         p_list = bundle.get("petli") or []
         total_p = sum(_to_float(r.get("KOLVO"), 0.0) for r in p_list)
@@ -1555,7 +1627,7 @@ def build_svod_form_pdf(bundle, form_key, target):
         _draw_table_pdf(
             target,
             title=f"ВЕДОМОСТЬ: ДВЕРНЫЕ ПЕТЛИ — Сводная № {svod_num}",
-            subtitle=f"{dt_str}  |  Всего: {_fmt_num(total_p, 0)} шт.",
+            subtitle=f"{dt_str} | Всего: {_fmt_num(total_p, 0)} шт.",
             columns=cols,
             rows=rows,
             footer_text=f"ИТОГО дверных петель: {_fmt_num(total_p, 0)} шт.",
@@ -1564,12 +1636,12 @@ def build_svod_form_pdf(bundle, form_key, target):
 
     if form_key == "shtapik":
         cols = [
-            ("SHIP_CAR", "Отгр/Маш",      24, "C"),
-            ("ZAKNUM",   "Заказ",         30, "L"),
-            ("MATART",   "Артикул",       28, "L"),
-            ("MATNAME",  "Наименование",  54, "L"),
-            ("MATCOLOR", "Цвет",          36, "L"),
-            ("KOLVO",    "Метраж",        18, "R"),
+            ("SHIP_CAR", "Отгр/Маш",     24, "C"),
+            ("ZAKNUM",   "Заказ",        30, "L"),
+            ("MATART",   "Артикул",      28, "L"),
+            ("MATNAME",  "Наименование", 54, "L"),
+            ("MATCOLOR", "Цвет",         36, "L"),
+            ("KOLVO",    "Метраж",       18, "R"),
         ]
         s_list = bundle.get("shtapik") or []
         total_s = sum(_to_float(r.get("KOLVO"), 0.0) for r in s_list)
@@ -1587,7 +1659,7 @@ def build_svod_form_pdf(bundle, form_key, target):
         _draw_table_pdf(
             target,
             title=f"ВЕДОМОСТЬ: ШТАПИК — Сводная № {svod_num}",
-            subtitle=f"{dt_str}  |  Всего: {_fmt_num(total_s, 2)} м/п.",
+            subtitle=f"{dt_str} | Всего: {_fmt_num(total_s, 2)} м/п.",
             columns=cols,
             rows=rows,
             footer_text=f"ИТОГО штапика: {_fmt_num(total_s, 2)} м/п.",
@@ -1625,12 +1697,14 @@ def print_pdf_file_a4(pdf_path, printer_name=None):
                         for idx in range(len(pdf)):
                             pil_img = pdf[idx].render(scale=render_scale).to_pil()
                             pw, ph = pil_img.size
+                            if (pw > ph and horz_res < vert_res) or (pw < ph and horz_res > vert_res):
+                                pil_img = pil_img.rotate(90, expand=True)
+                                pw, ph = pil_img.size
                             fit_scale = min(horz_res / float(pw), vert_res / float(ph))
                             dst_w = max(1, int(round(pw * fit_scale)))
                             dst_h = max(1, int(round(ph * fit_scale)))
                             dst_x = (horz_res - dst_w) // 2
                             dst_y = (vert_res - dst_h) // 2
-
                             gray = pil_img.convert("L")
                             if gray.size != (dst_w, dst_h):
                                 gray = gray.resize((dst_w, dst_h), Image.LANCZOS)
@@ -1784,5 +1858,4 @@ def export_svod_to_excel(bundle, filepath):
         ],
         [18, 14, 10, 10, 11, 10, 16, 18, 22],
     )
-
     wb.save(filepath)

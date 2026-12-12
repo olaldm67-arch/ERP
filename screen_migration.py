@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 7: screen_migration.py (Версия 5.9)
+Модуль 7: screen_migration.py (Версия 6.0)
 Визуальный интерфейс для запуска синхронизации MS Access и DBF в MySQL.
-Потокобезопасное обновление виджетов с защитой от закрытия окна во время работы.
+  - Полностью убрана выгрузка растровых JPG.
+  - Поддержка работы в компактном всплывающем окне `MigrationDialog` поверх экрана «Заказы»
+    с защитой от закрытия во время работы и автообновлением таблицы заказов после завершения.
+  - Потокобезопасное обновление виджетов.
 """
 
 import tkinter as tk
@@ -46,9 +49,11 @@ class TextHandler(logging.Handler):
 
 
 class MigrationFrame(ttk.Frame):
-    def __init__(self, parent, on_back_to_vybor=None):
+    def __init__(self, parent, on_back_to_vybor=None, on_migration_finished=None, on_close=None):
         super().__init__(parent)
         self.on_back_to_vybor = on_back_to_vybor
+        self.on_migration_finished = on_migration_finished
+        self.on_close = on_close
         self.is_running = False
         self._log_handler = None
 
@@ -63,21 +68,25 @@ class MigrationFrame(ttk.Frame):
         top_bar.pack(side=tk.TOP, fill=tk.X)
 
         if self.on_back_to_vybor:
-            ttk.Button(top_bar, text="← К Выбору заказов", command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 10))
+            ttk.Button(top_bar, text="← К Заказам", command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 10))
 
         self.btn_start = tk.Button(
             top_bar,
             text="▶ ЗАПУСТИТЬ СИНХРОНИЗАЦИЮ БД",
             bg="#2563eb", fg="#ffffff",
             activebackground="#1d4ed8", activeforeground="#ffffff",
-            font=("Segoe UI", 10, "bold"),
-            relief=tk.FLAT, padx=16, pady=6, cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+            relief=tk.FLAT, padx=14, pady=5, cursor="hand2",
             command=self.start_migration
         )
         self.btn_start.pack(side=tk.LEFT)
 
         self.lbl_status = ttk.Label(top_bar, text="Готов к работе", font=("Segoe UI", 9, "bold"), foreground="#475569")
-        self.lbl_status.pack(side=tk.LEFT, padx=15)
+        self.lbl_status.pack(side=tk.LEFT, padx=12)
+
+        if self.on_close:
+            self.btn_close = ttk.Button(top_bar, text="✕ Закрыть", command=self.on_close)
+            self.btn_close.pack(side=tk.RIGHT)
 
         env_bar = ttk.Frame(self, padding=(10, 2))
         env_bar.pack(side=tk.TOP, fill=tk.X)
@@ -89,8 +98,8 @@ class MigrationFrame(ttk.Frame):
         ).pack(side=tk.LEFT)
 
         # --- ОБЛАСТЬ ЛОГОВ ---
-        log_frame = ttk.LabelFrame(self, text=" Журнал синхронизации (Лог операций) ", padding=8)
-        log_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=5)
+        log_frame = ttk.LabelFrame(self, text=" Журнал синхронизации (Лог операций) ", padding=6)
+        log_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(4, 8))
 
         self.txt_logs = tk.Text(log_frame, font=("Consolas", 9), bg="#0f172a", fg="#e2e8f0", wrap="word")
         sb_y = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.txt_logs.yview)
@@ -132,13 +141,16 @@ class MigrationFrame(ttk.Frame):
         confirm = messagebox.askyesno(
             "Подтверждение",
             "Запустить синхронизацию MS Access и миграцию DBF в MySQL?\n\n"
-            "Во время работы не закрывайте программу."
+            "Во время работы не закрывайте окно.",
+            parent=self.winfo_toplevel(),
         )
         if not confirm:
             return
 
         self.is_running = True
         self.btn_start.configure(state="disabled", bg="#94a3b8")
+        if hasattr(self, "btn_close"):
+            self.btn_close.configure(state="disabled")
         self.lbl_status.configure(text="Выполняется обновление БД (Access / DBF)...", foreground="#b45309")
 
         self.txt_logs.configure(state="normal")
@@ -164,10 +176,12 @@ class MigrationFrame(ttk.Frame):
 
     def _run_migration_thread(self):
         log = logging.getLogger('sync')
+        success = False
         try:
             rc = migration_engine.main()
+            success = (rc == 0)
 
-            if rc == 0:
+            if success:
                 self._safe_ui(lambda: self.lbl_status.configure(
                     text="✅ Синхронизация БД успешно завершена", foreground="#15803d"
                 ))
@@ -184,4 +198,57 @@ class MigrationFrame(ttk.Frame):
 
         finally:
             self.is_running = False
-            self._safe_ui(lambda: self.btn_start.configure(state="normal", bg="#2563eb"))
+
+            def _finish_ui():
+                self.btn_start.configure(state="normal", bg="#2563eb")
+                if hasattr(self, "btn_close"):
+                    self.btn_close.configure(state="normal")
+                if self.on_migration_finished:
+                    try:
+                        self.on_migration_finished(success)
+                    except Exception:
+                        pass
+
+            self._safe_ui(_finish_ui)
+
+
+class MigrationDialog(tk.Toplevel):
+    """Компактное всплывающее окно миграции БД поверх главного окна «Заказы»."""
+
+    def __init__(self, parent, on_migration_finished=None):
+        super().__init__(parent)
+        self.title("Добавление данных — Синхронизация БД")
+        self.transient(parent)
+        self.minsize(640, 360)
+
+        win_w, win_h = 800, 470
+        scr_w, scr_h = self.winfo_screenwidth(), self.winfo_screenheight()
+        try:
+            px = parent.winfo_rootx() + (parent.winfo_width() - win_w) // 2
+            py = parent.winfo_rooty() + (parent.winfo_height() - win_h) // 2
+        except Exception:
+            px, py = (scr_w - win_w) // 2, (scr_h - win_h) // 2
+        px = max(20, min(px, scr_w - win_w - 20))
+        py = max(20, min(py, scr_h - win_h - 45))
+        self.geometry(f"{win_w}x{win_h}+{px}+{py}")
+
+        self.frame = MigrationFrame(
+            self,
+            on_back_to_vybor=None,
+            on_migration_finished=on_migration_finished,
+            on_close=self.try_close,
+        )
+        self.frame.pack(fill=tk.BOTH, expand=True)
+
+        self.protocol("WM_DELETE_WINDOW", self.try_close)
+        self.bind("<Escape>", lambda _e: self.try_close())
+
+    def try_close(self):
+        if self.frame.is_running:
+            messagebox.showwarning(
+                "Синхронизация выполняется",
+                "Дождитесь завершения синхронизации БД перед закрытием окна.",
+                parent=self,
+            )
+            return
+        self.destroy()

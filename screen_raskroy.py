@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 3: screen_raskroy.py (v5.8 — Автопривязка RASKROI_NUM = номер сводной + GET_LOCK)
+Модуль 3: screen_raskroy.py (v5.9 — Автопривязка RASKROI_NUM = № сводной + GET_LOCK + sync_bus)
 Экран «Раскрой» (RaskroyFrame):
   - Автоматический сбор профилей из CCALC.BASE7 в CCALC.PROFILE_PARAMS.
   - Оптимизирована работа с MySQL:
@@ -32,6 +32,7 @@ from cutting_engine import (
     get_scrap_threshold,
     run_cutting_with_mode
 )
+from sync_bus import bump_sync_state
 from cnc_engine import (
     TEMPLATE_PROFILES,
     TEMP_PROFILE_TABLE,
@@ -2004,6 +2005,11 @@ class RaskroyFrame(ttk.Frame):
                 if rows_to_insert:
                     cur.executemany(insert_sql, rows_to_insert)
 
+                bump_sync_state(
+                    ["RASKROI", "ORDERS"],
+                    note=f"Раскрой № {raskroi_num} ({len(self.current_zaknums)} зак.)",
+                    conn=conn,
+                )
                 conn.commit()
 
             self.saved_raskroi_num = raskroi_num

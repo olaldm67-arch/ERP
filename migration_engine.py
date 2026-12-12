@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
 # ============================================================
-#  migration_engine.py (Версия 2.10 — Адаптивные пути Офис / Ноутбук,
-#  синхронизация workshop.CCALC по ZAKNUM)
+#  migration_engine.py (Версия 3.1 — Многопользовательская координация:
+#    • LIST11 обновляется напрямую из 2010.mdb [Лист1] под GET_LOCK + проверка свежести
+#    • Новые заказы попадают в LIST1 из BASE1 + BASE4 + LIST11 с заявка = 999
+#    • При обновлении NOM из УЧЕТ.mdb сохраняется столбец PACET (да/нет)
+#    • Полная миграция защищена GET_LOCK и уведомляет другие ПК через sync_bus
+#    • Синхронизация workshop.CCALC по ZAKNUM с индексом idx_ccalc_zaknum)
 # ============================================================
 
 import sys
@@ -15,6 +19,12 @@ import pyodbc
 from dbfread import DBF
 
 import config_db
+from sync_bus import (
+    bump_sync_state,
+    is_area_fresh,
+    acquire_named_lock,
+    release_named_lock,
+)
 
 MIGRATE_TABLES = ['BASE1', 'BASE3', 'BASE4', 'BASE6',
                   'BASE7', 'BASE8', 'BASE10', 'BASE14']
@@ -22,14 +32,17 @@ MIGRATE_TABLES = ['BASE1', 'BASE3', 'BASE4', 'BASE6',
 BATCH_SIZE = 1000
 IO_BUFFER_SIZE = 8 * 1024 * 1024
 
-# Поля LIST1, управляемые в ERP (main_erp.py / screen_raskroy.py):
+ACCESS_SYNC_LOCK = 'erp_access_sync_lock'
+FULL_MIGRATION_LOCK = 'erp_full_migration_lock'
+
+# Поля LIST1, управляемые в ERP (main_erp.py / screen_svodnaya.py / screen_raskroy.py):
 LIST1_PROTECTED_COLS = {
-    'списан', 'stage_1', 'stage_2', 'stage_3', 'stage_4', 'stage_5', 'raskroi_num'
+    'списан', 'заявка', 'дат', 'stage_1', 'stage_2', 'stage_3', 'stage_4', 'stage_5', 'raskroi_num'
 }
-LIST1_KEEP_IF_FILLED_COLS = {'заявка'}
 
 REQUIRED_INDEXES = [
     ('NOM',       'idx_nom_matart',       '`MATART`(50)',          True),
+    ('LIST1',     'idx_list1_zayavka',    '`заявка`',              True),
     ('BASE1',     'idx_base1_zaknum',     '`ZAKNUM`',              True),
     ('BASE3',     'idx_base3_zaknum',     '`ZAKNUM`',              True),
     ('BASE4',     'idx_base4_zak_kon',    '`ZAKNUM`, `KONNAME`(50)', True),
@@ -54,18 +67,20 @@ def _get_dbf_dir() -> Path:
 def _get_access_paths():
     acc_dir = Path(config_db.ACCESS_DIR)
     mdb_2010 = acc_dir / '2010.mdb'
-    mdb_2007 = acc_dir / 'СПИСАНИЕ 2007.mdb'
     mdb_uchet = acc_dir / 'УЧЕТ.mdb'
-    cfg = {
-        mdb_2007: {
-            'Лист1': 'LIST1',
-            'Лист11': 'LIST11',
-        },
-        mdb_uchet: {
-            'ном': 'NOM',
-        },
-    }
-    return acc_dir, mdb_2010, mdb_2007, mdb_uchet, cfg
+    return acc_dir, mdb_2010, mdb_uchet
+
+
+def _find_col(cols, exact_list, substr_list=()):
+    cmap = {c.strip().lower(): c for c in cols}
+    for cand in exact_list:
+        if cand.lower() in cmap:
+            return cmap[cand.lower()]
+    for c in cols:
+        cl = c.strip().lower()
+        if any(sub.lower() in cl for sub in substr_list):
+            return c
+    return None
 
 
 def _get_reports_sql():
@@ -279,7 +294,7 @@ def ensure_indexes():
         conn.close()
 
 
-# ================== МИГРАЦИЯ ACCESS ==================
+# ================== МИГРАЦИЯ ACCESS (2010.mdb -> LIST11, УЧЕТ.mdb -> NOM) ==================
 def get_mysql_type(type_code, display_size):
     if type_code == int:
         return "INT"
@@ -313,38 +328,20 @@ def _open_access_conn(mdb_path: Path):
     )
 
 
-def _read_access_pair_map(mdb_path: Path, table_name: str, target_col_names: tuple):
+def _sync_single_access_table(my_conn, mdb_path: Path, acc_tbl: str, my_tbl: str,
+                              preserve_nom_pacet=False, upsert_on_zak=False, silent=False):
+    src_db = config_db.SRC_DB
     if not mdb_path.exists():
         raise FileNotFoundError(f'Файл Access не найден: {mdb_path}')
 
+    t0 = time.time()
     acc_conn = _open_access_conn(mdb_path)
     acc_cur = None
     try:
         acc_cur = acc_conn.cursor()
-        acc_cur.execute(f'SELECT TOP 1 * FROM [{table_name}]')
-        cols = [c[0] for c in acc_cur.description]
-
-        pk_col = next((c for c in cols if c.strip().lower() in ('заказчи', 'заказчик', 'zaknum')), None)
-        val_col = next((c for c in cols if c.strip().lower() in target_col_names), None)
-
-        if not pk_col:
-            raise RuntimeError(f'В {mdb_path.name} [{table_name}] не найден столбец заказа (Заказчи/ZAKNUM).')
-        if not val_col:
-            raise RuntimeError(f'В {mdb_path.name} [{table_name}] не найден столбец {target_col_names}.')
-
-        acc_cur.execute(f'SELECT [{pk_col}], [{val_col}] FROM [{table_name}] WHERE [{pk_col}] IS NOT NULL')
-        data_map = {}
-        for row in acc_cur.fetchall():
-            zak = clean_value(row[0])
-            if not zak:
-                continue
-            zak_str = str(zak).strip()
-            if not zak_str:
-                continue
-            val = clean_value(row[1])
-            if zak_str not in data_map or (val is not None and str(val).strip() != ''):
-                data_map[zak_str] = val
-        return data_map
+        acc_cur.execute(f'SELECT * FROM [{acc_tbl}]')
+        rows = acc_cur.fetchall()
+        desc = acc_cur.description
     finally:
         if acc_cur:
             try:
@@ -356,251 +353,263 @@ def _read_access_pair_map(mdb_path: Path, table_name: str, target_col_names: tup
         except Exception:
             pass
 
+    if not rows:
+        if not silent:
+            log.warning(f'   Таблица {mdb_path.name} [{acc_tbl}] пуста.')
+        return 0
 
-def force_update_ship_date_and_zayavka():
+    valid_cols = []
+    valid_indices = []
+    for idx, col in enumerate(desc):
+        c_name = col[0]
+        if c_name.lower().startswith('s_'):
+            continue
+        if preserve_nom_pacet and c_name.strip().lower() == 'pacet':
+            continue
+        valid_cols.append((c_name, col[1], col[2]))
+        valid_indices.append(idx)
+
+    if not valid_cols:
+        return 0
+
+    with my_conn.cursor(buffered=True) as my_cur:
+        col_defs = [f"`{c_name}` {get_mysql_type(c_type, d_size)}" for c_name, c_type, d_size in valid_cols]
+        my_cur.execute(
+            f"CREATE TABLE IF NOT EXISTS `{src_db}`.`{my_tbl}` "
+            f"({', '.join(col_defs)}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"
+        )
+
+        my_cur.execute(f"SHOW COLUMNS FROM `{src_db}`.`{my_tbl}`")
+        existing_cols = {r[0].strip().lower(): r[0] for r in my_cur.fetchall()}
+        for c_name, c_type, d_size in valid_cols:
+            if c_name.strip().lower() not in existing_cols:
+                try:
+                    my_cur.execute(
+                        f"ALTER TABLE `{src_db}`.`{my_tbl}` ADD COLUMN `{c_name}` {get_mysql_type(c_type, d_size)}"
+                    )
+                    existing_cols[c_name.strip().lower()] = c_name
+                except Exception:
+                    pass
+
+        saved_pacet_arts = set()
+        if preserve_nom_pacet:
+            if 'pacet' not in existing_cols:
+                my_cur.execute(f"ALTER TABLE `{src_db}`.`{my_tbl}` ADD COLUMN `PACET` TINYINT(1) NOT NULL DEFAULT 0")
+            try:
+                my_cur.execute(
+                    f"SELECT DISTINCT TRIM(`MATART`) FROM `{src_db}`.`{my_tbl}` "
+                    f"WHERE `PACET` = 1 AND `MATART` IS NOT NULL AND TRIM(`MATART`) != ''"
+                )
+                saved_pacet_arts = {str(r[0]).strip() for r in my_cur.fetchall() if r[0]}
+            except Exception:
+                saved_pacet_arts = set()
+
+        col_names = [f"`{existing_cols.get(c[0].strip().lower(), c[0])}`" for c in valid_cols]
+        placeholders = ", ".join(["%s"] * len(col_names))
+
+        primary_col = next(
+            (existing_cols.get(c[0].strip().lower(), c[0])
+             for c in valid_cols if c[0].strip().lower() in ('заказчи', 'заказчик', 'zaknum')),
+            None
+        )
+        primary_pos = (
+            next(i for i, c in enumerate(valid_cols) if c[0].strip().lower() in ('заказчи', 'заказчик', 'zaknum'))
+            if primary_col else None
+        )
+
+        if upsert_on_zak and primary_col:
+            my_cur.execute(f"DELETE FROM `{src_db}`.`{my_tbl}`")
+            upd_parts = [
+                f"{cn} = VALUES({cn})"
+                for cn in col_names
+                if cn.strip('`').lower() != primary_col.lower()
+            ]
+            if not upd_parts:
+                upd_parts = [f"`{primary_col}` = `{primary_col}`"]
+            insert_sql = (
+                f"INSERT INTO `{src_db}`.`{my_tbl}` ({', '.join(col_names)}) "
+                f"VALUES ({placeholders}) "
+                f"ON DUPLICATE KEY UPDATE {', '.join(upd_parts)}"
+            )
+        else:
+            my_cur.execute(f"DELETE FROM `{src_db}`.`{my_tbl}`")
+            insert_sql = (
+                f"INSERT INTO `{src_db}`.`{my_tbl}` ({', '.join(col_names)}) "
+                f"VALUES ({placeholders})"
+            )
+
+        batch = []
+        written = 0
+        for row in rows:
+            cleaned_row = tuple(clean_value(row[i]) for i in valid_indices)
+            if upsert_on_zak and primary_pos is not None:
+                pk_val = cleaned_row[primary_pos]
+                if pk_val is None or str(pk_val).strip() == '':
+                    continue
+            batch.append(cleaned_row)
+            written += 1
+            if len(batch) >= BATCH_SIZE:
+                my_cur.executemany(insert_sql, batch)
+                batch = []
+        if batch:
+            my_cur.executemany(insert_sql, batch)
+
+        if preserve_nom_pacet and saved_pacet_arts:
+            pacet_list = sorted(saved_pacet_arts)
+            for i in range(0, len(pacet_list), 500):
+                chunk = pacet_list[i:i + 500]
+                ph = ", ".join(["%s"] * len(chunk))
+                my_cur.execute(
+                    f"UPDATE `{src_db}`.`{my_tbl}` SET `PACET` = 1 WHERE TRIM(`MATART`) IN ({ph})",
+                    tuple(chunk),
+                )
+            if not silent:
+                log.info(f'         Сохранено отметок NOM.PACET: {len(pacet_list):,}')
+
+        my_conn.commit()
+        if not silent:
+            log.info(f'      [{acc_tbl}] -> `{my_tbl}`: {written:,} зап. за {time.time() - t0:.1f} сек')
+        return written
+
+
+def sync_list11_from_2010(silent=False, skip_if_fresh_minutes=None, updated_by=None):
+    """
+    Обновляет CCALC.LIST11 напрямую из 2010.mdb [Лист1] под GET_LOCK и подтягивает
+    актуальные «Дата отгрузки» / «Отливы» (номер машины) в CCALC.LIST1,
+    не затрагивая защищённые поля ERP (заявка, списан, stage_1..5, RASKROI_NUM).
+      - Если передан `skip_if_fresh_minutes` и другой ПК уже обновил LIST11 недавно,
+        чтение 2010.mdb по сети пропускается.
+      - После успешного обновления уведомляет все рабочие места через `ERP_SYNC_STATE`.
+    """
     t0 = time.time()
-    _, mdb_2010, mdb_2007, _, _ = _get_access_paths()
+    _, mdb_2010, _ = _get_access_paths()
     src_db = config_db.SRC_DB
 
-    log.info('=' * 60)
-    log.info(f'▶ ПРИНУДИТЕЛЬНОЕ ОБНОВЛЕНИЕ ИЗ ACCESS [{config_db.APP_ENV}]')
-    log.info(f'   Папка Access: {config_db.ACCESS_DIR}')
-
-    ship_map = _read_access_pair_map(mdb_2010, 'Лист1', ('дата отгрузки',))
-    zayavka_map = _read_access_pair_map(mdb_2007, 'Лист1', ('заявка',))
-
     my_conn = connect(src_db)
+    got_lock = False
     try:
-        with my_conn.cursor() as cur:
-            def _update_table_col(table_name, target_col_names, mapping):
-                cur.execute(f"SHOW COLUMNS FROM `{src_db}`.`{table_name}`")
-                cols = [r[0] for r in cur.fetchall()]
-                pk_col = next((c for c in cols if c.strip().lower() in ('заказчи', 'заказчик', 'заказ', 'zaknum')), None)
-                val_col = next((c for c in cols if c.strip().lower() in target_col_names), None)
-                if not pk_col or not val_col:
-                    return 0
-                sql = f"UPDATE `{src_db}`.`{table_name}` SET `{val_col}` = %s WHERE `{pk_col}` = %s"
-                items = [(val, zak) for zak, val in mapping.items()]
-                for i in range(0, len(items), BATCH_SIZE):
-                    cur.executemany(sql, items[i:i + BATCH_SIZE])
-                return len(items)
+        with my_conn.cursor(buffered=True) as cur_l:
+            got_lock = acquire_named_lock(cur_l, ACCESS_SYNC_LOCK, 0 if silent else 10)
+        if not got_lock:
+            if silent:
+                return {'skipped': True, 'reason': 'locked', 'ship_date': 0, 'zayavka': 0, 'list11_rows': 0, 'list1_updated': 0}
+            raise RuntimeError("Другой компьютер сейчас обновляет отгрузки из 2010.mdb. Повторите через несколько секунд.")
 
-            cnt_ship_11 = _update_table_col('LIST11', ('дата отгрузки',), ship_map)
-            _update_table_col('LIST1', ('дата отгрузки',), ship_map)
-            cnt_zayavka = _update_table_col('LIST1', ('заявка',), zayavka_map)
-            my_conn.commit()
+        if skip_if_fresh_minutes and is_area_fresh('LIST11', skip_if_fresh_minutes, conn=my_conn):
+            return {'skipped': True, 'reason': 'fresh', 'ship_date': 0, 'zayavka': 0, 'list11_rows': 0, 'list1_updated': 0}
 
-        log.info(
-            f'✅ Обновлено за {time.time() - t0:.1f} сек | '
-            f'Дата отгрузки (2010.mdb -> LIST11): {cnt_ship_11:,} | '
-            f'Заявка (СПИСАНИЕ 2007.mdb -> LIST1): {cnt_zayavka:,}'
+        if not silent:
+            log.info('=' * 60)
+            log.info(f'▶ ОБНОВЛЕНИЕ ОТГРУЗОК: 2010.mdb [Лист1] -> {src_db}.LIST11')
+
+        written = _sync_single_access_table(
+            my_conn, mdb_2010, 'Лист1', 'LIST11',
+            preserve_nom_pacet=False, upsert_on_zak=True, silent=silent,
         )
-        return {'ship_date': cnt_ship_11, 'zayavka': cnt_zayavka}
+
+        updated_l1 = 0
+        with my_conn.cursor(buffered=True) as cur:
+            cur.execute(f"SHOW TABLES FROM `{src_db}` LIKE 'LIST1'")
+            if cur.fetchone():
+                cur.execute(f"SHOW COLUMNS FROM `{src_db}`.`LIST1`")
+                c1 = [r[0] for r in cur.fetchall()]
+                cur.execute(f"SHOW COLUMNS FROM `{src_db}`.`LIST11`")
+                c11 = [r[0] for r in cur.fetchall()]
+
+                c1_zak = _find_col(c1, ['Заказчи', 'Заказчик', 'ZAKNUM'], ['заказч', 'zakaz'])
+                c11_zak = _find_col(c11, ['Заказчи', 'Заказчик', 'ZAKNUM'], ['заказч', 'zakaz'])
+                c1_ship = _find_col(c1, ['Дата отгрузки', 'дата отгрузки'], ['отгруз'])
+                c11_ship = _find_col(c11, ['Дата отгрузки', 'дата отгрузки'], ['отгруз'])
+                c1_car = _find_col(c1, ['Отливы', 'отливы'], [])
+                c11_car = _find_col(c11, ['Отливы', 'отливы'], [])
+
+                if c1_zak and c11_zak and (c1_ship and c11_ship):
+                    set_parts = [f"t1.`{c1_ship}` = t11.`{c11_ship}`"]
+                    if c1_car and c11_car:
+                        set_parts.append(f"t1.`{c1_car}` = t11.`{c11_car}`")
+                    cur.execute(
+                        f"UPDATE `{src_db}`.`LIST1` t1 "
+                        f"INNER JOIN `{src_db}`.`LIST11` t11 ON t1.`{c1_zak}` = t11.`{c11_zak}` "
+                        f"SET {', '.join(set_parts)}"
+                    )
+                    updated_l1 = cur.rowcount
+
+        bump_sync_state(
+            ['LIST11', 'ORDERS'],
+            updated_by=updated_by,
+            note=f'Обновление LIST11 (2010.mdb: {written} строк)',
+            conn=my_conn,
+        )
+        my_conn.commit()
+
+        if not silent:
+            log.info(
+                f'✅ LIST11 обновлён за {time.time() - t0:.1f} сек | '
+                f'Строк в LIST11: {written:,} | Обновлено отгрузок в LIST1: {updated_l1:,}'
+            )
+        return {
+            'skipped': False,
+            'ship_date': written,
+            'zayavka': 0,
+            'list11_rows': written,
+            'list1_updated': updated_l1,
+        }
     except Exception:
-        my_conn.rollback()
+        try:
+            my_conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
+        if got_lock:
+            release_named_lock(my_conn, ACCESS_SYNC_LOCK)
         my_conn.close()
+
+
+# Алиас для совместимости с внешними модулями
+sync_list11_from_2010_mdb = sync_list11_from_2010
+
+
+def force_update_ship_date_and_zayavka():
+    """Совместимость с кнопками обновления Access в main_erp.py / screen_workshop.py."""
+    return sync_list11_from_2010(silent=False)
 
 
 def run_access_migration():
     src_db = config_db.SRC_DB
-    acc_dir, _, _, _, access_cfg = _get_access_paths()
+    acc_dir, mdb_2010, mdb_uchet = _get_access_paths()
 
     log.info('=' * 60)
     log.info(f'▶ МИГРАЦИЯ ACCESS -> {src_db} (источник: {acc_dir})')
-
     has_errors = False
-    my_conn = None
-    my_cur = None
 
+    # 1. 2010.mdb [Лист1] -> LIST11 (без СПИСАНИЕ 2007.mdb)
+    try:
+        sync_list11_from_2010(silent=False)
+    except Exception as e:
+        log.error(f'❌ Ошибка обновления LIST11 из {mdb_2010.name}: {e}')
+        has_errors = True
+
+    # 2. УЧЕТ.mdb [ном] -> NOM (с сохранением столбца PACET)
+    my_conn = None
     try:
         my_conn = connect(src_db)
-        my_cur = my_conn.cursor()
-
-        for mdb_path, tables_map in access_cfg.items():
-            if not mdb_path.exists():
-                log.error(f'❌ Файл базы Access не найден: {mdb_path}')
-                has_errors = True
-                continue
-
-            log.info(f'   Открываю базу {mdb_path.name}...')
-
-            try:
-                acc_conn = _open_access_conn(mdb_path)
-            except Exception as e:
-                log.error(f"❌ {e}")
-                has_errors = True
-                continue
-
-            acc_cur = None
-            try:
-                acc_cur = acc_conn.cursor()
-
-                for acc_tbl, my_tbl in tables_map.items():
-                    t0 = time.time()
-                    log.info(f'      Синхронизация [{acc_tbl}] -> `{my_tbl}`...')
-                    try:
-                        acc_cur.execute(f'SELECT * FROM [{acc_tbl}]')
-                        rows = acc_cur.fetchall()
-                    except pyodbc.Error as e:
-                        log.error(f'         ❌ Ошибка чтения [{acc_tbl}]: {e}')
-                        has_errors = True
-                        continue
-
-                    if not rows:
-                        log.warning(f'         Таблица [{acc_tbl}] пуста или не найдена.')
-                        continue
-
-                    valid_cols = []
-                    valid_indices = []
-                    for idx, col in enumerate(acc_cur.description):
-                        c_name = col[0]
-                        if c_name.lower().startswith('s_'):
-                            continue
-                        c_type, d_size = col[1], col[2]
-                        valid_cols.append((c_name, c_type, d_size))
-                        valid_indices.append(idx)
-
-                    if not valid_cols:
-                        log.warning(f'         Нет доступных для миграции колонок в [{acc_tbl}]')
-                        continue
-
-                    try:
-                        col_defs = [
-                            f"`{c_name}` {get_mysql_type(c_type, d_size)}"
-                            for c_name, c_type, d_size in valid_cols
-                        ]
-                        create_sql = (
-                            f"CREATE TABLE IF NOT EXISTS `{src_db}`.`{my_tbl}` "
-                            f"({', '.join(col_defs)}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;"
-                        )
-                        my_cur.execute(create_sql)
-
-                        primary_col = next(
-                            (c[0] for c in valid_cols if c[0].lower() in ('заказчи', 'заказчик', 'zaknum')),
-                            None
-                        )
-                        primary_pos = (
-                            next(i for i, c in enumerate(valid_cols) if c[0] == primary_col)
-                            if primary_col else None
-                        )
-                        col_names = [f"`{c[0]}`" for c in valid_cols]
-                        placeholders = ", ".join(["%s"] * len(col_names))
-
-                        if my_tbl == 'LIST1':
-                            if not primary_col:
-                                log.error('         ❌ В LIST1 не найден ключевой столбец заказа — пропуск во избежание дублей.')
-                                has_errors = True
-                                continue
-
-                            my_cur.execute(
-                                f"SHOW INDEX FROM `{src_db}`.`{my_tbl}` "
-                                f"WHERE Non_unique = 0 AND Column_name = %s",
-                                (primary_col,)
-                            )
-                            has_unique = bool(my_cur.fetchall())
-
-                            if not has_unique:
-                                try:
-                                    my_cur.execute(
-                                        f"ALTER TABLE `{src_db}`.`{my_tbl}` "
-                                        f"ADD UNIQUE INDEX `idx_pk_list1` (`{primary_col}`(100))"
-                                    )
-                                    has_unique = True
-                                except Exception as idx_err:
-                                    my_conn.rollback()
-                                    log.error(
-                                        f"         ❌ Не удалось создать уникальный индекс `idx_pk_list1` "
-                                        f"на `{primary_col}`: {idx_err}"
-                                    )
-                                    has_errors = True
-                                    continue
-
-                            update_parts = []
-                            for c_name, _, _ in valid_cols:
-                                c_low = c_name.strip().lower()
-                                if c_name == primary_col or c_low in LIST1_PROTECTED_COLS:
-                                    continue
-                                if c_low in LIST1_KEEP_IF_FILLED_COLS:
-                                    update_parts.append(
-                                        f"`{c_name}` = IF(`{c_name}` IS NULL OR TRIM(`{c_name}`) = '', "
-                                        f"VALUES(`{c_name}`), `{c_name}`)"
-                                    )
-                                else:
-                                    update_parts.append(f"`{c_name}` = VALUES(`{c_name}`)")
-
-                            if not update_parts:
-                                update_parts.append(f"`{primary_col}` = `{primary_col}`")
-
-                            insert_sql = (
-                                f"INSERT INTO `{src_db}`.`{my_tbl}` ({', '.join(col_names)}) "
-                                f"VALUES ({placeholders}) "
-                                f"ON DUPLICATE KEY UPDATE {', '.join(update_parts)}"
-                            )
-                        else:
-                            my_cur.execute(f"DELETE FROM `{src_db}`.`{my_tbl}`")
-                            insert_sql = (
-                                f"INSERT INTO `{src_db}`.`{my_tbl}` ({', '.join(col_names)}) "
-                                f"VALUES ({placeholders})"
-                            )
-
-                        batch = []
-                        written = 0
-                        skipped_empty_pk = 0
-
-                        for row in rows:
-                            cleaned_row = tuple(clean_value(row[i]) for i in valid_indices)
-                            if my_tbl == 'LIST1' and primary_pos is not None:
-                                pk_val = cleaned_row[primary_pos]
-                                if pk_val is None or str(pk_val).strip() == '':
-                                    skipped_empty_pk += 1
-                                    continue
-
-                            batch.append(cleaned_row)
-                            written += 1
-
-                            if len(batch) >= BATCH_SIZE:
-                                my_cur.executemany(insert_sql, batch)
-                                batch = []
-
-                        if batch:
-                            my_cur.executemany(insert_sql, batch)
-
-                        my_conn.commit()
-                        skip_note = f' (пропущено без № заказа: {skipped_empty_pk})' if skipped_empty_pk else ''
-                        log.info(f'         Записано/Обновлено: {written:,} зап. за {time.time() - t0:.1f} сек{skip_note}')
-
-                    except Exception as tbl_err:
-                        my_conn.rollback()
-                        log.error(f'         ❌ Ошибка записи `{my_tbl}` (выполнен rollback): {tbl_err}')
-                        has_errors = True
-
-            finally:
-                if acc_cur:
-                    try:
-                        acc_cur.close()
-                    except Exception:
-                        pass
-                try:
-                    acc_conn.close()
-                except Exception:
-                    pass
-
+        log.info(f'   Открываю базу {mdb_uchet.name}...')
+        _sync_single_access_table(
+            my_conn, mdb_uchet, 'ном', 'NOM',
+            preserve_nom_pacet=True, upsert_on_zak=False,
+        )
+        bump_sync_state(['NOM'], note='Обновление справочника NOM (УЧЕТ.mdb)', conn=my_conn)
+        my_conn.commit()
     except Exception as e:
-        log.error(f'❌ Критическая ошибка миграции Access: {e}')
-        has_errors = True
         if my_conn:
             try:
                 my_conn.rollback()
             except Exception:
                 pass
+        log.error(f'❌ Ошибка обновления NOM из {mdb_uchet.name}: {e}')
+        has_errors = True
     finally:
-        if my_cur:
-            try:
-                my_cur.close()
-            except Exception:
-                pass
         if my_conn:
             try:
                 my_conn.close()
@@ -608,6 +617,193 @@ def run_access_migration():
                 pass
 
     return not has_errors
+
+
+# ================== СИНХРОНИЗАЦИЯ LIST1 ИЗ BASE1 (+ BASE4 / LIST11), НОВЫЕ -> 999 ==================
+def sync_list1_from_base1():
+    """
+    Добавляет в CCALC.LIST1 все новые заказы из CCALC.BASE1 (которых ещё нет в LIST1)
+    с номером сводной `заявка = 999` (не распределены) и подтягивает данные из BASE4 и LIST11.
+    Существующие строки LIST1 в защищённых полях (заявка, списан, stage_1..5) НЕ трогаются.
+    """
+    src_db = config_db.SRC_DB
+    log.info('─' * 60)
+    log.info(f'▶ СИНХРОНИЗАЦИЯ ЗАКАЗОВ: {src_db}.BASE1 -> {src_db}.LIST1 (новые -> заявка = 999)')
+    t0 = time.time()
+
+    conn = connect(src_db)
+    try:
+        with conn.cursor(buffered=True) as cur:
+            cur.execute(f"SHOW TABLES FROM `{src_db}` LIKE 'BASE1'")
+            if not cur.fetchone():
+                log.warning('   Таблица BASE1 не найдена — пропуск.')
+                return 0
+            cur.execute(f"SHOW TABLES FROM `{src_db}` LIKE 'LIST1'")
+            if not cur.fetchone():
+                log.warning('   Таблица LIST1 не найдена — пропуск.')
+                return 0
+
+            cur.execute(f"SHOW COLUMNS FROM `{src_db}`.`LIST1`")
+            c1 = [r[0] for r in cur.fetchall()]
+            c1_zak = _find_col(c1, ['Заказчи', 'Заказчик', 'ZAKNUM'], ['заказч', 'zakaz']) or c1[0]
+            c1_zay = _find_col(c1, ['заявка', 'Заявка'], ['заявк'])
+            c1_date = _find_col(c1, ['Дата заявки', 'дата заявки'], ['дата заяв'])
+            c1_prof = _find_col(c1, ['Проф', 'проф'], ['проф'])
+            c1_kol = _find_col(c1, ['Кол-во', 'кол-во'], ['кол-во'])
+            c1_mkv = _find_col(c1, ['мкв', 'Мкв'], ['мкв'])
+            c1_ship = _find_col(c1, ['Дата отгрузки', 'дата отгрузки'], ['отгруз'])
+            c1_kom = _find_col(c1, ['комент', 'Комент'], ['комен'])
+            c1_car = _find_col(c1, ['Отливы', 'отливы'], [])
+
+            cur.execute(f"SHOW COLUMNS FROM `{src_db}`.`BASE1`")
+            cb1 = [r[0] for r in cur.fetchall()]
+            b1_date = _find_col(cb1, ['ZAKDATE', 'DATEZAK', 'DATAZAK', 'DATE', 'DATA'], ['date', 'data'])
+            b1_prof = _find_col(cb1, ['PROIZVOD', 'PROF', 'SYSTEMNAME'], ['proizv', 'prof'])
+            b1_kom = _find_col(cb1, ['PRIM', 'KOMENT', 'COMMENT', 'PRIMPROIZV'], ['prim', 'koment'])
+
+            sel_b1_date = f"MAX(b1.`{b1_date}`)" if b1_date else "CURDATE()"
+            sel_b1_prof = f"MAX(b1.`{b1_prof}`)" if b1_prof else "''"
+            sel_b1_kom = f"MAX(b1.`{b1_kom}`)" if b1_kom else "''"
+
+            cur.execute(f"""
+                SELECT
+                    TRIM(b1.ZAKNUM) AS ZAKNUM,
+                    {sel_b1_date} AS D_ZAY,
+                    {sel_b1_prof} AS PROF_B1,
+                    {sel_b1_kom} AS KOM_B1
+                FROM `{src_db}`.`BASE1` b1
+                WHERE b1.ZAKNUM IS NOT NULL AND TRIM(b1.ZAKNUM) != ''
+                  AND NOT EXISTS (
+                      SELECT 1 FROM `{src_db}`.`LIST1` l1
+                      WHERE TRIM(l1.`{c1_zak}`) = TRIM(b1.ZAKNUM)
+                  )
+                GROUP BY TRIM(b1.ZAKNUM)
+            """)
+            new_rows = cur.fetchall()
+            if not new_rows:
+                log.info(f'   Новых заказов в BASE1 нет (проверено за {time.time() - t0:.1f} сек)')
+                return 0
+
+            new_zaks = [str(r[0]).strip() for r in new_rows if r[0]]
+            ph = ", ".join(["%s"] * len(new_zaks))
+
+            b4_map = {}
+            try:
+                cur.execute(
+                    f"SELECT TRIM(ZAKNUM), SUM(COALESCE(KOLVO, 0)), SUM(COALESCE(PLMKV, 0)) "
+                    f"FROM `{src_db}`.`BASE4` WHERE TRIM(ZAKNUM) IN ({ph}) GROUP BY TRIM(ZAKNUM)",
+                    tuple(new_zaks),
+                )
+                for zk, kv, mkv in cur.fetchall():
+                    b4_map[str(zk).strip()] = (int(round(float(kv or 0))), float(mkv or 0.0))
+            except Exception:
+                pass
+
+            b3_prof = {}
+            try:
+                cur.execute(
+                    f"SELECT TRIM(ZAKNUM), MAX(NULLIF(TRIM(PROIZVOD), '')) "
+                    f"FROM `{src_db}`.`BASE3` WHERE TRIM(ZAKNUM) IN ({ph}) GROUP BY TRIM(ZAKNUM)",
+                    tuple(new_zaks),
+                )
+                for zk, pr in cur.fetchall():
+                    if pr:
+                        b3_prof[str(zk).strip()] = str(pr).strip()
+            except Exception:
+                pass
+
+            l11_map = {}
+            try:
+                cur.execute(f"SHOW TABLES FROM `{src_db}` LIKE 'LIST11'")
+                if cur.fetchone():
+                    cur.execute(f"SHOW COLUMNS FROM `{src_db}`.`LIST11`")
+                    c11 = [r[0] for r in cur.fetchall()]
+                    c11_zak = _find_col(c11, ['Заказчи', 'Заказчик', 'ZAKNUM'], ['заказч', 'zakaz'])
+                    c11_ship = _find_col(c11, ['Дата отгрузки', 'дата отгрузки'], ['отгруз'])
+                    c11_prof = _find_col(c11, ['Проф', 'проф'], ['проф'])
+                    c11_kom = _find_col(c11, ['комент', 'Комент'], ['комен'])
+                    c11_car = _find_col(c11, ['Отливы', 'отливы'], [])
+                    if c11_zak:
+                        s_sh = f"MAX(`{c11_ship}`)" if c11_ship else "NULL"
+                        s_pr = f"MAX(`{c11_prof}`)" if c11_prof else "''"
+                        s_km = f"MAX(`{c11_kom}`)" if c11_kom else "''"
+                        s_cr = f"MAX(`{c11_car}`)" if c11_car else "NULL"
+                        cur.execute(
+                            f"SELECT TRIM(`{c11_zak}`), {s_sh}, {s_pr}, {s_km}, {s_cr} "
+                            f"FROM `{src_db}`.`LIST11` WHERE TRIM(`{c11_zak}`) IN ({ph}) GROUP BY TRIM(`{c11_zak}`)",
+                            tuple(new_zaks),
+                        )
+                        for zk, sh, pr, km, cr in cur.fetchall():
+                            l11_map[str(zk).strip()] = (sh, clean_value(pr) or '', clean_value(km) or '', cr)
+            except Exception:
+                pass
+
+            ins_cols = [c1_zak]
+            if c1_zay:
+                ins_cols.append(c1_zay)
+            if c1_date:
+                ins_cols.append(c1_date)
+            if c1_prof:
+                ins_cols.append(c1_prof)
+            if c1_kol:
+                ins_cols.append(c1_kol)
+            if c1_mkv:
+                ins_cols.append(c1_mkv)
+            if c1_ship:
+                ins_cols.append(c1_ship)
+            if c1_kom:
+                ins_cols.append(c1_kom)
+            if c1_car:
+                ins_cols.append(c1_car)
+
+            cols_sql = ", ".join(f"`{c}`" for c in ins_cols)
+            ph_ins = ", ".join(["%s"] * len(ins_cols))
+            ins_sql = f"INSERT IGNORE INTO `{src_db}`.`LIST1` ({cols_sql}) VALUES ({ph_ins})"
+
+            batch = []
+            for zk_raw, d_zay_raw, prof_b1, kom_b1 in new_rows:
+                zk = str(zk_raw).strip()
+                kv, mkv = b4_map.get(zk, (0, 0.0))
+                l11_sh, l11_pr, l11_km, l11_cr = l11_map.get(zk, (None, '', '', None))
+                d_zay_obj = config_db.parse_db_date(d_zay_raw) or date.today()
+                prof_val = l11_pr or clean_value(prof_b1) or b3_prof.get(zk, '')
+                kom_val = l11_km or clean_value(kom_b1) or ''
+
+                rec_vals = [zk]
+                if c1_zay:
+                    rec_vals.append(999)
+                if c1_date:
+                    rec_vals.append(d_zay_obj)
+                if c1_prof:
+                    rec_vals.append(str(prof_val)[:255])
+                if c1_kol:
+                    rec_vals.append(kv)
+                if c1_mkv:
+                    rec_vals.append(round(mkv, 3))
+                if c1_ship:
+                    rec_vals.append(l11_sh)
+                if c1_kom:
+                    rec_vals.append(str(kom_val)[:255])
+                if c1_car:
+                    rec_vals.append(l11_cr)
+                batch.append(tuple(rec_vals))
+
+            for i in range(0, len(batch), BATCH_SIZE):
+                cur.executemany(ins_sql, batch[i:i + BATCH_SIZE])
+
+            bump_sync_state(
+                ['ORDERS', 'SVOD'],
+                note=f'Новые заказы из BASE1 (+{len(batch)})',
+                conn=conn,
+            )
+            conn.commit()
+            log.info(f'✅ Добавлено новых заказов в LIST1 (сводная = 999): {len(batch):,} за {time.time() - t0:.1f} сек')
+            return len(batch)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 # ================== БЫСТРАЯ МИГРАЦИЯ DBF ==================
@@ -794,19 +990,38 @@ def run_reports():
 def main():
     log_path = setup_logging()
     log.info('=' * 60)
-    log.info(f'CCalc_Sync v2.10 [{config_db.APP_ENV} -> {config_db.DB_HOST}] | {datetime.now():%Y-%m-%d %H:%M:%S}')
+    log.info(f'CCalc_Sync v3.1 [{config_db.APP_ENV} -> {config_db.DB_HOST}] | {datetime.now():%Y-%m-%d %H:%M:%S}')
     log.info(f'Лог: {log_path}')
     log.info('=' * 60)
 
     t0 = time.time()
+    lock_conn = None
+    got_lock = False
     try:
+        lock_conn = connect(config_db.SRC_DB)
+        with lock_conn.cursor(buffered=True) as cur_l:
+            got_lock = acquire_named_lock(cur_l, FULL_MIGRATION_LOCK, 5)
+        if not got_lock:
+            log.error('❌ Миграция уже выполняется на другом компьютере. Повторите попытку позже.')
+            return 1
+
         access_ok = run_access_migration()
         dbf_ok = run_migrate()
+        sync_list1_from_base1()
         ensure_indexes()
         run_reports()
+        bump_sync_state(['ORDERS', 'SVOD', 'LIST11', 'NOM'], note='Полная синхронизация БД')
     except Exception as e:
         log.exception(f'❌ Фатальная ошибка: {e}')
         return 1
+    finally:
+        if lock_conn:
+            if got_lock:
+                release_named_lock(lock_conn, FULL_MIGRATION_LOCK)
+            try:
+                lock_conn.close()
+            except Exception:
+                pass
 
     if not access_ok or not dbf_ok:
         log.warning('=' * 60)
