@@ -1,12 +1,55 @@
-# Кэш и скомпилированные файлы Python
+# === Python ===
 __pycache__/
 *.py[cod]
 *$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
 
-# Виртуальные окружения
+# === Виртуальные окружения ===
 .venv/
 venv/
+env/
+ENV/
 
-# Временные файлы и логи
+# === IDE / редакторы ===
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# === Локальные настройки среды и кэш рабочей станции (Офис / Ноутбук) ===
+local_settings.json
+local_settings.json.*
+erp_settings.json
+profile_settings.json
+temp_profile_mapping.json
+rapid_barcode.json
+/label_layout.json
+
+# === Выгрузка ЧПУ и архивы резервных версий ===
+CNC_OUT/
+VERSION/
+*.zip
+*.rar
+*.7z
+
+# === Временные логи и отчёты (шаблоны в logs/*.xlsx и logs/label_layout.json сохраняются) ===
 *.log
-.env
+logs/*.log
+logs/*.html
+logs/*.csv
+
+# === Служебные/временные файлы Windows, Excel и сборки бандлов ===
+~$*
+*.tmp
+*.bak
+Thumbs.db
+desktop.ini
+.DS_Store
+project_bundle.txt
+gemini-code-*.py
