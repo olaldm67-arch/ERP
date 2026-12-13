@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 4 (Точка входа): main_erp.py (Версия 7.7 — многопользовательский режим в стиле MS Access: автообновление + защита конфликтов)
+Модуль 4 (Точка входа): main_erp.py (Версия 7.9 — точный расчёт «Издел» по BASE7 как в движке ЗП)
 Главное окно приложения с авторизацией пользователей, разграничением прав доступа
 (CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
 разделов с меню «Настройки» и информационным экраном «Заказы» (точечная коррекция
@@ -385,6 +385,15 @@ class WindowProductionERP(tk.Tk):
     NUM_FILTER_COLS = {"konstr", "izdel", "plosh", "ves", "sp_1k", "sp_2k", "plosh_sp"}
     FLAG_FILTER_COLS = {"shpros", "arka", "nepryamoe", "dver", "plenka", "shtulp"}
 
+    STATUS_STAGE_META = [
+        (0, "[1] Проверен",   "Проверен",    "Не проверен"),
+        (1, "[2] Сводная",    "Сводная: Да", "Сводная: Нет"),
+        (2, "[3] Наличие 1С", "1С: Да",      "1С: Нет"),
+        (3, "[4] Списан",     "Списан",      "Не списан"),
+        (4, "[5] Раскрой",    "Раскроен",    "Не раскроен"),
+        (5, "[6] В цех",      "В цеху",      "Не в цеху"),
+    ]
+
     SECTIONS = [
         "Заказы",
         "Сводная",
@@ -418,7 +427,7 @@ class WindowProductionERP(tk.Tk):
         ("date_ship",   "Дата отгрузки",  95, tk.CENTER, "Дата отгрузки (LIST11.Дата отгрузки; пустая дата тоже отображается)"),
         ("zayavka",     "Заявка ✎",       82, tk.CENTER, "Заявка / № сводной и раскроя (LIST1.заявка — двойной клик для точечной коррекции)"),
         ("konstr",      "Констр",         58, tk.CENTER, "Общее количество конструкций в заказе (SUM BASE4.KOLVO)"),
-        ("izdel",       "Издел",          56, tk.CENTER, "Общее количество изделий/рам в заказе (BASE7 PROFILTYPE=1)"),
+        ("izdel",       "Издел",          56, tk.CENTER, "Количество изделий в заказе (BASE7: рамы PROFILTYPE=1 или створки без рамы PROFILTYPE=2; без СП, доборок, отливов и М/С)"),
         ("plosh",       "Площадь",        68, tk.E,      "Площадь заказа, м² (LIST11 / LIST1.мкв)"),
         ("ves",         "Вес",            68, tk.E,      "Общий вес заказа, кг (BASE4.VES)"),
         ("sp_1k",       "1К",             44, tk.CENTER, "Количество однокамерных стеклопакетов (BASE6)"),
@@ -1144,7 +1153,8 @@ class WindowProductionERP(tk.Tk):
         self.col_tooltips = {
             "#0": "Этапы заказа в LIST1:\n1 — Проверен (клик по 1-му квадрату)\n2 — Сводная создана\n"
                   "3 — Проверено наличие материала\n4 — Материал списан\n"
-                  "5 — Создан и сохранен раскрой\n6 — Передан в цех"
+                  "5 — Создан и сохранен раскрой\n6 — Передан в цех\n"
+                  "(ПКМ по заголовку — фильтр по статусам)"
         }
 
         for idx, (c_id, c_title, c_width, c_anchor, c_tip) in enumerate(self.ORDER_COLUMNS, start=1):
@@ -1270,7 +1280,10 @@ class WindowProductionERP(tk.Tk):
 
     def _on_heading_right_click(self, event):
         col_ident = self.tree_orders.identify_column(event.x)
-        if not col_ident or col_ident == "#0":
+        if not col_ident:
+            return
+        if col_ident == "#0":
+            self._open_column_filter_popup("status", "Статус", event.x_root, event.y_root)
             return
         try:
             idx = int(col_ident.lstrip("#")) - 1
@@ -1310,8 +1323,100 @@ class WindowProductionERP(tk.Tk):
 
         apply_fn = None
 
+        # ---------- 0. СТАТУС (6 КВАДРАТОВ: ПРОВЕРЕН, СВОДНАЯ, 1С, СПИСАН, РАСКРОЙ, ЦЕХ) ----------
+        if col_id == "status":
+            cur_map = cur_flt["value"] if (cur_flt and cur_flt.get("op") == "status_stages") else {}
+            stage_vars = {}
+
+            def _apply_status_map(s_map: dict):
+                clean_map = {int(k): bool(v) for k, v in s_map.items()}
+                if not clean_map:
+                    self.column_filters.pop("status", None)
+                else:
+                    meta_by_i = {i: (y_lbl, n_lbl) for i, _t, y_lbl, n_lbl in self.STATUS_STAGE_META}
+                    parts = [
+                        meta_by_i[i][0] if val else meta_by_i[i][1]
+                        for i, val in sorted(clean_map.items())
+                        if i in meta_by_i
+                    ]
+                    self.column_filters["status"] = {
+                        "op": "status_stages",
+                        "value": clean_map,
+                        "raw": ", ".join(parts),
+                        "label": "",
+                    }
+                self.refresh_orders_tree()
+                dlg.destroy()
+
+            # Быстрые пресеты (в один клик)
+            preset_box = ttk.LabelFrame(container, text="Быстрый выбор", padding=(6, 4))
+            preset_box.pack(fill=tk.X, pady=(0, 8))
+
+            pr1 = ttk.Frame(preset_box)
+            pr1.pack(fill=tk.X, pady=2)
+            ttk.Button(
+                pr1, text="🟩 Проверенные",
+                command=lambda: _apply_status_map({0: True})
+            ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+            ttk.Button(
+                pr1, text="🟥 Непроверенные",
+                command=lambda: _apply_status_map({0: False})
+            ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(3, 0))
+
+            pr2 = ttk.Frame(preset_box)
+            pr2.pack(fill=tk.X, pady=2)
+            ttk.Button(
+                pr2, text="🟩 Проверен, без сводной",
+                command=lambda: _apply_status_map({0: True, 1: False})
+            ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+            ttk.Button(
+                pr2, text="🟥 Не раскроенные",
+                command=lambda: _apply_status_map({4: False})
+            ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(3, 0))
+
+            # Детальная настройка по всем 6 этапам
+            grid_box = ttk.LabelFrame(container, text="По этапам (зелёный / красный)", padding=(6, 4))
+            grid_box.pack(fill=tk.BOTH, expand=True)
+
+            ttk.Label(grid_box, text="Этап", font=("Segoe UI", 8, "bold")).grid(row=0, column=0, sticky=tk.W, padx=(2, 6))
+            ttk.Label(grid_box, text="Все", font=("Segoe UI", 8, "bold")).grid(row=0, column=1, padx=4)
+            ttk.Label(grid_box, text="🟩 Да", font=("Segoe UI", 8, "bold")).grid(row=0, column=2, padx=4)
+            ttk.Label(grid_box, text="🟥 Нет", font=("Segoe UI", 8, "bold")).grid(row=0, column=3, padx=4)
+            ttk.Label(grid_box, text="(Да/Нет)", font=("Segoe UI", 8), foreground="#64748b").grid(row=0, column=4, padx=(4, 2))
+
+            for r_i, (s_idx, s_title, _y_lbl, _n_lbl) in enumerate(self.STATUS_STAGE_META, start=1):
+                init_v = "any"
+                if s_idx in cur_map:
+                    init_v = "yes" if cur_map[s_idx] else "no"
+                sv = tk.StringVar(value=init_v)
+                stage_vars[s_idx] = sv
+
+                yes_cnt = sum(1 for it in source_orders if bool((it.get("stages") or (False,) * 6)[s_idx]))
+                no_cnt = len(source_orders) - yes_cnt
+
+                ttk.Label(grid_box, text=s_title, font=("Segoe UI", 9)).grid(row=r_i, column=0, sticky=tk.W, padx=(2, 6), pady=2)
+                ttk.Radiobutton(grid_box, variable=sv, value="any").grid(row=r_i, column=1, padx=4)
+                ttk.Radiobutton(grid_box, variable=sv, value="yes").grid(row=r_i, column=2, padx=4)
+                ttk.Radiobutton(grid_box, variable=sv, value="no").grid(row=r_i, column=3, padx=4)
+                ttk.Label(
+                    grid_box, text=f"{yes_cnt} / {no_cnt}", font=("Segoe UI", 8), foreground="#475569"
+                ).grid(row=r_i, column=4, sticky=tk.E, padx=(4, 2))
+
+            def _apply_status():
+                res_map = {}
+                for s_idx, sv in stage_vars.items():
+                    v = sv.get()
+                    if v == "yes":
+                        res_map[s_idx] = True
+                    elif v == "no":
+                        res_map[s_idx] = False
+                _apply_status_map(res_map)
+
+            apply_fn = _apply_status
+            win_w, win_h = 370, 365
+
         # ---------- 1. ФЛАГИ (ШП, А, Н, Д, П, Ш) ----------
-        if col_id in self.FLAG_FILTER_COLS:
+        elif col_id in self.FLAG_FILTER_COLS:
             var_flag = tk.StringVar(value=cur_flt["op"] if cur_flt else "all")
             ttk.Radiobutton(container, text="Все значения", variable=var_flag, value="all").pack(anchor=tk.W, pady=2)
             ttk.Radiobutton(container, text="Есть (отмечено)", variable=var_flag, value="flag_yes").pack(anchor=tk.W, pady=2)
@@ -1691,6 +1796,13 @@ class WindowProductionERP(tk.Tk):
             op = flt["op"]
             target = flt["value"]
 
+            if col_id == "status" and op == "status_stages":
+                stages = item.get("stages") or (False,) * 6
+                for s_idx, expected in target.items():
+                    if bool(stages[s_idx]) != bool(expected):
+                        return False
+                continue
+
             if col_id in self.DATE_FILTER_COLS:
                 if op == "in":
                     if str(item.get(col_id) or "").strip() not in target:
@@ -1989,25 +2101,53 @@ class WindowProductionERP(tk.Tk):
 
                 izdel_by_zak = {}
                 try:
+                    # Подсчёт изделий точно как в zp_engine.py:
+                    # изделие = уникальная часть конструкции, состоящая из рамы (PROFILTYPE=1, RAMAID>0)
+                    # или створки без рамы (PROFILTYPE=2), без уплотнителей, СП, доборок, отливов и М/С.
+                    cur.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`BASE7` LIKE 'BARCODEIZD'")
+                    has_bcizd = bool(cur.fetchone())
+
+                    if has_bcizd:
+                        unit_key_expr = """
+                            CASE
+                                WHEN NULLIF(NULLIF(TRIM(COALESCE(BARCODEIZD, '')), ''), '\\N') IS NOT NULL
+                                    THEN CONCAT('B:', TRIM(BARCODEIZD), ':', COALESCE(RAMAID, 0))
+                                WHEN COALESCE(RAMAID, 0) > 0
+                                    THEN CONCAT('R:', RAMAID)
+                                ELSE CONCAT('S:', COALESCE(OBJID, 0))
+                            END
+                        """
+                    else:
+                        unit_key_expr = """
+                            CASE
+                                WHEN COALESCE(RAMAID, 0) > 0
+                                    THEN CONCAT('R:', RAMAID)
+                                ELSE CONCAT('S:', COALESCE(OBJID, 0))
+                            END
+                        """
+
                     cur.execute(f"""
                         SELECT
                             ZAKNUM,
                             COUNT(DISTINCT CONCAT_WS(
                                 '|',
-                                COALESCE(KONNUM, KONID),
+                                COALESCE(NULLIF(KONNUM, 0), KONID, 0),
                                 COALESCE(NUMIZDELIE, 1),
-                                RAMAID
+                                {unit_key_expr}
                             )) AS IZDEL_CNT
                         FROM `{SRC_DB}`.`BASE7`
                         WHERE ZAKNUM IS NOT NULL
-                          AND PROFILTYPE = 1
-                          AND RAMAID IS NOT NULL
+                          AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%уплотн%'
+                          AND (
+                              (PROFILTYPE = 1 AND COALESCE(RAMAID, 0) > 0)
+                              OR PROFILTYPE = 2
+                          )
                         GROUP BY ZAKNUM
                     """)
                     for rb7 in cur.fetchall():
                         zk = clean_str(rb7.get('ZAKNUM'))
                         if zk:
-                            izdel_by_zak[zk] = int(rb7.get('IZDEL_CNT') or 0)
+                            izdel_by_zak[zk] = izdel_by_zak.get(zk, 0) + int(rb7.get('IZDEL_CNT') or 0)
                 except Exception:
                     pass
 
@@ -2136,8 +2276,6 @@ class WindowProductionERP(tk.Tk):
                     konstr_str = str(konstr_val) if konstr_val > 0 else ""
 
                     izdel_val = izdel_by_zak.get(zk, 0)
-                    if izdel_val <= 0:
-                        izdel_val = konstr_val
                     izdel_str = str(izdel_val) if izdel_val > 0 else ""
 
                     plosh_raw = r11.get('мкв') if r11.get('мкв') is not None else r1.get('мкв')
@@ -2350,8 +2488,9 @@ class WindowProductionERP(tk.Tk):
                 pass
             self._inline_entry = None
 
+        status_mark = " ⧩" if "status" in self.column_filters else ""
         status_arrow = (" ▼" if self.sort_desc else " ▲") if self.sort_col == "status" else ""
-        self.tree_orders.heading("#0", text="Статус" + status_arrow)
+        self.tree_orders.heading("#0", text="Статус" + status_mark + status_arrow)
 
         for c_id, base_title, _, _, _ in self.ORDER_COLUMNS:
             mark = " ⧩" if c_id in self.column_filters else ""
@@ -2473,7 +2612,7 @@ class WindowProductionERP(tk.Tk):
 
         if self.column_filters:
             active_txt = ", ".join(
-                f"{self.col_titles.get(c, c)} ({f['label']} {f['raw']})"
+                f"{self.col_titles.get(c, c)} ({(f['label'] + ' ' if f.get('label') else '')}{f['raw']})"
                 for c, f in self.column_filters.items()
             )
             self.lbl_vybor_status.configure(

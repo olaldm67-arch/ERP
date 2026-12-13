@@ -5,7 +5,8 @@
   "filter_min_zay_enabled": false,
   "min_zay_date": "01.08.2026",
   "auto_sync_list11_min": 20,
-  "precision_plosh": 0,
+  "sync_poll_sec": 12,
+  "precision_plosh": 1,
   "precision_ves": 0,
   "precision_plosh_sp": 0
 }

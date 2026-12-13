@@ -1,25 +1,35 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 22: screen_svodnaya.py (v1.1 — многопользовательский режим)
+Модуль 22: screen_svodnaya.py (v1.2)
 Экран раздела «Сводная»:
-  - Вкладка «Очередь (999)»: нераспределённые заказы (заявка=999), фильтры (проверенные, дата отгрузки,
-    машина, поиск), мультивыделение, кнопка «Сформировать сводную №...», перевод в 0 (просчёт/снят),
-    просмотр эскизов по ПКМ.
-  - Обработка конфликтов (SvodConflictError): если другой ПК уже забрал часть заказов из очереди 999,
-    выводится подробный список конфликтов с предложением оформить сводную по оставшимся свободным заказам.
-  - Автоматическое тихое обновление (`refresh_if_idle`) при изменениях с других компьютеров.
+  - Вкладки «Очередь (999)» и «Состав сводной» используют единую таблицу `SvodOrdersTable`
+    с колонками, сортировками (ЛКМ по шапке), каскадными фильтрами (ПКМ по шапке) и
+    закреплённой строкой итогов, как в окне «Заказы» (без столбцов «Статус», «Заявка», «Производитель»).
+  - Учитывает настройки точности вывода чисел из `erp_settings.json` (`Площадь`, `Вес`, `Пл. пак.`).
+  - В окне «Настройка пакетиков (NOM.PACET)» снято ограничение в 1500 строк и добавлен
+    фильтр: выводятся только позиции, у которых наименование (`MATNAME`) начинается с «*».
   - 6 вкладок ведомостей: «Длинномер», «Штучка», «Пакетики», «Москитные сетки»,
     «Дверные петли», «Штапик» с печатью A4 (ч/б PDF), сохранением PDF и экспортом в Excel.
 """
 
+import json
+import os
+import re
 import tempfile
 import threading
 import uuid
+from datetime import date
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-from config_db import clean_str
+import config_db
+from config_db import (
+    clean_str,
+    parse_db_date,
+    format_date_obj,
+    ToolTip,
+)
 from construction_preview import OrderConstructionsPopup
 import migration_engine
 from svod_engine import (
@@ -45,19 +55,52 @@ from svod_engine import (
 )
 
 
+def _load_precision_settings() -> dict:
+    """Читает точность вывода чисел из erp_settings.json (синхронно с меню «Настройки» в main_erp.py)."""
+    res = {"precision_plosh": 2, "precision_ves": 1, "precision_plosh_sp": 2}
+    try:
+        path = config_db.get_app_path("erp_settings.json")
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8-sig") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                for k, d in res.items():
+                    if k in raw and raw[k] is not None:
+                        res[k] = max(0, min(4, int(raw[k])))
+    except Exception:
+        pass
+    return res
+
+
+def _natural_key(text):
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", str(text or ""))]
+
+
 # ================= ДИАЛОГ НАСТРОЙКИ СПРАВОЧНИКА ПАКЕТИКОВ (NOM.PACET) =================
 class PacetNomEditorDialog(tk.Toplevel):
+    COLS = [
+        ("pacet",   "Пакетик",                 78, tk.CENTER, False),
+        ("matart",  "MATART",                 135, tk.W,      False),
+        ("matname", "Наименование (MATNAME)", 360, tk.W,      True),
+        ("edizm",   "Ед.",                     55, tk.CENTER, False),
+        ("color",   "Цвет",                   110, tk.W,      False),
+        ("art1c",   "Артикул 1С",             130, tk.W,      False),
+    ]
+
     def __init__(self, parent, on_changed=None):
         super().__init__(parent)
         self.on_changed = on_changed
         self.title("Настройка пакетиков — справочник CCALC.NOM (столбец PACET)")
-        self.geometry("920x620")
+        self.geometry("940x640")
         self.minsize(720, 460)
         self.transient(parent)
         self.grab_set()
 
+        self.all_rows = []
         self.rows_by_art = {}
         self.changed = False
+        self.sort_col = "pacet"
+        self.sort_desc = True
 
         self._build_ui()
         self.bind("<Escape>", lambda _e: self._on_close())
@@ -86,7 +129,8 @@ class PacetNomEditorDialog(tk.Toplevel):
         hint = ttk.Label(
             self,
             foreground="#334155",
-            text="💡 Двойной клик по строке или клавиша Пробел — переключить «Пакетик (Да/Нет)». Изменения сохраняются в CCALC.NOM.PACET.",
+            text="💡 Показываются все позиции CCALC.NOM, у которых наименование начинается с «*» (без лимита строк). "
+                 "Двойной клик или Пробел — переключить «Пакетик (Да/Нет)».",
             font=("Segoe UI", 8, "italic"), padding=(10, 2)
         )
         hint.pack(side=tk.TOP, fill=tk.X)
@@ -94,21 +138,11 @@ class PacetNomEditorDialog(tk.Toplevel):
         body = ttk.Frame(self, padding=(10, 4))
         body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
-        cols = ("pacet", "matart", "matname", "edizm", "color", "art1c")
-        self.tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse")
-        self.tree.heading("pacet",   text="Пакетик")
-        self.tree.heading("matart",  text="MATART")
-        self.tree.heading("matname", text="Наименование (MATNAME)")
-        self.tree.heading("edizm",   text="Ед.")
-        self.tree.heading("color",   text="Цвет")
-        self.tree.heading("art1c",   text="Артикул 1С")
-
-        self.tree.column("pacet",   width=76,  anchor=tk.CENTER, stretch=False)
-        self.tree.column("matart",  width=130, anchor=tk.W,      stretch=False)
-        self.tree.column("matname", width=360, anchor=tk.W,      stretch=True)
-        self.tree.column("edizm",   width=55,  anchor=tk.CENTER, stretch=False)
-        self.tree.column("color",   width=110, anchor=tk.W,      stretch=False)
-        self.tree.column("art1c",   width=130, anchor=tk.W,      stretch=False)
+        col_ids = [c[0] for c in self.COLS]
+        self.tree = ttk.Treeview(body, columns=col_ids, show="headings", selectmode="browse")
+        for cid, ctitle, cw, canchor, cstretch in self.COLS:
+            self.tree.heading(cid, text=ctitle, command=lambda c=cid: self._sort_by(c))
+            self.tree.column(cid, width=cw, anchor=canchor, stretch=cstretch)
 
         sb_y = ttk.Scrollbar(body, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb_y.set)
@@ -132,41 +166,88 @@ class PacetNomEditorDialog(tk.Toplevel):
         self.var_only_on.set(False)
         self._reload()
 
+    def _sort_by(self, col_id):
+        if self.sort_col == col_id:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_col = col_id
+            self.sort_desc = (col_id == "pacet")
+        self._render_tree()
+
     def _reload(self):
         try:
             rows = fetch_nom_for_pacet_editor(
                 search_text=self.var_search.get().strip(),
                 only_checked=self.var_only_on.get(),
-                limit=1500,
+                limit=None,
             )
         except Exception as e:
             messagebox.showerror("Ошибка БД", f"Не удалось загрузить CCALC.NOM:\n{e}", parent=self)
             return
 
+        self.all_rows = []
         self.rows_by_art.clear()
-        self.tree.delete(*self.tree.get_children())
-        on_cnt = 0
+        seen = set()
         for r in rows:
             art = clean_str(r.get("MATART"))
-            if not art:
+            mname = clean_str(r.get("MATNAME"))
+            if not art or not mname.startswith("*"):
                 continue
+            if art in seen:
+                continue
+            seen.add(art)
             is_on = bool(int(r.get("PACET") or 0))
+            self.rows_by_art[art] = is_on
+            self.all_rows.append({
+                "pacet": is_on,
+                "matart": art,
+                "matname": mname,
+                "edizm": clean_str(r.get("EDIZM")),
+                "color": clean_str(r.get("COLOR")),
+                "art1c": clean_str(r.get("ART_1C")),
+            })
+        self._render_tree()
+
+    def _render_tree(self):
+        for cid, base_title, _, _, _ in self.COLS:
+            arrow = (" ▼" if self.sort_desc else " ▲") if cid == self.sort_col else ""
+            self.tree.heading(cid, text=base_title + arrow)
+
+        if self.sort_col == "pacet":
+            ordered = sorted(
+                self.all_rows,
+                key=lambda x: (1 if self.rows_by_art.get(x["matart"], False) else 0, _natural_key(x["matname"])),
+                reverse=self.sort_desc,
+            )
+        else:
+            ordered = sorted(
+                self.all_rows,
+                key=lambda x: _natural_key(x.get(self.sort_col)),
+                reverse=self.sort_desc,
+            )
+
+        self.tree.delete(*self.tree.get_children())
+        on_cnt = 0
+        for r in ordered:
+            art = r["matart"]
+            is_on = self.rows_by_art.get(art, False)
             if is_on:
                 on_cnt += 1
-            self.rows_by_art[art] = is_on
             self.tree.insert(
                 "", tk.END, iid=art,
                 values=(
                     "✓ Да" if is_on else "— Нет",
                     art,
-                    clean_str(r.get("MATNAME")),
-                    clean_str(r.get("EDIZM")),
-                    clean_str(r.get("COLOR")),
-                    clean_str(r.get("ART_1C")),
+                    r["matname"],
+                    r["edizm"],
+                    r["color"],
+                    r["art1c"],
                 ),
                 tags=("on" if is_on else "off",),
             )
-        self.lbl_info.configure(text=f"Показано позиций: {len(self.rows_by_art)}  |  Отмечено для пакетиков: {on_cnt}")
+        self.lbl_info.configure(
+            text=f"Показано позиций (MATNAME на «*»): {len(ordered)}  |  Отмечено для пакетиков: {on_cnt}"
+        )
 
     def _toggle_selected(self):
         sel = self.tree.selection()
@@ -185,7 +266,9 @@ class PacetNomEditorDialog(tk.Toplevel):
         vals[0] = "✓ Да" if new_state else "— Нет"
         self.tree.item(art, values=vals, tags=("on" if new_state else "off",))
         on_cnt = sum(1 for v in self.rows_by_art.values() if v)
-        self.lbl_info.configure(text=f"Показано позиций: {len(self.rows_by_art)}  |  Отмечено для пакетиков: {on_cnt}")
+        self.lbl_info.configure(
+            text=f"Показано позиций (MATNAME на «*»): {len(self.rows_by_art)}  |  Отмечено для пакетиков: {on_cnt}"
+        )
 
     def _on_close(self):
         if self.changed and self.on_changed:
@@ -194,6 +277,878 @@ class PacetNomEditorDialog(tk.Toplevel):
             except Exception:
                 pass
         self.destroy()
+
+
+# ================= ТАБЛИЦА ЗАКАЗОВ КАК В «ЗАКАЗЫ» (БЕЗ СТАТУС, ЗАЯВКА, ПРОИЗВОДИТЕЛЬ) =================
+class SvodOrdersTable(ttk.Frame):
+    """
+    Таблица заказов с колонками, сортировками (ЛКМ по шапке), каскадными фильтрами (ПКМ по шапке)
+    и закреплённой строкой итогов, как в окне «Заказы», без столбцов «Статус», «Заявка», «Производитель».
+    """
+    DATE_FILTER_COLS = {"date_zay", "date_ship"}
+    NUM_FILTER_COLS = {"konstr", "izdel", "plosh", "ves", "sp_1k", "sp_2k", "plosh_sp"}
+    FLAG_FILTER_COLS = {"shpros", "arka", "nepryamoe", "dver", "plenka", "shtulp"}
+
+    COLUMNS = [
+        ("zaknum",    "№Заказа",       115, tk.W,      "№ Заказа (LIST11 / LIST1.Заказчи)"),
+        ("date_zay",  "Дата",           82, tk.CENTER, "Дата заявки (LIST11 / LIST1.дата заявки)"),
+        ("date_ship", "Дата отгрузки",  95, tk.CENTER, "Дата отгрузки (LIST11.Дата отгрузки)"),
+        ("konstr",    "Констр",         58, tk.CENTER, "Общее количество конструкций в заказе (SUM BASE4.KOLVO)"),
+        ("izdel",     "Издел",          56, tk.CENTER, "Количество изделий в заказе (BASE7: рамы или створки без рамы)"),
+        ("plosh",     "Площадь",        68, tk.E,      "Площадь заказа, м² (LIST11 / LIST1.мкв / BASE4)"),
+        ("ves",       "Вес",            68, tk.E,      "Общий вес заказа, кг (BASE4.VES)"),
+        ("sp_1k",     "1К",             44, tk.CENTER, "Количество однокамерных стеклопакетов (BASE6)"),
+        ("sp_2k",     "2К",             44, tk.CENTER, "Количество двухкамерных стеклопакетов (BASE6)"),
+        ("shpros",    "ШП",             32, tk.CENTER, "Наличие шпросов в заказе (BASE7 / BASE6)"),
+        ("plosh_sp",  "Пл. пак.",       68, tk.E,      "Площадь стеклопакетов, м² (BASE4.PLMKVSTEKL)"),
+        ("seriya",    "Серия",         100, tk.W,      "Серия профиля (LIST11 / BASE1.SERIES)"),
+        ("color",     "Цвет",          110, tk.W,      "Цвет профиля (LIST11 / BASE1.COLORNAME)"),
+        ("arka",      "А",              28, tk.CENTER, "Арка"),
+        ("nepryamoe", "Н",              28, tk.CENTER, "Непрямое"),
+        ("dver",      "Д",              28, tk.CENTER, "Дверь"),
+        ("plenka",    "П",              28, tk.CENTER, "Пленка"),
+        ("shtulp",    "Ш",              28, tk.CENTER, "Штульп"),
+        ("prim",      "Примечание",    180, tk.W,      "Примечание (LIST11 / LIST1.комент)"),
+    ]
+
+    def __init__(
+        self,
+        parent,
+        on_row_right_click=None,
+        on_selection_changed=None,
+        on_refresh_done=None,
+        external_filter_fn=None,
+        highlight_unchecked=False,
+    ):
+        super().__init__(parent)
+        self.on_row_right_click = on_row_right_click
+        self.on_selection_changed = on_selection_changed
+        self.on_refresh_done = on_refresh_done
+        self.external_filter_fn = external_filter_fn
+        self.highlight_unchecked = highlight_unchecked
+
+        self.all_orders = []
+        self.order_by_zaknum = {}
+        self.filtered_orders = []
+
+        self.sort_col = "date_ship"
+        self.sort_desc = True
+        self.column_filters = {}
+        self._filter_popup = None
+        self._summary_sync_pending = False
+        self._precision = _load_precision_settings()
+
+        self._build_ui()
+
+    def _build_ui(self):
+        col_ids = [c[0] for c in self.COLUMNS]
+
+        main_tree_frame = ttk.Frame(self)
+        main_tree_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        self.tree = ttk.Treeview(
+            main_tree_frame,
+            columns=col_ids,
+            show="headings",
+            selectmode="extended",
+        )
+
+        summary_frame = ttk.Frame(self)
+        summary_frame.pack(side=tk.TOP, fill=tk.X)
+
+        self.tree_summary = ttk.Treeview(
+            summary_frame,
+            columns=col_ids,
+            show="tree",
+            height=1,
+            selectmode="none",
+        )
+        self.tree_summary.column("#0", width=0, minwidth=0, stretch=False)
+
+        self.tree.tag_configure("even", background="#ffffff")
+        self.tree.tag_configure("odd",  background="#f8fafc")
+        self.tree.tag_configure("warn", background="#fef3c7")
+        self.tree_summary.tag_configure(
+            "summary",
+            background="#e2e8f0",
+            foreground="#0f172a",
+            font=("Segoe UI", 9, "bold"),
+        )
+
+        self.col_titles = {}
+        self.col_tooltips = {}
+        for idx, (c_id, c_title, c_width, c_anchor, c_tip) in enumerate(self.COLUMNS, start=1):
+            self.col_titles[c_id] = c_title
+            self.col_tooltips[f"#{idx}"] = c_tip + "\n(ЛКМ — сортировка | ПКМ — фильтр столбца)"
+            self.tree.heading(c_id, text=c_title, command=lambda col=c_id: self.sort_by_column(col))
+            is_narrow_flag = c_id in self.FLAG_FILTER_COLS
+            min_w = 24 if is_narrow_flag else 40
+            self.tree.column(c_id, width=c_width, minwidth=min_w, anchor=c_anchor, stretch=not is_narrow_flag)
+            self.tree_summary.column(c_id, width=c_width, minwidth=1, anchor=c_anchor, stretch=False)
+
+        self.sb_y = ttk.Scrollbar(main_tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
+        self.sb_y.pack(side=tk.RIGHT, fill=tk.Y)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self.summary_sb_spacer = ttk.Frame(summary_frame, width=17)
+        self.summary_sb_spacer.pack(side=tk.RIGHT, fill=tk.Y)
+        self.tree_summary.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        def _sync_xscroll(*args):
+            self.tree.xview(*args)
+            self.tree_summary.xview(*args)
+
+        def _on_xscroll(first, last):
+            sb_x.set(first, last)
+            self.tree_summary.xview_moveto(first)
+
+        sb_x = ttk.Scrollbar(self, orient=tk.HORIZONTAL, command=_sync_xscroll)
+        sb_x.pack(side=tk.BOTTOM, fill=tk.X)
+
+        self.tree.configure(yscrollcommand=self.sb_y.set, xscrollcommand=_on_xscroll)
+        self.tree.bind("<ButtonRelease-1>", self._schedule_sync_summary_widths, add="+")
+        self.tree.bind("<B1-Motion>", self._on_drag_resize, add="+")
+        self.tree.bind("<Configure>", self._schedule_sync_summary_widths, add="+")
+        self.sb_y.bind("<Configure>", self._schedule_sync_summary_widths, add="+")
+
+        self.tree.bind("<Button-3>", self._on_right_click)
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+
+        self.header_tooltip = ToolTip(self.tree)
+        self.tree.bind("<Motion>", self._on_mouse_motion)
+        self.tree.bind("<Leave>", lambda _e: self.header_tooltip.hide())
+
+    def _on_drag_resize(self, event):
+        if self.tree.identify_region(event.x, event.y) == "separator":
+            self._schedule_sync_summary_widths()
+
+    def _schedule_sync_summary_widths(self, _event=None):
+        if self._summary_sync_pending:
+            return
+        self._summary_sync_pending = True
+        self.after_idle(self._sync_summary_widths)
+
+    def _sync_summary_widths(self):
+        self._summary_sync_pending = False
+        if not self.tree_summary.winfo_exists():
+            return
+        try:
+            sb_w = self.sb_y.winfo_width()
+            if sb_w > 1:
+                self.summary_sb_spacer.configure(width=sb_w)
+            self.tree_summary.column("#0", width=0, minwidth=0, stretch=False)
+            for c_id, _, _, _, _ in self.COLUMNS:
+                w = int(self.tree.column(c_id, "width"))
+                self.tree_summary.column(c_id, width=w, minwidth=1, stretch=False)
+            self.tree_summary.xview_moveto(self.tree.xview()[0])
+        except tk.TclError:
+            pass
+
+    def _on_mouse_motion(self, event):
+        if self.tree.identify("region", event.x, event.y) == "heading":
+            col_ident = self.tree.identify_column(event.x)
+            tip = self.col_tooltips.get(col_ident, "")
+            if tip:
+                self.header_tooltip.show_at(tip, event.x_root, event.y_root)
+                return
+        self.header_tooltip.hide()
+
+    def _on_select(self, _event=None):
+        if self.on_selection_changed:
+            self.on_selection_changed()
+
+    def _fmt_float_col(self, val, prec_key, default_digits):
+        f = _to_float(val, 0.0)
+        if abs(f) < 1e-9:
+            return ""
+        digits = self._precision.get(prec_key, default_digits)
+        return f"{f:.{digits}f}"
+
+    def _prepare_order_row(self, raw_o: dict) -> dict:
+        item = dict(raw_o)
+        konstr_v = int(round(_to_float(item.get("konstr"), 0.0)))
+        izdel_v = int(round(_to_float(item.get("izdel"), 0.0)))
+        sp1_v = int(round(_to_float(item.get("sp_1k"), 0.0)))
+        sp2_v = int(round(_to_float(item.get("sp_2k"), 0.0)))
+
+        plosh_v = _to_float(item.get("plosh_val", item.get("plosh")), 0.0)
+        ves_v = _to_float(item.get("ves_val", item.get("ves")), 0.0)
+        pl_sp_v = _to_float(item.get("plosh_sp_val", item.get("plosh_sp")), 0.0)
+
+        item["konstr_num"] = konstr_v
+        item["izdel_num"] = izdel_v
+        item["sp_1k_num"] = sp1_v
+        item["sp_2k_num"] = sp2_v
+        item["plosh_val"] = plosh_v
+        item["ves_val"] = ves_v
+        item["plosh_sp_val"] = pl_sp_v
+
+        item["konstr_disp"] = str(konstr_v) if konstr_v > 0 else ""
+        item["izdel_disp"] = str(izdel_v) if izdel_v > 0 else ""
+        item["plosh_disp"] = self._fmt_float_col(plosh_v, "precision_plosh", 2)
+        item["ves_disp"] = self._fmt_float_col(ves_v, "precision_ves", 1)
+        item["sp_1k_disp"] = str(sp1_v) if sp1_v > 0 else ""
+        item["sp_2k_disp"] = str(sp2_v) if sp2_v > 0 else ""
+        item["plosh_sp_disp"] = self._fmt_float_col(pl_sp_v, "precision_plosh_sp", 2)
+        return item
+
+    def _disp_value(self, item: dict, col_id: str) -> str:
+        if col_id in ("konstr", "izdel", "plosh", "ves", "sp_1k", "sp_2k", "plosh_sp"):
+            return str(item.get(f"{col_id}_disp") or "")
+        return str(item.get(col_id) or "")
+
+    def set_orders(self, orders, preserve_selection=False, preserve_scroll=False):
+        self._precision = _load_precision_settings()
+        prev_sel = list(self.tree.selection()) if preserve_selection else []
+        prev_y = self.tree.yview()[0] if preserve_scroll else None
+        prev_x = self.tree.xview()[0] if preserve_scroll else None
+
+        self.all_orders = [self._prepare_order_row(o) for o in (orders or [])]
+        self.order_by_zaknum = {o["zaknum"]: o for o in self.all_orders}
+        self.refresh(restore_selection=prev_sel if preserve_selection else None)
+
+        if prev_y is not None:
+            try:
+                self.tree.yview_moveto(prev_y)
+            except Exception:
+                pass
+        if prev_x is not None:
+            try:
+                self.tree.xview_moveto(prev_x)
+                self.tree_summary.xview_moveto(prev_x)
+            except Exception:
+                pass
+
+    def clear(self):
+        self.all_orders.clear()
+        self.order_by_zaknum.clear()
+        self.filtered_orders.clear()
+        self.tree.delete(*self.tree.get_children())
+        self.tree_summary.delete(*self.tree_summary.get_children())
+
+    def reset_column_filters(self):
+        self.column_filters.clear()
+        self.refresh()
+
+    def get_selected_zaknums(self):
+        return list(self.tree.selection())
+
+    def select_zaknums(self, zaknums):
+        target = {clean_str(z) for z in (zaknums or []) if clean_str(z)}
+        iids = [iid for iid in self.tree.get_children() if iid in target]
+        if iids:
+            self.tree.selection_set(iids)
+            self.tree.see(iids[0])
+            if self.on_selection_changed:
+                self.on_selection_changed()
+
+    def select_all_visible(self):
+        ch = self.tree.get_children()
+        if ch:
+            self.tree.selection_set(ch)
+            if self.on_selection_changed:
+                self.on_selection_changed()
+
+    def is_filter_popup_open(self) -> bool:
+        if self._filter_popup is not None:
+            try:
+                return bool(self._filter_popup.winfo_exists())
+            except tk.TclError:
+                return False
+        return False
+
+    def sort_by_column(self, col_id):
+        if self.sort_col == col_id:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_col = col_id
+            self.sort_desc = False
+        self.refresh(restore_selection=list(self.tree.selection()))
+
+    # ---------- ПКМ ПО ШАПКЕ (ФИЛЬТР) И ПО СТРОКЕ (ЭСКИЗЫ) ----------
+    def _on_right_click(self, event):
+        region = self.tree.identify("region", event.x, event.y)
+        if region == "heading":
+            col_ident = self.tree.identify_column(event.x)
+            if not col_ident:
+                return "break"
+            try:
+                idx = int(col_ident.lstrip("#")) - 1
+            except ValueError:
+                return "break"
+            if 0 <= idx < len(self.COLUMNS):
+                c_id, c_title = self.COLUMNS[idx][0], self.COLUMNS[idx][1]
+                self._open_column_filter_popup(c_id, c_title, event.x_root, event.y_root)
+            return "break"
+
+        if region in ("cell", "tree"):
+            iid = self.tree.identify_row(event.y)
+            if iid and iid in self.order_by_zaknum and self.on_row_right_click:
+                self.on_row_right_click(iid, self.order_by_zaknum[iid])
+                return "break"
+
+    def _get_orders_for_filter_choices(self, exclude_col_id):
+        res = []
+        for item in self.all_orders:
+            if self.external_filter_fn and not self.external_filter_fn(item):
+                continue
+            if self._matches_column_filters(item, exclude_col=exclude_col_id):
+                res.append(item)
+        return res
+
+    def _clear_column_filter(self, col_id):
+        if col_id in self.column_filters:
+            del self.column_filters[col_id]
+            self.refresh()
+
+    def _clear_all_column_filters(self):
+        self.column_filters.clear()
+        self.refresh()
+
+    def _open_column_filter_popup(self, col_id, col_title, x_root, y_root):
+        if self._filter_popup is not None:
+            try:
+                if self._filter_popup.winfo_exists():
+                    self._filter_popup.destroy()
+            except tk.TclError:
+                pass
+            self._filter_popup = None
+
+        dlg = tk.Toplevel(self)
+        self._filter_popup = dlg
+        dlg.title(f"Фильтр: {col_title}")
+        dlg.transient(self.winfo_toplevel())
+        dlg.resizable(True, True)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+        cur_flt = self.column_filters.get(col_id)
+        source_orders = self._get_orders_for_filter_choices(col_id)
+
+        container = ttk.Frame(dlg, padding=10)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(
+            container, text=f"Фильтр по столбцу «{col_title}»", font=("Segoe UI", 10, "bold")
+        ).pack(anchor=tk.W, pady=(0, 6))
+
+        apply_fn = None
+
+        # 1. ФЛАГИ
+        if col_id in self.FLAG_FILTER_COLS:
+            var_flag = tk.StringVar(value=cur_flt["op"] if cur_flt else "all")
+            ttk.Radiobutton(container, text="Все значения", variable=var_flag, value="all").pack(anchor=tk.W, pady=2)
+            ttk.Radiobutton(container, text="Есть (отмечено)", variable=var_flag, value="flag_yes").pack(anchor=tk.W, pady=2)
+            ttk.Radiobutton(container, text="Нет (пусто)", variable=var_flag, value="flag_no").pack(anchor=tk.W, pady=2)
+
+            def _apply_flag():
+                v = var_flag.get()
+                if v == "all":
+                    self.column_filters.pop(col_id, None)
+                else:
+                    lbl = "Есть" if v == "flag_yes" else "Нет"
+                    self.column_filters[col_id] = {"op": v, "value": None, "raw": lbl, "label": lbl}
+                self.refresh()
+                dlg.destroy()
+
+            apply_fn = _apply_flag
+            win_w, win_h = 260, 175
+
+        # 2. ДАТЫ
+        elif col_id in self.DATE_FILTER_COLS:
+            EMPTY_DATE_LBL = "(Пусто)"
+            has_empty_date = any(it.get(f"{col_id}_obj") is None for it in source_orders)
+            date_objs = sorted(
+                {it.get(f"{col_id}_obj") for it in source_orders if it.get(f"{col_id}_obj") is not None},
+                reverse=True,
+            )
+            date_strs = [format_date_obj(d) for d in date_objs]
+            list_keys = ([""] if has_empty_date else []) + date_strs
+
+            mode_map = [
+                ("Выбор из списка", "in"),
+                ("Равно (=)", "eq"),
+                ("Не равно (≠)", "ne"),
+                ("Раньше (<)", "lt"),
+                ("Позже (>)", "gt"),
+                ("Период (от — до)", "between"),
+            ]
+            op_to_lbl = {op: lbl for lbl, op in mode_map}
+            lbl_to_op = {lbl: op for lbl, op in mode_map}
+
+            init_op = cur_flt["op"] if cur_flt else "in"
+            var_mode = tk.StringVar(value=op_to_lbl.get(init_op, "Выбор из списка"))
+
+            mode_row = ttk.Frame(container)
+            mode_row.pack(fill=tk.X, pady=(0, 6))
+            ttk.Label(mode_row, text="Условие:").pack(side=tk.LEFT)
+            cmb_mode = ttk.Combobox(
+                mode_row, textvariable=var_mode, values=[m[0] for m in mode_map],
+                state="readonly", width=20
+            )
+            cmb_mode.pack(side=tk.LEFT, padx=(6, 0), fill=tk.X, expand=True)
+
+            body = ttk.Frame(container)
+            body.pack(fill=tk.BOTH, expand=True)
+
+            list_panel = ttk.Frame(body)
+            check_vars = {}
+            pre_selected = cur_flt["value"] if (cur_flt and cur_flt["op"] == "in") else None
+
+            btns_sel = ttk.Frame(list_panel)
+            btns_sel.pack(fill=tk.X, pady=(0, 4))
+            ttk.Button(btns_sel, text="Все", width=6, command=lambda: [v.set(True) for v in check_vars.values()]).pack(side=tk.LEFT)
+            ttk.Button(btns_sel, text="Снять", width=7, command=lambda: [v.set(False) for v in check_vars.values()]).pack(side=tk.LEFT, padx=4)
+
+            cv = tk.Canvas(list_panel, bg="#ffffff", highlightthickness=1, highlightbackground="#cbd5e1", height=180)
+            sb = ttk.Scrollbar(list_panel, orient=tk.VERTICAL, command=cv.yview)
+            cv.configure(yscrollcommand=sb.set)
+            sb.pack(side=tk.RIGHT, fill=tk.Y)
+            cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            inner = ttk.Frame(cv)
+            cv.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+            cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+            for ds in list_keys:
+                disp = EMPTY_DATE_LBL if ds == "" else ds
+                is_on = True if pre_selected is None else (ds in pre_selected)
+                bv = tk.BooleanVar(value=is_on)
+                check_vars[ds] = bv
+                ttk.Checkbutton(inner, text=disp, variable=bv).pack(anchor=tk.W, padx=4, pady=1)
+
+            input_panel = ttk.Frame(body)
+            try:
+                from tkcalendar import DateEntry
+                has_cal = True
+            except ImportError:
+                has_cal = False
+
+            def _make_date_widget(parent_f, init_str):
+                if has_cal:
+                    w = DateEntry(parent_f, width=14, date_pattern="dd.mm.yyyy", font=("Segoe UI", 9))
+                    d_init = parse_db_date(init_str)
+                    if d_init:
+                        w.set_date(d_init)
+                    return w
+                v = tk.StringVar(value=init_str)
+                return ttk.Combobox(parent_f, textvariable=v, values=date_strs, width=16)
+
+            init_d1 = init_d2 = ""
+            if cur_flt and cur_flt["op"] == "between":
+                init_d1 = format_date_obj(cur_flt["value"][0])
+                init_d2 = format_date_obj(cur_flt["value"][1])
+            elif cur_flt and cur_flt["op"] in ("eq", "ne", "lt", "gt"):
+                init_d1 = format_date_obj(cur_flt["value"])
+            elif date_strs:
+                init_d1 = init_d2 = date_strs[0]
+
+            row_d1 = ttk.Frame(input_panel)
+            row_d1.pack(fill=tk.X, pady=4)
+            lbl_d1 = ttk.Label(row_d1, text="Дата:", width=8)
+            lbl_d1.pack(side=tk.LEFT)
+            w_d1 = _make_date_widget(row_d1, init_d1)
+            w_d1.pack(side=tk.LEFT, padx=4, fill=tk.X, expand=True)
+
+            row_d2 = ttk.Frame(input_panel)
+            lbl_d2 = ttk.Label(row_d2, text="По:", width=8)
+            lbl_d2.pack(side=tk.LEFT)
+            w_d2 = _make_date_widget(row_d2, init_d2)
+            w_d2.pack(side=tk.LEFT, padx=4, fill=tk.X, expand=True)
+
+            def _toggle_date_mode(_e=None):
+                op = lbl_to_op.get(var_mode.get(), "in")
+                list_panel.pack_forget()
+                input_panel.pack_forget()
+                if op == "in":
+                    list_panel.pack(fill=tk.BOTH, expand=True)
+                else:
+                    input_panel.pack(fill=tk.X, pady=4)
+                    if op == "between":
+                        lbl_d1.configure(text="С:")
+                        row_d2.pack(fill=tk.X, pady=4)
+                    else:
+                        lbl_d1.configure(text="Дата:")
+                        row_d2.pack_forget()
+
+            cmb_mode.bind("<<ComboboxSelected>>", _toggle_date_mode)
+            _toggle_date_mode()
+
+            def _apply_date():
+                op = lbl_to_op.get(var_mode.get(), "in")
+                if op == "in":
+                    picked = {k for k, v in check_vars.items() if v.get()}
+                    if not picked or len(picked) == len(check_vars):
+                        self.column_filters.pop(col_id, None)
+                    else:
+                        disp_picked = [EMPTY_DATE_LBL if k == "" else k for k in sorted(picked)]
+                        raw_lbl = ", ".join(disp_picked[:3]) + ("..." if len(disp_picked) > 3 else "")
+                        self.column_filters[col_id] = {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"}
+                elif op == "between":
+                    d1 = parse_db_date(w_d1.get().strip())
+                    d2 = parse_db_date(w_d2.get().strip())
+                    if not d1 or not d2:
+                        messagebox.showwarning("Дата", "Укажите корректные даты периода.", parent=dlg)
+                        return
+                    if d1 > d2:
+                        d1, d2 = d2, d1
+                    self.column_filters[col_id] = {
+                        "op": "between", "value": (d1, d2),
+                        "raw": f"{format_date_obj(d1)}..{format_date_obj(d2)}", "label": "Период"
+                    }
+                else:
+                    d1 = parse_db_date(w_d1.get().strip())
+                    if not d1:
+                        messagebox.showwarning("Дата", "Некорректный формат даты.", parent=dlg)
+                        return
+                    self.column_filters[col_id] = {
+                        "op": op, "value": d1, "raw": format_date_obj(d1), "label": var_mode.get()
+                    }
+                self.refresh()
+                dlg.destroy()
+
+            apply_fn = _apply_date
+            win_w, win_h = 310, 320
+
+        # 3. ЧИСЛА
+        elif col_id in self.NUM_FILTER_COLS:
+            mode_map = [
+                ("Равно (=)", "eq"),
+                ("Не равно (≠)", "ne"),
+                ("Больше или равно (≥)", "ge"),
+                ("Меньше или равно (≤)", "le"),
+                ("Диапазон (от — до)", "between"),
+            ]
+            op_to_lbl = {op: lbl for lbl, op in mode_map}
+            lbl_to_op = {lbl: op for lbl, op in mode_map}
+
+            init_op = cur_flt["op"] if cur_flt else "ge"
+            var_mode = tk.StringVar(value=op_to_lbl.get(init_op, "Больше или равно (≥)"))
+
+            row_m = ttk.Frame(container)
+            row_m.pack(fill=tk.X, pady=4)
+            ttk.Label(row_m, text="Условие:", width=9).pack(side=tk.LEFT)
+            cmb_mode = ttk.Combobox(row_m, textvariable=var_mode, values=[m[0] for m in mode_map], state="readonly")
+            cmb_mode.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            init_v1, init_v2 = "", ""
+            if cur_flt and cur_flt["op"] == "between":
+                init_v1, init_v2 = str(cur_flt["value"][0]), str(cur_flt["value"][1])
+            elif cur_flt:
+                init_v1 = cur_flt.get("raw", "")
+
+            row_v1 = ttk.Frame(container)
+            row_v1.pack(fill=tk.X, pady=4)
+            lbl_v1 = ttk.Label(row_v1, text="Значение:", width=9)
+            lbl_v1.pack(side=tk.LEFT)
+            var_v1 = tk.StringVar(value=init_v1)
+            ent_v1 = ttk.Entry(row_v1, textvariable=var_v1)
+            ent_v1.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            row_v2 = ttk.Frame(container)
+            ttk.Label(row_v2, text="До:", width=9).pack(side=tk.LEFT)
+            var_v2 = tk.StringVar(value=init_v2)
+            ent_v2 = ttk.Entry(row_v2, textvariable=var_v2)
+            ent_v2.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            def _toggle_num_mode(_e=None):
+                op = lbl_to_op.get(var_mode.get(), "eq")
+                if op == "between":
+                    lbl_v1.configure(text="От:")
+                    row_v2.pack(fill=tk.X, pady=4)
+                else:
+                    lbl_v1.configure(text="Значение:")
+                    row_v2.pack_forget()
+
+            cmb_mode.bind("<<ComboboxSelected>>", _toggle_num_mode)
+            _toggle_num_mode()
+            ent_v1.focus_set()
+
+            def _apply_num():
+                op = lbl_to_op.get(var_mode.get(), "eq")
+                s1 = var_v1.get().strip().replace(",", ".")
+                if not s1:
+                    self.column_filters.pop(col_id, None)
+                    self.refresh()
+                    dlg.destroy()
+                    return
+                try:
+                    v1 = float(s1)
+                except ValueError:
+                    messagebox.showwarning("Число", f"Некорректное число «{var_v1.get()}».", parent=dlg)
+                    return
+                if op == "between":
+                    s2 = var_v2.get().strip().replace(",", ".")
+                    try:
+                        v2 = float(s2)
+                    except ValueError:
+                        messagebox.showwarning("Число", f"Некорректное число «{var_v2.get()}».", parent=dlg)
+                        return
+                    if v1 > v2:
+                        v1, v2 = v2, v1
+                    self.column_filters[col_id] = {
+                        "op": "between", "value": (v1, v2), "raw": f"{v1:g}..{v2:g}", "label": "От—до"
+                    }
+                else:
+                    self.column_filters[col_id] = {
+                        "op": op, "value": v1, "raw": f"{v1:g}", "label": var_mode.get()
+                    }
+                self.refresh()
+                dlg.destroy()
+
+            ent_v1.bind("<Return>", lambda _e: _apply_num())
+            ent_v2.bind("<Return>", lambda _e: _apply_num())
+            apply_fn = _apply_num
+            win_w, win_h = 300, 210
+
+        # 4. ТЕКСТ
+        else:
+            EMPTY_LABEL = "(Пусто)"
+            raw_vals = sorted(
+                {str(it.get(col_id) or "").strip() for it in source_orders},
+                key=lambda s: (s == "", _natural_key(s)),
+            )
+            display_vals = [EMPTY_LABEL if v == "" else v for v in raw_vals]
+
+            var_q = tk.StringVar(value=cur_flt["raw"] if (cur_flt and cur_flt["op"] == "contains") else "")
+            row_q = ttk.Frame(container)
+            row_q.pack(fill=tk.X, pady=(0, 6))
+            ttk.Label(row_q, text="Поиск:").pack(side=tk.LEFT)
+            ent_q = ttk.Entry(row_q, textvariable=var_q)
+            ent_q.pack(side=tk.LEFT, padx=(6, 0), fill=tk.X, expand=True)
+
+            pre_selected = cur_flt["value"] if (cur_flt and cur_flt["op"] == "in") else None
+            check_vars = {v: tk.BooleanVar(value=(True if pre_selected is None else (v in pre_selected))) for v in raw_vals}
+
+            btns_sel = ttk.Frame(container)
+            btns_sel.pack(fill=tk.X, pady=(0, 4))
+
+            cv = tk.Canvas(container, bg="#ffffff", highlightthickness=1, highlightbackground="#cbd5e1", height=200)
+            sb = ttk.Scrollbar(container, orient=tk.VERTICAL, command=cv.yview)
+            cv.configure(yscrollcommand=sb.set)
+            sb.pack(side=tk.RIGHT, fill=tk.Y)
+            cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            inner = ttk.Frame(cv)
+            cv.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+            cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+            visible_keys = []
+
+            def _rebuild_checks(*_args):
+                q_low = var_q.get().strip().lower()
+                for w in inner.winfo_children():
+                    w.destroy()
+                visible_keys.clear()
+                for raw_v, disp_v in zip(raw_vals, display_vals):
+                    if q_low and q_low not in disp_v.lower():
+                        continue
+                    visible_keys.append(raw_v)
+                    ttk.Checkbutton(inner, text=disp_v, variable=check_vars[raw_v]).pack(anchor=tk.W, padx=4, pady=1)
+
+            ttk.Button(
+                btns_sel, text="Выбрать все",
+                command=lambda: [check_vars[k].set(True) for k in visible_keys]
+            ).pack(side=tk.LEFT)
+            ttk.Button(
+                btns_sel, text="Снять все",
+                command=lambda: [check_vars[k].set(False) for k in visible_keys]
+            ).pack(side=tk.LEFT, padx=4)
+
+            var_q.trace_add("write", _rebuild_checks)
+            _rebuild_checks()
+            ent_q.focus_set()
+
+            def _apply_text():
+                picked = {k for k in visible_keys if check_vars[k].get()}
+                q_txt = var_q.get().strip()
+                if len(picked) == len(raw_vals) and not q_txt:
+                    self.column_filters.pop(col_id, None)
+                elif picked:
+                    disp_picked = [EMPTY_LABEL if k == "" else k for k in sorted(picked, key=_natural_key)]
+                    raw_lbl = ", ".join(disp_picked[:3]) + ("..." if len(disp_picked) > 3 else "")
+                    self.column_filters[col_id] = {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"}
+                elif q_txt:
+                    self.column_filters[col_id] = {
+                        "op": "contains", "value": q_txt.lower(), "raw": q_txt, "label": "Содержит"
+                    }
+                else:
+                    self.column_filters.pop(col_id, None)
+                self.refresh()
+                dlg.destroy()
+
+            ent_q.bind("<Return>", lambda _e: _apply_text())
+            apply_fn = _apply_text
+            win_w, win_h = 320, 350
+
+        btn_bar = ttk.Frame(dlg, padding=(10, 6))
+        btn_bar.pack(side=tk.BOTTOM, fill=tk.X)
+        ttk.Button(btn_bar, text="✅ Применить", command=apply_fn).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(
+            btn_bar, text="Сбросить",
+            command=lambda: (self._clear_column_filter(col_id), dlg.destroy())
+        ).pack(side=tk.LEFT)
+        if self.column_filters:
+            ttk.Button(
+                btn_bar, text="Сбросить всё",
+                command=lambda: (self._clear_all_column_filters(), dlg.destroy())
+            ).pack(side=tk.LEFT, padx=4)
+
+        scr_w, scr_h = self.winfo_screenwidth(), self.winfo_screenheight()
+        px = max(10, min(x_root, scr_w - win_w - 20))
+        py = max(10, min(y_root, scr_h - win_h - 45))
+        dlg.geometry(f"{win_w}x{win_h}+{px}+{py}")
+
+    def _matches_column_filters(self, item, exclude_col=None) -> bool:
+        for col_id, flt in self.column_filters.items():
+            if col_id == exclude_col:
+                continue
+            op = flt["op"]
+            target = flt["value"]
+
+            if col_id in self.DATE_FILTER_COLS:
+                if op == "in":
+                    if str(item.get(col_id) or "").strip() not in target:
+                        return False
+                    continue
+                d_val = item.get(f"{col_id}_obj")
+                if d_val is None:
+                    if op != "ne":
+                        return False
+                    continue
+                if op == "eq" and d_val != target:
+                    return False
+                elif op == "ne" and d_val == target:
+                    return False
+                elif op == "lt" and not (d_val < target):
+                    return False
+                elif op == "gt" and not (d_val > target):
+                    return False
+                elif op == "between" and not (target[0] <= d_val <= target[1]):
+                    return False
+
+            elif col_id in self.NUM_FILTER_COLS:
+                num_v = self._numeric_value(item, col_id)
+                if op == "eq" and abs(num_v - target) > 1e-6:
+                    return False
+                elif op == "ne" and abs(num_v - target) <= 1e-6:
+                    return False
+                elif op == "ge" and num_v < target - 1e-6:
+                    return False
+                elif op == "le" and num_v > target + 1e-6:
+                    return False
+                elif op == "between" and not (target[0] - 1e-6 <= num_v <= target[1] + 1e-6):
+                    return False
+
+            elif col_id in self.FLAG_FILTER_COLS:
+                has_flag = bool(item.get(col_id))
+                if op == "flag_yes" and not has_flag:
+                    return False
+                elif op == "flag_no" and has_flag:
+                    return False
+
+            else:
+                text_v = str(item.get(col_id) or "").strip()
+                if op == "in":
+                    if text_v not in target:
+                        return False
+                elif op == "contains":
+                    if target not in text_v.lower():
+                        return False
+
+        return True
+
+    @staticmethod
+    def _numeric_value(item: dict, col_id: str) -> float:
+        if col_id in ("plosh", "ves", "plosh_sp"):
+            return float(item.get(f"{col_id}_val") or 0.0)
+        if col_id in ("konstr", "izdel", "sp_1k", "sp_2k"):
+            return float(item.get(f"{col_id}_num") or 0)
+        return _to_float(item.get(col_id), 0.0)
+
+    def refresh(self, restore_selection=None):
+        for c_id, base_title, _, _, _ in self.COLUMNS:
+            mark = " ⧩" if c_id in self.column_filters else ""
+            arrow = (" ▼" if self.sort_desc else " ▲") if c_id == self.sort_col else ""
+            self.tree.heading(c_id, text=base_title + mark + arrow)
+
+        filtered = []
+        for item in self.all_orders:
+            if self.external_filter_fn and not self.external_filter_fn(item):
+                continue
+            if self.column_filters and not self._matches_column_filters(item):
+                continue
+            filtered.append(item)
+
+        if self.sort_col == "date_zay":
+            filtered.sort(key=lambda x: (x.get("date_zay_obj") or date.min, x["zaknum"]), reverse=self.sort_desc)
+        elif self.sort_col == "date_ship":
+            filtered.sort(key=lambda x: (x.get("date_ship_obj") or date.min, x["zaknum"]), reverse=self.sort_desc)
+        elif self.sort_col in self.NUM_FILTER_COLS:
+            filtered.sort(key=lambda x: self._numeric_value(x, self.sort_col), reverse=self.sort_desc)
+        else:
+            filtered.sort(key=lambda x: _natural_key(x.get(self.sort_col)), reverse=self.sort_desc)
+
+        self.filtered_orders = filtered
+        self.tree.delete(*self.tree.get_children())
+
+        for idx, item in enumerate(filtered):
+            tag = "even" if idx % 2 == 0 else "odd"
+            if self.highlight_unchecked and not item.get("checked"):
+                tag = "warn"
+            vals = tuple(self._disp_value(item, c[0]) for c in self.COLUMNS)
+            self.tree.insert("", tk.END, iid=item["zaknum"], values=vals, tags=(tag,))
+
+        # Строка итогов (выровнена по столбцам, без подписей СУММА слева)
+        sum_konstr = sum(item["konstr_num"] for item in filtered)
+        sum_izdel = sum(item["izdel_num"] for item in filtered)
+        sum_plosh = sum(item["plosh_val"] for item in filtered)
+        sum_ves = sum(item["ves_val"] for item in filtered)
+        sum_sp1 = sum(item["sp_1k_num"] for item in filtered)
+        sum_sp2 = sum(item["sp_2k_num"] for item in filtered)
+        sum_shpros = sum(1 for item in filtered if item.get("shpros"))
+        sum_plosh_sp = sum(item["plosh_sp_val"] for item in filtered)
+        sum_arka = sum(1 for item in filtered if item.get("arka"))
+        sum_nepr = sum(1 for item in filtered if item.get("nepryamoe"))
+        sum_dver = sum(1 for item in filtered if item.get("dver"))
+        sum_plenka = sum(1 for item in filtered if item.get("plenka"))
+        sum_shtulp = sum(1 for item in filtered if item.get("shtulp"))
+
+        summary_map = {
+            "konstr":    str(sum_konstr) if sum_konstr else "",
+            "izdel":     str(sum_izdel) if sum_izdel else "",
+            "plosh":     self._fmt_float_col(sum_plosh, "precision_plosh", 2),
+            "ves":       self._fmt_float_col(sum_ves, "precision_ves", 1),
+            "sp_1k":     str(sum_sp1) if sum_sp1 else "",
+            "sp_2k":     str(sum_sp2) if sum_sp2 else "",
+            "shpros":    str(sum_shpros) if sum_shpros else "",
+            "plosh_sp":  self._fmt_float_col(sum_plosh_sp, "precision_plosh_sp", 2),
+            "arka":      str(sum_arka) if sum_arka else "",
+            "nepryamoe": str(sum_nepr) if sum_nepr else "",
+            "dver":      str(sum_dver) if sum_dver else "",
+            "plenka":    str(sum_plenka) if sum_plenka else "",
+            "shtulp":    str(sum_shtulp) if sum_shtulp else "",
+        }
+        summary_vals = tuple(summary_map.get(c[0], "") for c in self.COLUMNS)
+        self.tree_summary.delete(*self.tree_summary.get_children())
+        self.tree_summary.insert("", tk.END, iid="__SUMMARY__", text="", values=summary_vals, tags=("summary",))
+        self._schedule_sync_summary_widths()
+        self.after(35, self._sync_summary_widths)
+
+        if restore_selection:
+            still_here = [z for z in restore_selection if self.tree.exists(z)]
+            if still_here:
+                self.tree.selection_set(still_here)
+
+        if self.on_refresh_done:
+            self.on_refresh_done()
+
+    def active_filters_description(self) -> str:
+        if not self.column_filters:
+            return ""
+        return ", ".join(
+            f"{self.col_titles.get(c, c)} ({(f['label'] + ' ' if f.get('label') else '')}{f['raw']})"
+            for c, f in self.column_filters.items()
+        )
 
 
 # ================= ГЛАВНЫЙ ЭКРАН «СВОДНАЯ» =================
@@ -317,6 +1272,7 @@ class SvodnayaFrame(ttk.Frame):
         tree.tag_configure("warn", background="#fef3c7")
         return tree
 
+    # ---------- ВКЛАДКА 0: ОЧЕРЕДЬ (999) ----------
     def _build_tab_queue(self):
         tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(tab, text=" 📋 Очередь (999) ")
@@ -330,19 +1286,26 @@ class SvodnayaFrame(ttk.Frame):
             variable=self.var_q_only_checked, command=self._refresh_queue_tree
         ).pack(side=tk.LEFT)
 
-        ttk.Label(flt, text="Отгрузка:").pack(side=tk.LEFT, padx=(12, 4))
+        ttk.Label(flt, text="Отгрузка:").pack(side=tk.LEFT, padx=(10, 4))
         self.var_q_ship = tk.StringVar(value="Все")
-        self.cmb_q_ship = ttk.Combobox(flt, textvariable=self.var_q_ship, state="readonly", width=13)
+        self.cmb_q_ship = ttk.Combobox(flt, textvariable=self.var_q_ship, state="readonly", width=12)
         self.cmb_q_ship.pack(side=tk.LEFT)
         self.cmb_q_ship.bind("<<ComboboxSelected>>", lambda _e: self._refresh_queue_tree())
 
-        ttk.Label(flt, text="Машина:").pack(side=tk.LEFT, padx=(10, 4))
+        ttk.Label(flt, text="Машина:").pack(side=tk.LEFT, padx=(8, 4))
         self.var_q_car = tk.StringVar(value="Все")
-        self.cmb_q_car = ttk.Combobox(flt, textvariable=self.var_q_car, state="readonly", width=10)
+        self.cmb_q_car = ttk.Combobox(flt, textvariable=self.var_q_car, state="readonly", width=9)
         self.cmb_q_car.pack(side=tk.LEFT)
         self.cmb_q_car.bind("<<ComboboxSelected>>", lambda _e: self._refresh_queue_tree())
 
-        ttk.Label(flt, text="Поиск:").pack(side=tk.LEFT, padx=(10, 4))
+        ttk.Label(flt, text="Искать в:").pack(side=tk.LEFT, padx=(10, 4))
+        self.var_q_col = tk.StringVar(value="ВСЕ СТОЛБЦЫ")
+        q_col_names = ["ВСЕ СТОЛБЦЫ"] + [c[1] for c in SvodOrdersTable.COLUMNS]
+        self.cmb_q_col = ttk.Combobox(flt, textvariable=self.var_q_col, values=q_col_names, state="readonly", width=14)
+        self.cmb_q_col.pack(side=tk.LEFT)
+        self.cmb_q_col.bind("<<ComboboxSelected>>", lambda _e: self._refresh_queue_tree())
+
+        ttk.Label(flt, text="Поиск:").pack(side=tk.LEFT, padx=(8, 4))
         self.var_q_search = tk.StringVar()
         self.var_q_search.trace_add("write", lambda *_: self._refresh_queue_tree())
         ttk.Entry(flt, textvariable=self.var_q_search, width=18).pack(side=tk.LEFT)
@@ -350,50 +1313,54 @@ class SvodnayaFrame(ttk.Frame):
         ttk.Button(flt, text="Выделить все видимые", command=self._select_all_queue).pack(side=tk.RIGHT, padx=2)
         ttk.Button(flt, text="✕ Сброс", width=8, command=self._reset_queue_filters).pack(side=tk.RIGHT, padx=4)
 
-        cols = [
-            ("checked",   "Пров.",        52, tk.CENTER, False),
-            ("zaknum",    "№ Заказа",    120, tk.W,      False),
-            ("date_ship", "Отгрузка",     88, tk.CENTER, False),
-            ("machine",   "Машина",       65, tk.CENTER, False),
-            ("date_zay",  "Дата заявки",  88, tk.CENTER, False),
-            ("konstr",    "Констр",       60, tk.CENTER, False),
-            ("plosh",     "Площадь м²",   82, tk.E,      False),
-            ("ves",       "Вес кг",       72, tk.E,      False),
-            ("proizvod",  "Профиль",      95, tk.W,      False),
-            ("seriya",    "Серия",       105, tk.W,      False),
-            ("color",     "Цвет",        120, tk.W,      False),
-            ("prim",      "Примечание",  200, tk.W,      True),
-        ]
-        self.tree_queue = self._make_tree(tab, cols, selectmode="extended")
-        self.tree_queue.bind("<Button-3>", self._on_queue_right_click)
-        self.tree_queue.bind("<<TreeviewSelect>>", lambda _e: self._update_queue_footer())
+        self.tbl_queue = SvodOrdersTable(
+            tab,
+            on_row_right_click=self._open_preview,
+            on_selection_changed=self._update_queue_footer,
+            on_refresh_done=self._update_queue_footer,
+            external_filter_fn=self._queue_external_filter,
+            highlight_unchecked=True,
+        )
+        self.tbl_queue.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
         self.lbl_queue_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_queue_footer.pack(side=tk.BOTTOM, fill=tk.X)
 
+    # ---------- ВКЛАДКА 1: СОСТАВ СВОДНОЙ ----------
     def _build_tab_svod_orders(self):
         tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(tab, text=" 📦 Состав сводной ")
 
-        cols = [
-            ("zaknum",      "№ Заказа",    125, tk.W,      False),
-            ("date_ship",   "Отгрузка",     90, tk.CENTER, False),
-            ("machine",     "Машина",       70, tk.CENTER, False),
-            ("raskroi_num", "№ Раскроя",    80, tk.CENTER, False),
-            ("konstr",      "Констр",       62, tk.CENTER, False),
-            ("plosh",       "Площадь м²",   82, tk.E,      False),
-            ("ves",         "Вес кг",       72, tk.E,      False),
-            ("proizvod",    "Профиль",      95, tk.W,      False),
-            ("seriya",      "Серия",       105, tk.W,      False),
-            ("color",       "Цвет",        130, tk.W,      False),
-            ("prim",        "Примечание",  200, tk.W,      True),
-        ]
-        self.tree_svod_orders = self._make_tree(tab, cols, selectmode="extended")
-        self.tree_svod_orders.bind("<Button-3>", self._on_svod_order_right_click)
+        flt = ttk.Frame(tab)
+        flt.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+
+        ttk.Label(flt, text="Искать в:").pack(side=tk.LEFT)
+        self.var_so_col = tk.StringVar(value="ВСЕ СТОЛБЦЫ")
+        so_col_names = ["ВСЕ СТОЛБЦЫ"] + [c[1] for c in SvodOrdersTable.COLUMNS]
+        self.cmb_so_col = ttk.Combobox(flt, textvariable=self.var_so_col, values=so_col_names, state="readonly", width=15)
+        self.cmb_so_col.pack(side=tk.LEFT, padx=(4, 8))
+        self.cmb_so_col.bind("<<ComboboxSelected>>", lambda _e: self.tbl_svod_orders.refresh())
+
+        ttk.Label(flt, text="Поиск:").pack(side=tk.LEFT)
+        self.var_so_search = tk.StringVar()
+        self.var_so_search.trace_add("write", lambda *_: self.tbl_svod_orders.refresh())
+        ttk.Entry(flt, textvariable=self.var_so_search, width=22).pack(side=tk.LEFT, padx=(4, 6))
+
+        ttk.Button(flt, text="✕ Сброс", width=8, command=self._reset_svod_orders_filters).pack(side=tk.LEFT)
+
+        self.tbl_svod_orders = SvodOrdersTable(
+            tab,
+            on_row_right_click=self._open_preview,
+            on_refresh_done=self._update_svod_orders_footer,
+            external_filter_fn=self._svod_orders_external_filter,
+            highlight_unchecked=False,
+        )
+        self.tbl_svod_orders.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
         self.lbl_svod_orders_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_svod_orders_footer.pack(side=tk.BOTTOM, fill=tk.X)
 
+    # ---------- ВКЛАДКИ 2..7: ВЕДОМОСТИ ----------
     def _build_tab_dlinnomer(self):
         tab = ttk.Frame(self.notebook, padding=6)
         self.notebook.add(tab, text=" 📏 Длинномер ")
@@ -491,6 +1458,43 @@ class SvodnayaFrame(ttk.Frame):
         self.lbl_shtapik_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_shtapik_footer.pack(side=tk.BOTTOM, fill=tk.X)
 
+    # ================= ВНЕШНИЕ ФИЛЬТРЫ ДЛЯ ТАБЛИЦ ОЧЕРЕДИ И СОСТАВА =================
+    @staticmethod
+    def _matches_search_query(item: dict, col_title: str, query: str) -> bool:
+        if not query:
+            return True
+        title_to_cid = {c[1]: c[0] for c in SvodOrdersTable.COLUMNS}
+        target_cid = title_to_cid.get(col_title)
+        if target_cid:
+            if target_cid in SvodOrdersTable.FLAG_FILTER_COLS and query in ("1", "да", "+"):
+                return bool(item.get(target_cid))
+            val_str = str(item.get(f"{target_cid}_disp", item.get(target_cid)) or "").lower()
+            return query in val_str
+        return any(
+            query in str(item.get(f"{c[0]}_disp", item.get(c[0])) or "").lower()
+            for c in SvodOrdersTable.COLUMNS
+        )
+
+    def _queue_external_filter(self, item: dict) -> bool:
+        if self.var_q_only_checked.get() and not item.get("checked"):
+            return False
+        f_ship = self.var_q_ship.get()
+        if f_ship == "(Пусто)" and item.get("date_ship"):
+            return False
+        elif f_ship not in ("Все", "(Пусто)") and item.get("date_ship") != f_ship:
+            return False
+        f_car = self.var_q_car.get()
+        if f_car == "(Пусто)" and item.get("machine"):
+            return False
+        elif f_car not in ("Все", "(Пусто)") and item.get("machine") != f_car:
+            return False
+        q = self.var_q_search.get().strip().lower()
+        return self._matches_search_query(item, self.var_q_col.get(), q)
+
+    def _svod_orders_external_filter(self, item: dict) -> bool:
+        q = self.var_so_search.get().strip().lower()
+        return self._matches_search_query(item, self.var_so_col.get(), q)
+
     # ================= АКТИВАЦИЯ И ЗАГРУЗКА ДАННЫХ =================
     def on_activate(self, select_svod_num=None, preselect_zaknums=None):
         try:
@@ -502,17 +1506,14 @@ class SvodnayaFrame(ttk.Frame):
         self.refresh_all(select_svod_num=select_svod_num)
 
         if preselect_zaknums:
-            target_set = {clean_str(z) for z in preselect_zaknums if clean_str(z)}
-            iids = [iid for iid in self.tree_queue.get_children() if iid in target_set]
-            if iids:
-                self.notebook.select(0)
-                self.tree_queue.selection_set(iids)
-                self.tree_queue.see(iids[0])
-                self._update_queue_footer()
+            self.notebook.select(0)
+            self.tbl_queue.select_zaknums(preselect_zaknums)
 
     def refresh_if_idle(self, remote_notice: str = ""):
-        """Тихое обновление от шины sync_bus с сохранением выделения в очереди."""
+        """Тихое обновление от шины sync_bus с сохранением выделения и прокрутки."""
         if self._busy_sync:
+            return
+        if self.tbl_queue.is_filter_popup_open() or self.tbl_svod_orders.is_filter_popup_open():
             return
         if self._pacet_dlg is not None:
             try:
@@ -520,20 +1521,15 @@ class SvodnayaFrame(ttk.Frame):
                     return
             except tk.TclError:
                 pass
-        prev_sel = list(self.tree_queue.selection())
-        prev_y = self.tree_queue.yview()[0]
-        self.refresh_all(select_svod_num=self.current_svod_num, silent_errors=True)
-        still_here = [z for z in prev_sel if self.tree_queue.exists(z)]
-        if still_here:
-            self.tree_queue.selection_set(still_here)
-        try:
-            self.tree_queue.yview_moveto(prev_y)
-        except Exception:
-            pass
+        self.refresh_all(
+            select_svod_num=self.current_svod_num,
+            silent_errors=True,
+            preserve_view=True,
+        )
         if remote_notice:
             self.lbl_status.configure(text=remote_notice)
 
-    def refresh_all(self, select_svod_num=None, silent_errors=False):
+    def refresh_all(self, select_svod_num=None, silent_errors=False, preserve_view=False):
         target_num = select_svod_num if select_svod_num is not None else self.current_svod_num
         try:
             next_num = get_next_svod_num()
@@ -542,7 +1538,11 @@ class SvodnayaFrame(ttk.Frame):
             self.queue_orders = fetch_orders_by_zayavka(UNASSIGNED_ZAYAVKA, include_empty_as_999=True)
             self.queue_by_zak = {o["zaknum"]: o for o in self.queue_orders}
             self._populate_queue_filter_lists()
-            self._refresh_queue_tree()
+            self.tbl_queue.set_orders(
+                self.queue_orders,
+                preserve_selection=preserve_view,
+                preserve_scroll=preserve_view,
+            )
 
             self.saved_svods = fetch_saved_svods_summary()
             self.svod_label_to_num.clear()
@@ -564,7 +1564,7 @@ class SvodnayaFrame(ttk.Frame):
                 if picked_lbl is None:
                     picked_lbl = labels[0]
                 self.var_svod_choice.set(picked_lbl)
-                self._load_svod_bundle(self.svod_label_to_num[picked_lbl])
+                self._load_svod_bundle(self.svod_label_to_num[picked_lbl], preserve_view=preserve_view)
             else:
                 self.var_svod_choice.set("")
                 self.current_svod_num = None
@@ -594,72 +1594,47 @@ class SvodnayaFrame(ttk.Frame):
         self.var_q_only_checked.set(False)
         self.var_q_ship.set("Все")
         self.var_q_car.set("Все")
+        self.var_q_col.set("ВСЕ СТОЛБЦЫ")
         self.var_q_search.set("")
-        self._refresh_queue_tree()
+        self.tbl_queue.reset_column_filters()
+
+    def _reset_svod_orders_filters(self):
+        self.var_so_col.set("ВСЕ СТОЛБЦЫ")
+        self.var_so_search.set("")
+        self.tbl_svod_orders.reset_column_filters()
 
     def _select_all_queue(self):
-        children = self.tree_queue.get_children()
-        if children:
-            self.tree_queue.selection_set(children)
-            self._update_queue_footer()
+        self.tbl_queue.select_all_visible()
 
     def _refresh_queue_tree(self):
-        only_chk = self.var_q_only_checked.get()
-        f_ship = self.var_q_ship.get()
-        f_car = self.var_q_car.get()
-        q = self.var_q_search.get().strip().lower()
-
-        self.tree_queue.delete(*self.tree_queue.get_children())
-        shown = 0
-        for o in self.queue_orders:
-            if only_chk and not o.get("checked"):
-                continue
-            if f_ship == "(Пусто)" and o.get("date_ship"):
-                continue
-            elif f_ship not in ("Все", "(Пусто)") and o.get("date_ship") != f_ship:
-                continue
-            if f_car == "(Пусто)" and o.get("machine"):
-                continue
-            elif f_car not in ("Все", "(Пусто)") and o.get("machine") != f_car:
-                continue
-            if q and not any(
-                q in str(o.get(k) or "").lower()
-                for k in ("zaknum", "date_ship", "machine", "proizvod", "seriya", "color", "prim")
-            ):
-                continue
-
-            tag = "even" if shown % 2 == 0 else "odd"
-            if not o.get("checked"):
-                tag = "warn"
-            self.tree_queue.insert(
-                "", tk.END, iid=o["zaknum"],
-                values=(
-                    "✓" if o.get("checked") else "—",
-                    o["zaknum"],
-                    o.get("date_ship", ""),
-                    o.get("machine", ""),
-                    o.get("date_zay", ""),
-                    o.get("konstr") or "",
-                    _fmt_num(o.get("plosh"), 2) if o.get("plosh") else "",
-                    _fmt_num(o.get("ves"), 1) if o.get("ves") else "",
-                    o.get("proizvod", ""),
-                    o.get("seriya", ""),
-                    o.get("color", ""),
-                    o.get("prim", ""),
-                ),
-                tags=(tag,),
-            )
-            shown += 1
-        self._update_queue_footer()
+        self.tbl_queue.refresh(restore_selection=self.tbl_queue.get_selected_zaknums())
 
     def _update_queue_footer(self):
-        vis = self.tree_queue.get_children()
-        sel = self.tree_queue.selection()
-        sel_k = sum(self.queue_by_zak[z]["konstr"] for z in sel if z in self.queue_by_zak)
-        sel_p = sum(self.queue_by_zak[z]["plosh"] for z in sel if z in self.queue_by_zak)
+        vis = self.tbl_queue.filtered_orders
+        sel = self.tbl_queue.get_selected_zaknums()
+        sel_k = sum(self.queue_by_zak[z].get("konstr", 0) for z in sel if z in self.queue_by_zak)
+        sel_i = sum(self.queue_by_zak[z].get("izdel", 0) for z in sel if z in self.queue_by_zak)
+        sel_p = sum(_to_float(self.queue_by_zak[z].get("plosh_val", self.queue_by_zak[z].get("plosh")), 0.0)
+                    for z in sel if z in self.queue_by_zak)
+        flt_txt = self.tbl_queue.active_filters_description()
+        flt_part = f"  |  Фильтры: {flt_txt}" if flt_txt else ""
         self.lbl_queue_footer.configure(
             text=f"В очереди (999) показано: {len(vis)} из {len(self.queue_orders)}  |  "
-                 f"Выделено: {len(sel)} зак., {sel_k} констр., {_fmt_num(sel_p, 2)} м²"
+                 f"Выделено: {len(sel)} зак., {sel_k} констр., {sel_i} издел., {_fmt_num(sel_p, 2)} м²{flt_part}"
+        )
+
+    def _update_svod_orders_footer(self):
+        vis = self.tbl_svod_orders.filtered_orders
+        tot_all = len(self.tbl_svod_orders.all_orders)
+        tot_k = sum(o.get("konstr_num", 0) for o in vis)
+        tot_i = sum(o.get("izdel_num", 0) for o in vis)
+        tot_p = sum(o.get("plosh_val", 0.0) for o in vis)
+        flt_txt = self.tbl_svod_orders.active_filters_description()
+        flt_part = f"  |  Фильтры: {flt_txt}" if flt_txt else ""
+        sv_lbl = f"Сводная № {self.current_svod_num}: " if self.current_svod_num is not None else ""
+        self.lbl_svod_orders_footer.configure(
+            text=f"{sv_lbl}заказов {len(vis)} из {tot_all}, конструкций {tot_k}, изделий {tot_i}, "
+                 f"площадь {_fmt_num(tot_p, 2)} м²{flt_part}"
         )
 
     def _on_svod_selected(self):
@@ -669,8 +1644,9 @@ class SvodnayaFrame(ttk.Frame):
             self._load_svod_bundle(num)
 
     def _clear_svod_tabs(self):
+        self.tbl_svod_orders.clear()
         for tr in (
-            self.tree_svod_orders, self.tree_dlin, self.tree_sht,
+            self.tree_dlin, self.tree_sht,
             self.tree_packets, self.tree_ms, self.tree_petli, self.tree_shtapik
         ):
             tr.delete(*tr.get_children())
@@ -680,7 +1656,7 @@ class SvodnayaFrame(ttk.Frame):
         ):
             lb.configure(text="")
 
-    def _load_svod_bundle(self, svod_num):
+    def _load_svod_bundle(self, svod_num, preserve_view=False):
         self.current_svod_num = int(svod_num)
         try:
             bundle = fetch_svod_bundle(self.current_svod_num)
@@ -691,25 +1667,15 @@ class SvodnayaFrame(ttk.Frame):
         self.current_bundle = bundle
         self._clear_svod_tabs()
 
+        # 1. Состав сводной
         orders = bundle.get("orders") or []
-        for idx, o in enumerate(orders):
-            self.tree_svod_orders.insert(
-                "", tk.END, iid=o["zaknum"],
-                values=(
-                    o["zaknum"], o.get("date_ship", ""), o.get("machine", ""),
-                    o.get("raskroi_num", ""), o.get("konstr") or "",
-                    _fmt_num(o.get("plosh"), 2) if o.get("plosh") else "",
-                    _fmt_num(o.get("ves"), 1) if o.get("ves") else "",
-                    o.get("proizvod", ""), o.get("seriya", ""), o.get("color", ""), o.get("prim", ""),
-                ),
-                tags=("even" if idx % 2 == 0 else "odd",),
-            )
-        tot_k = sum(o.get("konstr") or 0 for o in orders)
-        tot_p = sum(_to_float(o.get("plosh")) for o in orders)
-        self.lbl_svod_orders_footer.configure(
-            text=f"Сводная № {svod_num}: заказов {len(orders)}, конструкций {tot_k}, площадь {_fmt_num(tot_p, 2)} м²"
+        self.tbl_svod_orders.set_orders(
+            orders,
+            preserve_selection=preserve_view,
+            preserve_scroll=preserve_view,
         )
 
+        # 2. Длинномер
         dlin = bundle.get("dlinnomer") or []
         for idx, r in enumerate(dlin):
             self.tree_dlin.insert(
@@ -726,6 +1692,7 @@ class SvodnayaFrame(ttk.Frame):
             )
         self.lbl_dlin_footer.configure(text=f"Длинномер (м/п., м.кв.): {len(dlin)} поз.")
 
+        # 3. Штучка
         sht = bundle.get("shtuchka") or []
         for idx, r in enumerate(sht):
             self.tree_sht.insert(
@@ -743,6 +1710,7 @@ class SvodnayaFrame(ttk.Frame):
             )
         self.lbl_sht_footer.configure(text=f"Штучка (склад штучных материалов): {len(sht)} поз.")
 
+        # 4. Пакетики
         pkts = bundle.get("packets") or []
         p_idx = 0
         for pkt in pkts:
@@ -762,6 +1730,7 @@ class SvodnayaFrame(ttk.Frame):
             text=f"Пакетики (NOM.PACET = Да): заказов {len(pkts)}, позиций {p_idx}"
         )
 
+        # 5. Москитные сетки
         ms_list = bundle.get("moskitki") or []
         for idx, r in enumerate(ms_list):
             self.tree_ms.insert(
@@ -777,6 +1746,7 @@ class SvodnayaFrame(ttk.Frame):
         tot_ms = sum(int(r.get("KOLVO") or 0) for r in ms_list)
         self.lbl_ms_footer.configure(text=f"Москитные сетки (BASE10): {len(ms_list)} строк, всего {tot_ms} шт.")
 
+        # 6. Дверные петли
         petli = bundle.get("petli") or []
         for idx, r in enumerate(petli):
             self.tree_petli.insert(
@@ -791,6 +1761,7 @@ class SvodnayaFrame(ttk.Frame):
         tot_pet = sum(_to_float(r.get("KOLVO"), 0.0) for r in petli)
         self.lbl_petli_footer.configure(text=f"Дверные петли (правило ЗП): {len(petli)} строк, всего {_fmt_num(tot_pet, 0)} шт.")
 
+        # 7. Штапик
         shtap = bundle.get("shtapik") or []
         for idx, r in enumerate(shtap):
             self.tree_shtapik.insert(
@@ -812,7 +1783,7 @@ class SvodnayaFrame(ttk.Frame):
 
     # ================= ДЕЙСТВИЯ ПОЛЬЗОВАТЕЛЯ =================
     def _on_create_svod_from_queue(self):
-        sel = list(self.tree_queue.selection())
+        sel = self.tbl_queue.get_selected_zaknums()
         if not sel:
             messagebox.showwarning("Выбор заказов", "Выделите заказы на вкладке «Очередь (999)».", parent=self)
             self.notebook.select(0)
@@ -902,9 +1873,9 @@ class SvodnayaFrame(ttk.Frame):
     def _get_selected_orders_in_active_tab(self):
         tab_idx = self.notebook.index(self.notebook.select())
         if tab_idx == 0:
-            return list(self.tree_queue.selection())
+            return self.tbl_queue.get_selected_zaknums()
         if tab_idx == 1:
-            return list(self.tree_svod_orders.selection())
+            return self.tbl_svod_orders.get_selected_zaknums()
         return []
 
     def _on_mark_zero(self):
@@ -1018,19 +1989,6 @@ class SvodnayaFrame(ttk.Frame):
             except tk.TclError:
                 pass
         self._preview_popup = OrderConstructionsPopup(self, zaknum, order_info=order_info)
-
-    def _on_queue_right_click(self, event):
-        iid = self.tree_queue.identify_row(event.y)
-        if iid and iid in self.queue_by_zak:
-            self._open_preview(iid, self.queue_by_zak[iid])
-            return "break"
-
-    def _on_svod_order_right_click(self, event):
-        iid = self.tree_svod_orders.identify_row(event.y)
-        if iid and self.current_bundle:
-            info = next((o for o in self.current_bundle.get("orders", []) if o["zaknum"] == iid), {})
-            self._open_preview(iid, info)
-            return "break"
 
     def _get_active_form_key(self):
         tab_idx = self.notebook.index(self.notebook.select())

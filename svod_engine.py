@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 21: svod_engine.py (v1.1 — многопользовательская защита + sync_bus)
+Модуль 21: svod_engine.py (v1.2 — расширенный состав заказов как в «Заказы», точный «Издел», NOM.PACET без лимита и фильтр «*»)
 Движок формирования сводных заявок на материалы (CCALC.SVOD), ведомостей для цехов и складов:
   - Автоматическая инициализация таблицы CCALC.SVOD и флага NOM.PACET (TINYINT(1), не затирается при миграции).
   - Выдача очередного номера сводной под GET_LOCK (MAX(заявка) + 1, исключая 999 и 0).
@@ -161,6 +161,25 @@ def _fmt_dim(val):
     return f"{f:.1f}".replace(".", ",")
 
 
+def _classify_sp_chambers(spname):
+    """Возвращает 1 для 1К, 2 для 2К, None для сэндвича/прочего (как в main_erp.py)."""
+    s = clean_str(spname)
+    s_low = s.lower()
+    if not s_low or "сендвич" in s_low or "сэндвич" in s_low or "панел" in s_low:
+        return None
+    m_k = re.search(r"-?\s*([123])\s*к\b", s_low)
+    if m_k:
+        k = int(m_k.group(1))
+        return k if k in (1, 2) else None
+    m_par = re.search(r"\(([^)]+)\)", s)
+    hyphens = (m_par.group(1) if m_par else s).count("-")
+    if hyphens == 2:
+        return 1
+    if hyphens >= 4:
+        return 2
+    return None
+
+
 def _split_pattern_tokens(pattern_text):
     return [_norm_spaces(t) for t in str(pattern_text or "").split("|") if _norm_spaces(t)]
 
@@ -253,7 +272,7 @@ def _get_list1_meta(cur):
 
 
 def _get_list11_ship_map(cur, zaknums=None):
-    """Возвращает {ZAKNUM: {'date_ship': date|None, 'machine': str, 'date_zay': date|None, 'prof': str, 'prim': str}}."""
+    """Возвращает словарь данных по ZAKNUM из CCALC.LIST11 (отгрузка, машина, мкв, флаги и т.д.)."""
     cur.execute(f"SHOW TABLES FROM `{SRC_DB}` LIKE 'LIST11'")
     if not cur.fetchone():
         return {}
@@ -265,12 +284,36 @@ def _get_list11_ship_map(cur, zaknums=None):
     c_dzay = _find_col(cols, ["Дата заявки", "дата заявки", "Дата"], ["дата заяв"])
     c_prof = _find_col(cols, ["Проф", "проф"], ["проф"])
     c_prim = _find_col(cols, ["комент", "Комент", "Примечание"], ["комент", "примеч"])
+    c_kol = _find_col(cols, ["Кол-во", "кол-во"], ["кол-во"])
+    c_mkv = _find_col(cols, ["мкв", "Мкв"], ["мкв"])
+    c_ser = _find_col(cols, ["SERIES"], [])
+    c_col = _find_col(cols, ["COLORNAME"], [])
+    c_ark = _find_col(cols, ["KONISARKA"], [])
+    c_nep = _find_col(cols, ["KONISNOSQ"], [])
+    c_dvr = _find_col(cols, ["KONISDOOR"], [])
+    c_pln = _find_col(cols, ["KONISPLENK"], [])
+    c_sht = _find_col(cols, ["KONHASSTLP"], [])
+    c_adr = _find_col(cols, ["ADRESS"], [])
 
-    sel_ship = f"MAX(`{c_ship}`)" if c_ship else "NULL"
+    def _sel(col_name, fallback="NULL"):
+        return f"MAX(`{col_name}`)" if col_name else fallback
+
+    empty_s = "''"
+    sel_ship = _sel(c_ship)
     sel_car = f"MAX(NULLIF(TRIM(CAST(`{c_car}` AS CHAR)), ''))" if c_car else "NULL"
-    sel_dzay = f"MAX(`{c_dzay}`)" if c_dzay else "NULL"
-    sel_prof = f"MAX(`{c_prof}`)" if c_prof else "''"
-    sel_prim = f"MAX(`{c_prim}`)" if c_prim else "''"
+    sel_dzay = _sel(c_dzay)
+    sel_prof = _sel(c_prof, empty_s)
+    sel_prim = _sel(c_prim, empty_s)
+    sel_kol = _sel(c_kol)
+    sel_mkv = _sel(c_mkv)
+    sel_ser = _sel(c_ser, empty_s)
+    sel_col = _sel(c_col, empty_s)
+    sel_ark = _sel(c_ark, "0")
+    sel_nep = _sel(c_nep, "0")
+    sel_dvr = _sel(c_dvr, "0")
+    sel_pln = _sel(c_pln, "0")
+    sel_sht = _sel(c_sht, "0")
+    sel_adr = _sel(c_adr, empty_s)
 
     where_sql = ""
     params = ()
@@ -283,7 +326,11 @@ def _get_list11_ship_map(cur, zaknums=None):
         params = tuple(clean_z)
 
     cur.execute(
-        f"SELECT `{c_zak}`, {sel_ship}, {sel_car}, {sel_dzay}, {sel_prof}, {sel_prim} "
+        f"SELECT `{c_zak}`, {sel_ship}, {sel_car}, {sel_dzay}, "
+        f"{sel_prof}, {sel_prim}, {sel_kol}, {sel_mkv}, "
+        f"{sel_ser}, {sel_col}, "
+        f"{sel_ark}, {sel_nep}, {sel_dvr}, {sel_pln}, {sel_sht}, "
+        f"{sel_adr} "
         f"FROM `{SRC_DB}`.`LIST11` {where_sql} GROUP BY `{c_zak}`",
         params,
     )
@@ -297,6 +344,16 @@ def _get_list11_ship_map(cur, zaknums=None):
                 "date_zay": parse_db_date(row[3]),
                 "prof": clean_str(row[4]),
                 "prim": clean_str(row[5]),
+                "kolvo": row[6],
+                "mkv": row[7],
+                "seriya": clean_str(row[8]),
+                "color": clean_str(row[9]),
+                "arka": is_non_zero_flag(row[10]),
+                "nepryamoe": is_non_zero_flag(row[11]),
+                "dver": is_non_zero_flag(row[12]),
+                "plenka": is_non_zero_flag(row[13]),
+                "shtulp": is_non_zero_flag(row[14]),
+                "adress": clean_str(row[15]),
             }
     return out
 
@@ -423,7 +480,9 @@ def fetch_saved_svods_summary():
 def fetch_orders_by_zayavka(zayavka_num=UNASSIGNED_ZAYAVKA, include_empty_as_999=True):
     """
     Загружает заказы с заданным номером заявки (по умолчанию 999 — нераспределённые).
-    Подтягивает отгрузки и машину из LIST11, а также габариты/кол-во/цвет из BASE1 и BASE4.
+    Подтягивает полный набор столбцов как в окне «Заказы»: отгрузки и машину из LIST11,
+    серию/цвет/флаги из BASE1, кол-во/площадь/вес/пл.пакетов из BASE4,
+    точный подсчёт изделий и шпросов из BASE7, 1К/2К и шпросов из BASE6.
     """
     target_num = int(zayavka_num)
     conn = None
@@ -454,13 +513,29 @@ def fetch_orders_by_zayavka(zayavka_num=UNASSIGNED_ZAYAVKA, include_empty_as_999
             if not zaks:
                 return []
             ph = ", ".join(["%s"] * len(zaks))
+            t_zaks = tuple(zaks)
 
-            b1_map, b4_map = {}, {}
+            b1_map, b4_map, izdel_by_zak, sp_by_zak = {}, {}, {}, {}
+            shpros_zaks = set()
+
             try:
                 cur.execute(
-                    f"SELECT ZAKNUM, MAX(SERIES) AS SERIES, MAX(COLORNAME) AS COLORNAME, MAX(ADRESS) AS ADRESS "
-                    f"FROM `{SRC_DB}`.`BASE1` WHERE ZAKNUM IN ({ph}) GROUP BY ZAKNUM",
-                    tuple(zaks),
+                    f"""
+                    SELECT
+                        ZAKNUM,
+                        MAX(SERIES)     AS SERIES,
+                        MAX(COLORNAME)  AS COLORNAME,
+                        MAX(KONISARKA)  AS KONISARKA,
+                        MAX(KONISNOSQ)  AS KONISNOSQ,
+                        MAX(KONISDOOR)  AS KONISDOOR,
+                        MAX(KONISPLENK) AS KONISPLENK,
+                        MAX(KONHASSTLP) AS KONHASSTLP,
+                        MAX(ADRESS)     AS ADRESS
+                    FROM `{SRC_DB}`.`BASE1`
+                    WHERE ZAKNUM IN ({ph})
+                    GROUP BY ZAKNUM
+                    """,
+                    t_zaks,
                 )
                 for r in cur.fetchall():
                     b1_map[clean_str(r.get("ZAKNUM"))] = r
@@ -469,13 +544,114 @@ def fetch_orders_by_zayavka(zayavka_num=UNASSIGNED_ZAYAVKA, include_empty_as_999
 
             try:
                 cur.execute(
-                    f"SELECT ZAKNUM, SUM(COALESCE(KOLVO, 0)) AS KONSTR, SUM(COALESCE(VES, 0)) AS VES, "
-                    f"SUM(COALESCE(PLMKV, 0)) AS PLMKV "
-                    f"FROM `{SRC_DB}`.`BASE4` WHERE ZAKNUM IN ({ph}) GROUP BY ZAKNUM",
-                    tuple(zaks),
+                    f"""
+                    SELECT
+                        ZAKNUM,
+                        SUM(COALESCE(KOLVO, 0))      AS KONSTR,
+                        SUM(COALESCE(VES, 0))        AS VES,
+                        SUM(COALESCE(PLMKV, 0))      AS PLMKV,
+                        SUM(COALESCE(PLMKVSTEKL, 0)) AS PL_SP_SUM
+                    FROM `{SRC_DB}`.`BASE4`
+                    WHERE ZAKNUM IN ({ph})
+                    GROUP BY ZAKNUM
+                    """,
+                    t_zaks,
                 )
                 for r in cur.fetchall():
                     b4_map[clean_str(r.get("ZAKNUM"))] = r
+            except Exception:
+                pass
+
+            # Точный расчёт «Издел» по BASE7 (как в zp_engine.py и main_erp.py v7.9)
+            try:
+                cur.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`BASE7` LIKE 'BARCODEIZD'")
+                has_bcizd = bool(cur.fetchone())
+                if has_bcizd:
+                    unit_key_expr = """
+                        CASE
+                            WHEN NULLIF(NULLIF(TRIM(COALESCE(BARCODEIZD, '')), ''), '\\N') IS NOT NULL
+                                THEN CONCAT('B:', TRIM(BARCODEIZD), ':', COALESCE(RAMAID, 0))
+                            WHEN COALESCE(RAMAID, 0) > 0
+                                THEN CONCAT('R:', RAMAID)
+                            ELSE CONCAT('S:', COALESCE(OBJID, 0))
+                        END
+                    """
+                else:
+                    unit_key_expr = """
+                        CASE
+                            WHEN COALESCE(RAMAID, 0) > 0
+                                THEN CONCAT('R:', RAMAID)
+                            ELSE CONCAT('S:', COALESCE(OBJID, 0))
+                        END
+                    """
+                cur.execute(
+                    f"""
+                    SELECT
+                        ZAKNUM,
+                        COUNT(DISTINCT CONCAT_WS(
+                            '|',
+                            COALESCE(NULLIF(KONNUM, 0), KONID, 0),
+                            COALESCE(NUMIZDELIE, 1),
+                            {unit_key_expr}
+                        )) AS IZDEL_CNT
+                    FROM `{SRC_DB}`.`BASE7`
+                    WHERE ZAKNUM IN ({ph})
+                      AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%уплотн%'
+                      AND (
+                          (PROFILTYPE = 1 AND COALESCE(RAMAID, 0) > 0)
+                          OR PROFILTYPE = 2
+                      )
+                    GROUP BY ZAKNUM
+                    """,
+                    t_zaks,
+                )
+                for rb7 in cur.fetchall():
+                    zk_i = clean_str(rb7.get("ZAKNUM"))
+                    if zk_i:
+                        izdel_by_zak[zk_i] = izdel_by_zak.get(zk_i, 0) + int(rb7.get("IZDEL_CNT") or 0)
+            except Exception:
+                pass
+
+            try:
+                cur.execute(
+                    f"""
+                    SELECT DISTINCT ZAKNUM
+                    FROM `{SRC_DB}`.`BASE7`
+                    WHERE ZAKNUM IN ({ph})
+                      AND (
+                          LOWER(COALESCE(MATNAME, '')) LIKE '%шпрос%'
+                          OR LOWER(COALESCE(MATNAME, '')) LIKE '%раскладк%'
+                      )
+                    """,
+                    t_zaks,
+                )
+                for rb7s in cur.fetchall():
+                    zk_s = clean_str(rb7s.get("ZAKNUM"))
+                    if zk_s:
+                        shpros_zaks.add(zk_s)
+            except Exception:
+                pass
+
+            try:
+                cur.execute(
+                    f"SELECT ZAKNUM, SPNAME, KOLVO FROM `{SRC_DB}`.`BASE6` WHERE ZAKNUM IN ({ph})",
+                    t_zaks,
+                )
+                for rb6 in cur.fetchall():
+                    zk_6 = clean_str(rb6.get("ZAKNUM"))
+                    if not zk_6:
+                        continue
+                    sp_low = clean_str(rb6.get("SPNAME")).lower()
+                    if "шпрос" in sp_low or "раскладк" in sp_low:
+                        shpros_zaks.add(zk_6)
+                    ch = _classify_sp_chambers(rb6.get("SPNAME"))
+                    if ch not in (1, 2):
+                        continue
+                    qty = int(round(_to_float(rb6.get("KOLVO"), 0.0)))
+                    if qty <= 0:
+                        continue
+                    rec_sp = sp_by_zak.setdefault(zk_6, [0, 0])
+                    rec_sp[0 if ch == 1 else 1] += qty
             except Exception:
                 pass
 
@@ -490,6 +666,7 @@ def fetch_orders_by_zayavka(zayavka_num=UNASSIGNED_ZAYAVKA, include_empty_as_999
                 l11 = ship_map.get(zk, {})
                 b1 = b1_map.get(zk, {})
                 b4 = b4_map.get(zk, {})
+                sp1, sp2 = sp_by_zak.get(zk, [0, 0])
 
                 d_ship = l11.get("date_ship") or parse_db_date(r1.get("Дата отгрузки"))
                 d_zay = parse_db_date(r1.get("Дата заявки")) or l11.get("date_zay")
@@ -506,17 +683,29 @@ def fetch_orders_by_zayavka(zayavka_num=UNASSIGNED_ZAYAVKA, include_empty_as_999
 
                 konstr = int(round(_to_float(b4.get("KONSTR"), 0.0)))
                 if konstr <= 0:
-                    konstr = int(round(_to_float(r1.get("Кол-во"), 0.0)))
-                plosh = _to_float(b4.get("PLMKV"), 0.0)
+                    konstr = int(round(_to_float(l11.get("kolvo") if l11.get("kolvo") is not None else r1.get("Кол-во"), 0.0)))
+
+                izdel = izdel_by_zak.get(zk, 0)
+
+                plosh_raw = l11.get("mkv") if l11.get("mkv") is not None else r1.get("мкв")
+                plosh = _to_float(plosh_raw, 0.0)
                 if plosh <= 0:
-                    plosh = _to_float(r1.get("мкв"), 0.0)
+                    plosh = _to_float(b4.get("PLMKV"), 0.0)
+
                 ves = _to_float(b4.get("VES"), 0.0)
+                plosh_sp = _to_float(b4.get("PL_SP_SUM"), 0.0)
 
                 car_val = clean_str(l11.get("machine")) or clean_str(r1.get("Отливы"))
                 if car_val.endswith(".0"):
                     car_val = car_val[:-2]
                 if car_val == "0":
                     car_val = ""
+
+                has_arka = bool(l11.get("arka")) or is_non_zero_flag(b1.get("KONISARKA"))
+                has_nepr = bool(l11.get("nepryamoe")) or is_non_zero_flag(b1.get("KONISNOSQ"))
+                has_dver = bool(l11.get("dver")) or is_non_zero_flag(b1.get("KONISDOOR"))
+                has_plen = bool(l11.get("plenka")) or is_non_zero_flag(b1.get("KONISPLENK"))
+                has_shtu = bool(l11.get("shtulp")) or is_non_zero_flag(b1.get("KONHASSTLP"))
 
                 result.append({
                     "zaknum": zk,
@@ -530,13 +719,26 @@ def fetch_orders_by_zayavka(zayavka_num=UNASSIGNED_ZAYAVKA, include_empty_as_999
                     "date_ship": format_date_obj(d_ship),
                     "machine": car_val,
                     "konstr": konstr,
+                    "izdel": izdel,
+                    "plosh_val": plosh,
+                    "ves_val": ves,
+                    "plosh_sp_val": plosh_sp,
                     "plosh": round(plosh, 2),
                     "ves": round(ves, 1),
+                    "plosh_sp": round(plosh_sp, 2),
+                    "sp_1k": sp1,
+                    "sp_2k": sp2,
+                    "shpros": "⬜" if (zk in shpros_zaks) else "",
                     "proizvod": prof,
-                    "seriya": clean_str(b1.get("SERIES")),
-                    "color": clean_str(b1.get("COLORNAME")),
+                    "seriya": clean_str(l11.get("seriya")) or clean_str(b1.get("SERIES")),
+                    "color": clean_str(l11.get("color")) or clean_str(b1.get("COLORNAME")),
+                    "arka": "🟨" if has_arka else "",
+                    "nepryamoe": "🟨" if has_nepr else "",
+                    "dver": "🟨" if has_dver else "",
+                    "plenka": "🟨" if has_plen else "",
+                    "shtulp": "🟨" if has_shtu else "",
                     "prim": clean_str(l11.get("prim")) or clean_str(r1.get("комент")),
-                    "adress": clean_str(b1.get("ADRESS")),
+                    "adress": clean_str(l11.get("adress")) or clean_str(b1.get("ADRESS")),
                 })
 
             result.sort(
@@ -1135,12 +1337,20 @@ def fetch_svod_bundle(svod_num):
 
 
 # ================= СПРАВОЧНИК ПАКЕТИКОВ (CCALC.NOM.PACET) =================
-def fetch_nom_for_pacet_editor(search_text="", only_checked=False, limit=1500):
+def fetch_nom_for_pacet_editor(search_text="", only_checked=False, limit=None):
+    """
+    Загружает номенклатуру CCALC.NOM для настройки пакетиков (NOM.PACET).
+      - Выводятся только записи, у которых MATNAME начинается с «*» (остальные игнорируются).
+      - Без искусственного ограничения в 1500 строк (limit=None выводит все подходящие позиции).
+    """
     conn = None
     try:
         conn = connect_db(SRC_DB)
         ensure_svod_schema(conn)
-        where = ["MATART IS NOT NULL AND TRIM(MATART) != ''"]
+        where = [
+            "MATART IS NOT NULL AND TRIM(MATART) != ''",
+            "LEFT(LTRIM(COALESCE(MATNAME, '')), 1) = '*'",
+        ]
         params = []
         q = clean_str(search_text).lower()
         if q:
@@ -1151,6 +1361,11 @@ def fetch_nom_for_pacet_editor(search_text="", only_checked=False, limit=1500):
             )
             params.extend([f"%{q}%", f"%{q}%", f"%{q}%"])
         having = "HAVING MAX(COALESCE(`PACET`, 0)) = 1" if only_checked else ""
+        limit_sql = ""
+        if limit is not None and int(limit) > 0:
+            limit_sql = "LIMIT %s"
+            params.append(int(limit))
+        where_clause = " AND ".join(where)
         sql = f"""
             SELECT
                 TRIM(MATART) AS MATART,
@@ -1160,13 +1375,12 @@ def fetch_nom_for_pacet_editor(search_text="", only_checked=False, limit=1500):
                 MAX(NULLIF(TRIM(`Артикул`), '')) AS ART_1C,
                 MAX(COALESCE(`PACET`, 0)) AS PACET
             FROM `{SRC_DB}`.`NOM`
-            WHERE {' AND '.join(where)}
+            WHERE {where_clause}
             GROUP BY TRIM(MATART)
             {having}
             ORDER BY PACET DESC, MATNAME ASC, MATART ASC
-            LIMIT %s
+            {limit_sql}
         """
-        params.append(int(limit))
         with conn.cursor(dictionary=True, buffered=True) as cur:
             cur.execute(sql, tuple(params))
             return cur.fetchall()
@@ -1848,14 +2062,16 @@ def export_svod_to_excel(bundle, filepath):
     )
     _add_sheet(
         f"Заказы {sv_num}",
-        ["Заказ", "Отгрузка", "Машина", "Констр", "Площадь", "Вес", "Производитель", "Серия", "Цвет"],
+        ["Заказ", "Дата", "Отгрузка", "Машина", "Констр", "Издел", "Площадь", "Вес", "1К", "2К", "Пл. пак.", "Серия", "Цвет", "Примечание"],
         [
             [
-                o["zaknum"], o["date_ship"], o["machine"], o["konstr"],
-                o["plosh"], o["ves"], o["proizvod"], o["seriya"], o["color"],
+                o["zaknum"], o.get("date_zay", ""), o["date_ship"], o["machine"],
+                o["konstr"], o.get("izdel", 0), o["plosh"], o["ves"],
+                o.get("sp_1k", 0), o.get("sp_2k", 0), o.get("plosh_sp", 0.0),
+                o["seriya"], o["color"], o.get("prim", ""),
             ]
             for o in (bundle.get("orders") or [])
         ],
-        [18, 14, 10, 10, 11, 10, 16, 18, 22],
+        [18, 12, 12, 10, 9, 9, 11, 10, 7, 7, 11, 18, 22, 26],
     )
     wb.save(filepath)

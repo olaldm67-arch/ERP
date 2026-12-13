@@ -9,3 +9,4 @@
 2026-12-11 21:14:34,601 [ERROR] Ошибка загрузки заказов: (2013, 'Lost connection to MySQL server during query (The read operation timed out)')
 2026-12-11 21:14:49,620 [ERROR] Ошибка подключения к БД workshop: (2013, 'Lost connection to MySQL server during query (timed out)')
 2026-12-11 21:15:04,668 [ERROR] Ошибка подключения к БД workshop: (2013, 'Lost connection to MySQL server during query (timed out)')
+2026-12-12 21:57:57,065 [ERROR] Ошибка загрузки заказов: (2013, 'Lost connection to MySQL server during query (The read operation timed out)')

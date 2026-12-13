@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 14: construction_preview.py (v2.2)
-Векторный рендерер конструкций ПВХ на tk.Canvas напрямую из CCALC.BASE7 / BASE8 / BASE4 / BASE3 / BASE6.
+Модуль 14: construction_preview.py (v2.3)
+Векторный рендерер конструкций ПВХ на tk.Canvas напрямую из CCALC.BASE7 / BASE8 / BASE4 / BASE3 / BASE6 / BASE10.
   - Маленькие квадратные эскизы (compact=True): внешние габариты Ш и В, краткие коды заполнения,
-    заливка рамы, створки и импоста бледным цветом по цвету профиля (BASE7.MATCOLOR / BASE4.COLOR),
-    как на больших чертежах (белый остаётся чистым #ffffff), у вертикальных оконных петель
-    ширина уменьшена в 1.5 раза.
+    заливка рамы, створки и импоста бледным цветом по цвету профиля (как на больших чертежах),
+    у вертикальных оконных петель ширина уменьшена в 1.5 раза.
+  - Заказы без эскизов окон/дверей (ПКМ в окне «Заказы» / «Сводная»):
+      * автоматический анализ BASE10 (москитные сетки с габаритами L × H и размерами пиления),
+        BASE7 (подоконники, отливы/козырьки, доборки/соединители, штапики и прочие профили с длинами),
+        BASE6 (отдельные стеклопакеты/сэндвич) и BASE3 (резерв комплектующих).
   - Большие чертежи (compact=False):
       * импосты не подкрашиваются отдельно от остальных профилей;
       * заливка профилей бледным цветом в зависимости от цвета профиля (BASE7.MATCOLOR / BASE4.COLOR),
@@ -49,7 +52,7 @@ CYR_TO_LAT_FIRST = {
     'Ю': 'U', 'Я': 'Y',
 }
 
-# Бледные оттенки заливки профилей (по BASE7.MATCOLOR / BASE4.COLOR)
+# Бледные оттенки заливки профилей для больших чертежей (по BASE7.MATCOLOR / BASE4.COLOR)
 PROFILE_PALE_COLORS = [
     (re.compile(r'антрац|anthrac|7016|графит|graphit|7024|7021|мокрый\s*асф|базальт|7012'), '#cbd5e1'),
     (re.compile(r'черн|чёрн|black|9005|9004|9011|угольн'), '#bfc7d1'),
@@ -706,12 +709,19 @@ def fetch_order_constructions_geometry(zaknum):
 
             result = []
             for knum in sorted(parts_by_kon.keys()):
+                k_parts = parts_by_kon[knum]
+                has_geom = any(
+                    parse_geometry_points(p.get('GEOMETRY')) or len(parse_geometry_points(p.get('GEOMETRYB'))) >= 2
+                    for p in k_parts
+                )
+                if not has_geom:
+                    continue
                 meta = meta_by_kon.get(knum, {})
                 copies = len(copies_by_kon.get(knum) or ()) or int(meta.get('KOLVO') or 1)
                 total_h = hinges_sum_by_kon.get(knum, 0.0)
                 result.append({
                     'zaknum': zk, 'konnum': knum, 'konid': konid_by_kon.get(knum, knum),
-                    'kolvo_kon': copies, 'parts': parts_by_kon[knum], 'beads': beads_by_kon.get(knum, []),
+                    'kolvo_kon': copies, 'parts': k_parts, 'beads': beads_by_kon.get(knum, []),
                     'openings': openings_by_kon.get(knum, {}), 'infill': infill_by_kon.get(knum, []),
                     'door_hinges_base3': max(0, int(round(total_h / max(1, copies)))) if total_h > 0 else 0,
                     'meta': meta,
@@ -731,6 +741,230 @@ def fetch_construction_geometry(zaknum, konnum):
         if it['konnum'] == target or it['konid'] == target:
             return it
     return None
+
+# ================== АНАЛИЗ ЗАКАЗОВ БЕЗ ЭСКИЗОВ (BASE10 / BASE7 / BASE6 / BASE3) ==================
+NON_CONSTR_CATEGORY_META = [
+    ("podokonnik",    "Подоконники",                         "#0369a1"),
+    ("otliv",         "Отливы и козырьки",                   "#0f766e"),
+    ("doborka",       "Доборные и соединительные профили",   "#4338ca"),
+    ("shtapik",       "Штапики",                             "#6d28d9"),
+    ("profile_other", "Прочие профили и длинномер",          "#475569"),
+]
+
+_BASE7_SKIP_TOKENS = (
+    "трудозатрат", "уплотн", "дистанц", "шнур", "работа по",
+)
+_BASE7_ARM_TOKENS = ("арм ", "армир", "арм.")
+
+
+def _classify_base7_accessory(matname, ptype=None):
+    """Классифицирует строку BASE7 (без геометрии окна) по категории длинномера."""
+    m = clean_str(matname).lower()
+    if not m:
+        return None
+    if any(tok in m for tok in _BASE7_SKIP_TOKENS):
+        return None
+    if any(tok in m for tok in _BASE7_ARM_TOKENS):
+        return "arm"
+    if "подоконник" in m:
+        return "podokonnik"
+    if "отлив" in m or "козыр" in m:
+        return "otliv"
+    if any(tok in m for tok in (
+        "добор", "расширит", "соединит", "соеденит", "грибок",
+        "подставоч", "статич", "нащельник", "уголок", "пилястр", "порог", "брус",
+    )):
+        return "doborka"
+    if "штапик" in m or str(ptype or "").strip() == "5":
+        return "shtapik"
+    return "profile_other"
+
+
+def _to_float_safe(val, default=0.0):
+    if val is None:
+        return default
+    try:
+        return float(str(val).replace(",", ".").strip())
+    except (ValueError, TypeError):
+        return default
+
+
+def fetch_order_non_construction_items(zaknum):
+    """
+    Анализирует заказ без оконных эскизов по таблицам BASE10, BASE7, BASE6 и BASE3.
+    Возвращает словарь:
+      - moskitki: список москитных сеток из BASE10 (с габаритами L x H и размерами пиления)
+      - base7_groups: {cat_key: [сгруппированные позиции с LENGTH в мм, кол-вом шт. и итогом м]}
+      - glass_items: список стеклопакетов / сэндвича из BASE6 (если есть)
+      - base3_items: резервный список комплектующих из BASE3 (если BASE10/BASE7/BASE6 пусты)
+    """
+    zk = str(zaknum or "").strip()
+    result = {
+        "moskitki": [],
+        "base7_groups": {},
+        "glass_items": [],
+        "base3_items": [],
+    }
+    if not zk:
+        return result
+
+    conn = None
+    try:
+        conn = connect_db(SRC_DB)
+        with conn.cursor(dictionary=True, buffered=True) as cur:
+            # 1. BASE10 — Москитные сетки
+            try:
+                cur.execute(f"SHOW TABLES FROM `{SRC_DB}` LIKE 'BASE10'")
+                if cur.fetchone():
+                    cur.execute(
+                        f"SELECT KONNUM, KONID, NAME, L, H, KOLVO, COLORNAME "
+                        f"FROM `{SRC_DB}`.`BASE10` WHERE ZAKNUM = %s "
+                        f"ORDER BY KONNUM, KONID, id",
+                        (zk,),
+                    )
+                    for r in cur.fetchall():
+                        name = clean_str(r.get("NAME")) or "Москитная сетка"
+                        l_val = _to_float_safe(r.get("L"), 0.0)
+                        h_val = _to_float_safe(r.get("H"), 0.0)
+                        kol = int(round(_to_float_safe(r.get("KOLVO"), 1.0))) or 1
+                        is_door = "дверн" in name.lower()
+                        deduct = 50 if is_door else 64
+                        l_cut = max(0.0, l_val - deduct) if l_val > 0 else 0.0
+                        h_cut = max(0.0, h_val - deduct) if h_val > 0 else 0.0
+                        knum = r.get("KONNUM") if r.get("KONNUM") not in (None, "", 0) else (r.get("KONID") or "")
+                        result["moskitki"].append({
+                            "kon": str(knum),
+                            "name": name,
+                            "l": l_val,
+                            "h": h_val,
+                            "l_cut": l_cut,
+                            "h_cut": h_cut,
+                            "deduct": deduct,
+                            "kolvo": kol,
+                            "color": clean_str(r.get("COLORNAME")),
+                        })
+            except Exception:
+                pass
+
+            # 2. BASE7 — Подоконники, отливы, козырьки, доборки, штапики, прочие профили с размерами
+            try:
+                cur.execute(
+                    f"SELECT KONNUM, KONID, PROFILTYPE, RAZDEL, MATART, MATNAME, MATCOLOR, LENGTH "
+                    f"FROM `{SRC_DB}`.`BASE7` WHERE ZAKNUM = %s "
+                    f"ORDER BY KONNUM, KONID, MATNAME, LENGTH DESC",
+                    (zk,),
+                )
+                grouped = {}
+                arm_grouped = {}
+                for r in cur.fetchall():
+                    razdel = clean_str(r.get("RAZDEL")).lower()
+                    if any(t in razdel for t in ("трудозатрат", "уплотн", "остеклен")):
+                        continue
+                    ptype = r.get("PROFILTYPE")
+                    if str(ptype or "").strip() == "4":
+                        continue
+                    length_mm = _to_float_safe(r.get("LENGTH"), 0.0)
+                    if length_mm <= 0:
+                        continue
+                    matname = clean_str(r.get("MATNAME")).lstrip("*").strip()
+                    if not matname:
+                        continue
+                    cat = _classify_base7_accessory(matname, ptype=ptype)
+                    if not cat:
+                        continue
+                    matcolor = clean_str(r.get("MATCOLOR"))
+                    len_key = round(length_mm, 1)
+                    target_dict = arm_grouped if cat == "arm" else grouped
+                    gkey = (cat, matname, matcolor, len_key)
+                    if gkey not in target_dict:
+                        target_dict[gkey] = {
+                            "category": cat,
+                            "matart": clean_str(r.get("MATART")),
+                            "matname": matname,
+                            "matcolor": matcolor,
+                            "length_mm": length_mm,
+                            "qty": 0,
+                        }
+                    target_dict[gkey]["qty"] += 1
+
+                # Если в BASE7 есть только армирование и ничего больше — покажем и его
+                if not grouped and not result["moskitki"] and arm_grouped:
+                    for item in arm_grouped.values():
+                        item["category"] = "profile_other"
+                        grouped[("profile_other", item["matname"], item["matcolor"], round(item["length_mm"], 1))] = item
+
+                by_cat = {}
+                for item in grouped.values():
+                    item["total_m"] = round(item["length_mm"] * item["qty"] / 1000.0, 2)
+                    by_cat.setdefault(item["category"], []).append(item)
+
+                for cat_key in by_cat:
+                    by_cat[cat_key].sort(key=lambda x: (x["matname"].lower(), x["matcolor"].lower(), -x["length_mm"]))
+                result["base7_groups"] = by_cat
+            except Exception:
+                pass
+
+            # 3. BASE6 — Стеклопакеты / сэндвич (если отдельный заказ на СП)
+            try:
+                cur.execute(
+                    f"SELECT KONNUM, KONID, SPNAME, L, H, KOLVO, COLORNAME "
+                    f"FROM `{SRC_DB}`.`BASE6` WHERE ZAKNUM = %s "
+                    f"ORDER BY KONNUM, KONID, ELEMID",
+                    (zk,),
+                )
+                for r in cur.fetchall():
+                    spname = clean_str(r.get("SPNAME")).lstrip("*").strip()
+                    l_val = _to_float_safe(r.get("L"), 0.0)
+                    h_val = _to_float_safe(r.get("H"), 0.0)
+                    kol = int(round(_to_float_safe(r.get("KOLVO"), 1.0))) or 1
+                    if not spname and l_val <= 0 and h_val <= 0:
+                        continue
+                    knum = r.get("KONNUM") if r.get("KONNUM") not in (None, "", 0) else (r.get("KONID") or "")
+                    result["glass_items"].append({
+                        "kon": str(knum),
+                        "spname": spname,
+                        "l": l_val,
+                        "h": h_val,
+                        "kolvo": kol,
+                        "color": clean_str(r.get("COLORNAME")),
+                    })
+            except Exception:
+                pass
+
+            # 4. BASE3 — резерв, если ничего не найдено в BASE10 / BASE7 / BASE6
+            if not result["moskitki"] and not result["base7_groups"] and not result["glass_items"]:
+                try:
+                    cur.execute(
+                        f"SELECT MATART, MATNAME, MATCOLOR, EDIZM, RAZDEL, "
+                        f"       SUM(COALESCE(KOLVO, 0)) AS SUM_KOLVO "
+                        f"FROM `{SRC_DB}`.`BASE3` WHERE ZAKNUM = %s "
+                        f"GROUP BY MATART, MATNAME, MATCOLOR, EDIZM, RAZDEL "
+                        f"HAVING SUM(COALESCE(KOLVO, 0)) > 0 "
+                        f"ORDER BY MATNAME",
+                        (zk,),
+                    )
+                    for r in cur.fetchall():
+                        raz = clean_str(r.get("RAZDEL")).lower()
+                        mname = clean_str(r.get("MATNAME")).lstrip("*").strip()
+                        if not mname or "трудозатрат" in raz or "работ" in raz or mname.lower().startswith("работа по"):
+                            continue
+                        result["base3_items"].append({
+                            "matart": clean_str(r.get("MATART")),
+                            "matname": mname,
+                            "matcolor": clean_str(r.get("MATCOLOR")),
+                            "edizm": clean_str(r.get("EDIZM")),
+                            "kolvo": round(_to_float_safe(r.get("SUM_KOLVO"), 0.0), 2),
+                        })
+                except Exception:
+                    pass
+
+        return result
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 # ================== ОТРИСОВКА ЭСКИЗА НА TK.CANVAS ==================
@@ -1479,6 +1713,8 @@ class OrderConstructionsPopup(tk.Toplevel):
         self.constructions = []
         self.tile_widgets = []
         self._current_cols = 0
+        self._list_mode = False
+        self._scroll_win_id = None
 
         self.title(f"Эскизы конструкций — Заказ {self.zaknum}")
         self.transient(parent)
@@ -1539,7 +1775,7 @@ class OrderConstructionsPopup(tk.Toplevel):
         self.scroll_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         self.grid_frame = tk.Frame(self.scroll_canvas, bg="#e2e8f0", padx=6, pady=6)
-        self.scroll_canvas.create_window((0, 0), window=self.grid_frame, anchor="nw")
+        self._scroll_win_id = self.scroll_canvas.create_window((0, 0), window=self.grid_frame, anchor="nw")
         self.grid_frame.bind(
             "<Configure>",
             lambda _e: self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
@@ -1570,10 +1806,36 @@ class OrderConstructionsPopup(tk.Toplevel):
             return
 
         if not self.constructions:
-            self.geometry("440x160")
+            try:
+                non_constr = fetch_order_non_construction_items(self.zaknum)
+            except Exception as e:
+                non_constr = None
+                self.geometry("480x180")
+                tk.Label(
+                    self.grid_frame, text=f"Ошибка чтения состава заказа из БД:\n{e}",
+                    bg="#e2e8f0", fg="#b91c1c", font=("Segoe UI", 9, "bold"), padx=16, pady=20
+                ).pack()
+                self.lbl_footer.configure(text="Ошибка БД")
+                return
+
+            has_any = bool(
+                non_constr and (
+                    non_constr.get("moskitki")
+                    or non_constr.get("base7_groups")
+                    or non_constr.get("glass_items")
+                    or non_constr.get("base3_items")
+                )
+            )
+            if has_any:
+                self._render_non_construction_view(non_constr)
+                return
+
+            self.geometry("500x170")
             tk.Label(
-                self.grid_frame, text=f"По заказу «{self.zaknum}» в {SRC_DB}.BASE7 не найдено конструкций с геометрией.",
-                bg="#e2e8f0", fg="#475569", font=("Segoe UI", 9, "bold"), padx=16, pady=24
+                self.grid_frame,
+                text=f"По заказу «{self.zaknum}» не найдено ни конструкций с геометрией,\n"
+                     f"ни москитных сеток, ни комплектующих (BASE7 / BASE10 / BASE6 / BASE3).",
+                bg="#e2e8f0", fg="#475569", font=("Segoe UI", 9, "bold"), padx=16, pady=24, justify=tk.CENTER,
             ).pack()
             self.lbl_footer.configure(text="Конструкций: 0")
             return
@@ -1633,11 +1895,218 @@ class OrderConstructionsPopup(tk.Toplevel):
         for idx, (tile, _data) in enumerate(self.tile_widgets):
             tile.grid(row=idx // cols, column=idx % cols, padx=self.TILE_PAD, pady=self.TILE_PAD, sticky="nw")
 
+    def _render_non_construction_view(self, summary):
+        self._list_mode = True
+        moskitki = summary.get("moskitki") or []
+        b7_groups = summary.get("base7_groups") or {}
+        glass_items = summary.get("glass_items") or []
+        b3_items = summary.get("base3_items") or []
+
+        # Определяем понятный заголовок окна и сводку разделов
+        summary_badges = []
+        title_tags = []
+        if moskitki:
+            tot_ms = sum(int(x.get("kolvo") or 0) for x in moskitki)
+            summary_badges.append(f"Москитные сетки: {tot_ms} шт.")
+            title_tags.append("Москитные сетки")
+
+        for cat_key, cat_title, _cat_col in NON_CONSTR_CATEGORY_META:
+            items = b7_groups.get(cat_key) or []
+            if items:
+                tot_q = sum(int(x.get("qty") or 0) for x in items)
+                tot_m = sum(float(x.get("total_m") or 0.0) for x in items)
+                summary_badges.append(f"{cat_title}: {tot_q} шт. ({tot_m:.2f} м)")
+                title_tags.append(cat_title)
+
+        if glass_items:
+            tot_gl = sum(int(x.get("kolvo") or 0) for x in glass_items)
+            summary_badges.append(f"Стеклопакеты / Сэндвич: {tot_gl} шт.")
+            title_tags.append("Стеклопакеты / Сэндвич")
+
+        if b3_items:
+            summary_badges.append(f"Комплектующие: {len(b3_items)} поз.")
+            title_tags.append("Комплектующие")
+
+        hdr_prefix = " + ".join(title_tags[:3]) if title_tags else "Состав заказа"
+        self.title(f"{hdr_prefix} — Заказ {self.zaknum}")
+
+        # Верхняя информационная плашка
+        banner = tk.Frame(self.grid_frame, bg="#fef3c7", highlightthickness=1, highlightbackground="#f59e0b", padx=10, pady=6)
+        banner.pack(side=tk.TOP, fill=tk.X, pady=(0, 8))
+        tk.Label(
+            banner,
+            text="Эскизов окон/дверей в заказе нет   •   " + "   |   ".join(summary_badges),
+            bg="#fef3c7", fg="#78350f", font=("Segoe UI", 9, "bold"), anchor="w", justify=tk.LEFT,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        total_rows_visual = 0
+
+        def _add_section_table(section_title, header_bg, cols_spec, row_tuples):
+            nonlocal total_rows_visual
+            card = tk.Frame(
+                self.grid_frame, bg="#ffffff", highlightthickness=1, highlightbackground="#94a3b8"
+            )
+            card.pack(side=tk.TOP, fill=tk.X, pady=(0, 8))
+
+            tk.Label(
+                card, text=section_title, bg=header_bg, fg="#ffffff",
+                font=("Segoe UI", 9, "bold"), anchor="w", padx=10, pady=5,
+            ).pack(side=tk.TOP, fill=tk.X)
+
+            tbl_wrap = tk.Frame(card, bg="#ffffff")
+            tbl_wrap.pack(side=tk.TOP, fill=tk.X)
+
+            vis_h = max(1, min(len(row_tuples), 14))
+            total_rows_visual += vis_h + 2
+
+            tree = ttk.Treeview(
+                tbl_wrap,
+                columns=[c[0] for c in cols_spec],
+                show="headings",
+                height=vis_h,
+                selectmode="browse",
+            )
+            for cid, ctitle, cw, canchor, cstretch in cols_spec:
+                tree.heading(cid, text=ctitle)
+                tree.column(cid, width=cw, minwidth=min(cw, 40), anchor=canchor, stretch=cstretch)
+
+            tree.tag_configure("even", background="#ffffff")
+            tree.tag_configure("odd", background="#f8fafc")
+
+            for idx, rvals in enumerate(row_tuples):
+                tree.insert("", tk.END, values=rvals, tags=("even" if idx % 2 == 0 else "odd",))
+
+            if len(row_tuples) > 14:
+                sb = ttk.Scrollbar(tbl_wrap, orient=tk.VERTICAL, command=tree.yview)
+                tree.configure(yscrollcommand=sb.set)
+                sb.pack(side=tk.RIGHT, fill=tk.Y)
+            tree.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # 1. Москитные сетки (BASE10)
+        if moskitki:
+            tot_ms = sum(int(x.get("kolvo") or 0) for x in moskitki)
+            ms_cols = [
+                ("kon",    "К",                46, tk.CENTER, False),
+                ("name",   "Москитная сетка", 260, tk.W,      True),
+                ("dims",   "Габариты (мм)",   120, tk.CENTER, False),
+                ("cut",    "Пиление (мм)",    135, tk.CENTER, False),
+                ("kolvo",  "Кол-во",           64, tk.CENTER, False),
+                ("color",  "Цвет",            140, tk.W,      False),
+            ]
+            ms_rows = []
+            for m in moskitki:
+                l_s, h_s = _fmt_dim_mm(m["l"]), _fmt_dim_mm(m["h"])
+                lc_s, hc_s = _fmt_dim_mm(m["l_cut"]), _fmt_dim_mm(m["h_cut"])
+                dims_txt = f"{l_s} × {h_s}" if (l_s and h_s) else "—"
+                cut_txt = f"{lc_s} × {hc_s} (-{m['deduct']})" if (lc_s and hc_s) else "—"
+                ms_rows.append((
+                    f"К{m['kon']}" if m["kon"] else "",
+                    m["name"],
+                    dims_txt,
+                    cut_txt,
+                    f"{m['kolvo']} шт.",
+                    m["color"] or "—",
+                ))
+            _add_section_table(f"🦟 Москитные сетки (BASE10) — всего {tot_ms} шт.", "#0f766e", ms_cols, ms_rows)
+
+        # 2. Подоконники, отливы, козырьки, доборки, штапики, прочие профили (BASE7)
+        b7_cols = [
+            ("matname",  "Наименование",  330, tk.W,      True),
+            ("length",   "Размер (мм)",   105, tk.E,      False),
+            ("qty",      "Кол-во",         75, tk.CENTER, False),
+            ("total_m",  "Итого (м)",      90, tk.E,      False),
+            ("matcolor", "Цвет",          160, tk.W,      False),
+        ]
+        for cat_key, cat_title, cat_bg in NON_CONSTR_CATEGORY_META:
+            items = b7_groups.get(cat_key) or []
+            if not items:
+                continue
+            tot_q = sum(int(x.get("qty") or 0) for x in items)
+            tot_m = sum(float(x.get("total_m") or 0.0) for x in items)
+            b7_rows = [
+                (
+                    it["matname"],
+                    _fmt_dim_mm(it["length_mm"]),
+                    f"{it['qty']} шт.",
+                    f"{it['total_m']:.2f}",
+                    it["matcolor"] or "—",
+                )
+                for it in items
+            ]
+            _add_section_table(
+                f"📏 {cat_title} (BASE7) — {tot_q} шт. / {tot_m:.2f} м",
+                cat_bg, b7_cols, b7_rows,
+            )
+
+        # 3. Стеклопакеты / Сэндвич (BASE6)
+        if glass_items:
+            tot_gl = sum(int(x.get("kolvo") or 0) for x in glass_items)
+            gl_cols = [
+                ("kon",    "К",                         46, tk.CENTER, False),
+                ("spname", "Формула / Наименование",   330, tk.W,      True),
+                ("dims",   "Габариты L × H (мм)",      135, tk.CENTER, False),
+                ("kolvo",  "Кол-во",                    70, tk.CENTER, False),
+                ("color",  "Цвет",                     150, tk.W,      False),
+            ]
+            gl_rows = []
+            for g in glass_items:
+                l_s, h_s = _fmt_dim_mm(g["l"]), _fmt_dim_mm(g["h"])
+                gl_rows.append((
+                    f"К{g['kon']}" if g["kon"] else "",
+                    g["spname"],
+                    f"{l_s} × {h_s}" if (l_s and h_s) else "—",
+                    f"{g['kolvo']} шт.",
+                    g["color"] or "—",
+                ))
+            _add_section_table(f"🪟 Стеклопакеты и сэндвич (BASE6) — всего {tot_gl} шт.", "#1d4ed8", gl_cols, gl_rows)
+
+        # 4. Резерв комплектующих (BASE3)
+        if b3_items:
+            b3_cols = [
+                ("matart",   "Артикул",       120, tk.W,      False),
+                ("matname",  "Наименование",  360, tk.W,      True),
+                ("kolvo",    "Кол-во",         85, tk.E,      False),
+                ("edizm",    "Ед.",            60, tk.CENTER, False),
+                ("matcolor", "Цвет",          140, tk.W,      False),
+            ]
+            b3_rows = [
+                (
+                    it["matart"],
+                    it["matname"],
+                    f"{it['kolvo']:g}",
+                    it["edizm"],
+                    it["matcolor"] or "—",
+                )
+                for it in b3_items
+            ]
+            _add_section_table(f"📦 Комплектующие (BASE3) — {len(b3_items)} поз.", "#334155", b3_cols, b3_rows)
+
+        scr_w, scr_h = self.winfo_screenwidth(), self.winfo_screenheight()
+        win_w = min(scr_w - 80, 860)
+        est_h = 165 + total_rows_visual * 26
+        win_h = max(300, min(int(scr_h * 0.80), est_h))
+
+        try:
+            px = self.master.winfo_rootx() + (self.master.winfo_width() - win_w) // 2
+            py = self.master.winfo_rooty() + (self.master.winfo_height() - win_h) // 2
+        except Exception:
+            px, py = (scr_w - win_w) // 2, (scr_h - win_h) // 2
+
+        self.geometry(f"{win_w}x{win_h}+{max(20, min(px, scr_w - win_w - 20))}+{max(20, min(py, scr_h - win_h - 40))}")
+        self.minsize(640, 280)
+        self.lbl_footer.configure(
+            text="   •   ".join(summary_badges) + "   •   Esc — закрыть"
+        )
+
     def _on_scroll_canvas_resize(self, event):
-        step_px = self.TILE_SIZE + self.TILE_PAD * 2
-        new_cols = max(1, max(event.width - 12, step_px) // step_px)
-        if self.tile_widgets and new_cols != self._current_cols:
-            self._layout_tiles(new_cols)
+        if self._list_mode:
+            if self._scroll_win_id is not None:
+                self.scroll_canvas.itemconfigure(self._scroll_win_id, width=event.width)
+        else:
+            step_px = self.TILE_SIZE + self.TILE_PAD * 2
+            new_cols = max(1, max(event.width - 12, step_px) // step_px)
+            if self.tile_widgets and new_cols != self._current_cols:
+                self._layout_tiles(new_cols)
         self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
 
     def _open_large_view(self, c_data):
