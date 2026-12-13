@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 20: auth_users.py (Версия 6.8)
+Модуль 20: auth_users.py (Версия 6.9 — раздел «Учет»)
 Разграничение прав пользователей ERP:
   - Таблица MySQL CCALC.ERP_USERS (7 базовых ролей из 'роли.xlsx', пароль по умолчанию пустой)
   - Хеширование паролей (SHA-256 с солью; пустой пароль хранится как '')
@@ -20,11 +20,10 @@ from tkinter import ttk, messagebox
 from config_db import SRC_DB, clean_str, connect_db
 
 ALL_SECTIONS = [
-    "Выбор",
+    "Заказы",
     "Добавление данных",
     "Сводная",
-    "Наличие из 1С",
-    "Выгрузка в 1С",
+    "Учет",
     "Раскрой",
     "Раскрой стекла",
     "Задания в цех",
@@ -86,6 +85,14 @@ class UserAccount:
     def can_access(self, section_name: str) -> bool:
         if self.is_admin:
             return True
+        if section_name in ("Заказы", "Выбор"):
+            return bool(self.permissions.get("Заказы", False) or self.permissions.get("Выбор", False))
+        if section_name in ("Учет", "Наличие из 1С", "Выгрузка в 1С"):
+            return bool(
+                self.permissions.get("Учет", False)
+                or self.permissions.get("Наличие из 1С", False)
+                or self.permissions.get("Выгрузка в 1С", False)
+            )
         return bool(self.permissions.get(section_name, False))
 
     def has_password(self) -> bool:

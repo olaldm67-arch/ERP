@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 23: sync_bus.py (Версия 1.0)
+Модуль 23: sync_bus.py (Версия 1.1 — добавлена область UCHET)
 Шина многопользовательской синхронизации и блокировок через MySQL (`CCALC.ERP_SYNC_STATE`):
   - Хранит ревизии (`rev`), время и автора последнего изменения по областям:
     ORDERS, SVOD, RASKROI, LIST11, NOM.
@@ -18,7 +18,7 @@ import uuid
 
 from config_db import SRC_DB, connect_db, clean_str
 
-SYNC_AREAS = ("ORDERS", "SVOD", "RASKROI", "LIST11", "NOM")
+SYNC_AREAS = ("ORDERS", "SVOD", "RASKROI", "LIST11", "NOM", "UCHET")
 
 try:
     _HOST_TAG = socket.gethostname()[:24]

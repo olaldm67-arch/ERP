@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 4 (Точка входа): main_erp.py (Версия 7.9 — точный расчёт «Издел» по BASE7 как в движке ЗП)
+Модуль 4 (Точка входа): main_erp.py (Версия 8.0 — подключение модуля «Учет»)
 Главное окно приложения с авторизацией пользователей, разграничением прав доступа
 (CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
 разделов с меню «Настройки» и информационным экраном «Заказы» (точечная коррекция
@@ -88,6 +88,9 @@ from construction_preview import OrderConstructionsPopup
 
 step("12a. Importing screen_svodnaya")
 from screen_svodnaya import SvodnayaFrame
+
+step("12b. Importing screen_uchet")
+from screen_uchet import UchetFrame
 
 step("13. All top-level imports succeeded")
 
@@ -397,8 +400,7 @@ class WindowProductionERP(tk.Tk):
     SECTIONS = [
         "Заказы",
         "Сводная",
-        "Наличие из 1С",
-        "Выгрузка в 1С",
+        "Учет",
         "Раскрой",
         "Раскрой стекла",
         "Задания в цех",
@@ -412,6 +414,7 @@ class WindowProductionERP(tk.Tk):
     ACTIVE_SECTIONS = {
         "Заказы",
         "Сводная",
+        "Учет",
         "Раскрой",
         "Раскрой стекла",
         "Задания в цех",
@@ -669,6 +672,12 @@ class WindowProductionERP(tk.Tk):
         norm = self._normalize_section_name(section_name)
         if norm == "Заказы":
             return self.current_user.can_access("Заказы") or self.current_user.can_access("Выбор")
+        if norm == "Учет":
+            return (
+                self.current_user.can_access("Учет")
+                or self.current_user.can_access("Наличие из 1С")
+                or self.current_user.can_access("Выгрузка в 1С")
+            )
         return self.current_user.can_access(norm)
 
     def _apply_user_permissions(self, switch_to_default: bool = True):
@@ -797,6 +806,8 @@ class WindowProductionERP(tk.Tk):
                 select_svod_num=select_svod_num,
                 preselect_zaknums=self.selected_zaknums_for_cut,
             )
+        elif section_name == "Учет":
+            self.uchet_screen.on_activate()
         elif section_name == "Раскрой":
             if open_saved_raskroi_num is not None:
                 self.raskroy_screen.load_saved_raskroi_by_num(open_saved_raskroi_num)
@@ -1000,9 +1011,14 @@ class WindowProductionERP(tk.Tk):
         self._deferred_remote_notice = None
         if changed_areas & {"ORDERS", "SVOD", "RASKROI", "LIST11"}:
             self.load_orders_data(preserve_view=True, status_override=notice)
-        if self._active_section == "Сводная" and (changed_areas & {"SVOD", "ORDERS", "LIST11", "NOM", "RASKROI"}):
+        if self._active_section == "Сводная" and (changed_areas & {"SVOD", "ORDERS", "LIST11", "NOM", "RASKROI", "UCHET"}):
             try:
                 self.svodnaya_screen.refresh_if_idle(remote_notice=notice)
+            except Exception:
+                pass
+        if self._active_section == "Учет" and (changed_areas & {"UCHET", "SVOD", "NOM"}):
+            try:
+                self.uchet_screen.refresh_if_idle(remote_notice=notice)
             except Exception:
                 pass
 
@@ -1018,6 +1034,13 @@ class WindowProductionERP(tk.Tk):
             on_back_to_vybor=lambda: self.switch_screen("Заказы"),
             on_svod_changed=self.load_orders_data,
             on_open_raskroy=self._on_open_raskroy_from_svod,
+        )
+
+        step("22a2. Init UchetFrame")
+        self.uchet_screen = UchetFrame(
+            self.container,
+            on_back_to_vybor=lambda: self.switch_screen("Заказы"),
+            on_uchet_changed=self.load_orders_data,
         )
 
         step("22b. Init RaskroyFrame")
@@ -1061,6 +1084,7 @@ class WindowProductionERP(tk.Tk):
         self.screens = {
             "Заказы": self.vybor_screen,
             "Сводная": self.svodnaya_screen,
+            "Учет": self.uchet_screen,
             "Раскрой": self.raskroy_screen,
             "Раскрой стекла": self.glass_raskroy_screen,
             "Задания в цех": self.shop_tasks_screen,

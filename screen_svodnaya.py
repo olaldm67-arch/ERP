@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 22: screen_svodnaya.py (v1.2)
+Модуль 22: screen_svodnaya.py (v1.3 — интеграция с Учетом: проверка наличия и списание в цех)
 Экран раздела «Сводная»:
   - Вкладки «Очередь (999)» и «Состав сводной» используют единую таблицу `SvodOrdersTable`
     с колонками, сортировками (ЛКМ по шапке), каскадными фильтрами (ПКМ по шапке) и
@@ -1228,6 +1228,10 @@ class SvodnayaFrame(ttk.Frame):
         ttk.Button(top2, text="⊘ В 0 (просчёт/снят)", command=self._on_mark_zero).pack(side=tk.LEFT, padx=2)
         ttk.Button(top2, text="↩ Вернуть в 999", command=self._on_return_to_999).pack(side=tk.LEFT, padx=2)
 
+        ttk.Separator(top2, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
+        ttk.Button(top2, text="📦 Проверить наличие", command=self._on_check_availability).pack(side=tk.LEFT, padx=2)
+        ttk.Button(top2, text="✅ Списать в цех", command=self._on_writeoff_to_shop).pack(side=tk.LEFT, padx=2)
+
         ttk.Separator(top2, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8)
 
         ttk.Button(top2, text="🖨 Печать текущей вкладки", command=self._on_print_current_tab).pack(side=tk.LEFT, padx=2)
@@ -1270,6 +1274,7 @@ class SvodnayaFrame(ttk.Frame):
         tree.tag_configure("even", background="#ffffff")
         tree.tag_configure("odd",  background="#f8fafc")
         tree.tag_configure("warn", background="#fef3c7")
+        tree.tag_configure("deficit", background="#fee2e2", foreground="#991b1b")
         return tree
 
     # ---------- ВКЛАДКА 0: ОЧЕРЕДЬ (999) ----------
@@ -1678,6 +1683,9 @@ class SvodnayaFrame(ttk.Frame):
         # 2. Длинномер
         dlin = bundle.get("dlinnomer") or []
         for idx, r in enumerate(dlin):
+            ost_v = r.get("OSTATOK_1C")
+            is_def = (ost_v is not None) and (_to_float(ost_v) + 1e-6 < _to_float(r.get("KOLVO")))
+            row_tag = "deficit" if is_def else ("even" if idx % 2 == 0 else "odd")
             self.tree_dlin.insert(
                 "", tk.END,
                 values=(
@@ -1686,15 +1694,18 @@ class SvodnayaFrame(ttk.Frame):
                     _fmt_num(r.get("KOLVO"), 2),
                     clean_str(r.get("EDIZM")),
                     clean_str(r.get("MATCOLOR")),
-                    _fmt_num(r.get("OSTATOK_1C"), 0) if r.get("OSTATOK_1C") is not None else "",
+                    _fmt_num(ost_v, 2) if ost_v is not None else "",
                 ),
-                tags=("even" if idx % 2 == 0 else "odd",),
+                tags=(row_tag,),
             )
         self.lbl_dlin_footer.configure(text=f"Длинномер (м/п., м.кв.): {len(dlin)} поз.")
 
         # 3. Штучка
         sht = bundle.get("shtuchka") or []
         for idx, r in enumerate(sht):
+            ost_v = r.get("OSTATOK_1C")
+            is_def = (ost_v is not None) and (_to_float(ost_v) + 1e-6 < _to_float(r.get("KOLVO")))
+            row_tag = "deficit" if is_def else ("even" if idx % 2 == 0 else "odd")
             self.tree_sht.insert(
                 "", tk.END,
                 values=(
@@ -1704,9 +1715,9 @@ class SvodnayaFrame(ttk.Frame):
                     _fmt_num(r.get("KOLVO"), 2),
                     clean_str(r.get("EDIZM")),
                     clean_str(r.get("ART_1C")),
-                    _fmt_num(r.get("OSTATOK_1C"), 0) if r.get("OSTATOK_1C") is not None else "",
+                    _fmt_num(ost_v, 2) if ost_v is not None else "",
                 ),
-                tags=("even" if idx % 2 == 0 else "odd",),
+                tags=(row_tag,),
             )
         self.lbl_sht_footer.configure(text=f"Штучка (склад штучных материалов): {len(sht)} поз.")
 
@@ -1848,6 +1859,85 @@ class SvodnayaFrame(ttk.Frame):
             f"Сводная № {res['svod_num']} успешно создана.\n"
             f"Заказов: {res['orders_cnt']}\n"
             f"Позиций в CCALC.SVOD: {res['items_cnt']}",
+            parent=self,
+        )
+
+    def _on_check_availability(self):
+        if self.current_svod_num is None:
+            messagebox.showinfo("Наличие", "Сначала выберите сводную в списке.", parent=self)
+            return
+        try:
+            import uchet_engine
+            res = uchet_engine.check_svod_availability(self.current_svod_num, mark_stage2=False)
+        except Exception as e:
+            messagebox.showerror("Ошибка проверки наличия", str(e), parent=self)
+            return
+
+        self._load_svod_bundle(self.current_svod_num)
+        def_cnt = res["deficit_cnt"]
+        if def_cnt == 0:
+            uchet_engine.check_svod_availability(self.current_svod_num, mark_stage2=True)
+            if self.on_svod_changed:
+                try:
+                    self.on_svod_changed()
+                except Exception:
+                    pass
+            messagebox.showinfo(
+                "Наличие подтверждено",
+                f"✅ По Сводной № {self.current_svod_num} все {res['total_items']} позиций есть на складе.\n"
+                f"Этап [3] Наличие отмечен зелёным.",
+                parent=self,
+            )
+        else:
+            lines = [
+                f"• {d['matart']} ({d['matname'][:40]}): нужно {d['need']}, остаток {d['stock']} (не хватает {d['shortage']} {d['edizm']})"
+                for d in res["deficit_items"][:10]
+            ]
+            if def_cnt > 10:
+                lines.append(f"... и ещё {def_cnt - 10} поз.")
+            mark = messagebox.askyesno(
+                f"Проверка наличия — дефицит по {def_cnt} поз.",
+                f"Остатки из «Учета» загружены в Сводную № {self.current_svod_num} (дефицит подсвечен красным):\n\n"
+                + "\n".join(lines)
+                + "\n\nВсё равно отметить этап [3] Наличие как проверенный?",
+                parent=self,
+            )
+            if mark:
+                uchet_engine.check_svod_availability(self.current_svod_num, mark_stage2=True)
+                if self.on_svod_changed:
+                    try:
+                        self.on_svod_changed()
+                    except Exception:
+                        pass
+
+    def _on_writeoff_to_shop(self):
+        if self.current_svod_num is None:
+            messagebox.showinfo("Списание", "Сначала выберите сводную в списке.", parent=self)
+            return
+        if not messagebox.askyesno(
+            "Списание сводной в цех",
+            f"Создать и провести накладную списания «9-{self.current_svod_num} / 0» в модуле «Учет»\n"
+            f"по всем позициям Сводной № {self.current_svod_num} и отметить этап [4] Списан?",
+            parent=self,
+        ):
+            return
+        try:
+            import uchet_engine
+            res = uchet_engine.writeoff_svod_to_shop(self.current_svod_num)
+        except Exception as e:
+            messagebox.showerror("Ошибка списания в цех", str(e), parent=self)
+            return
+        self._load_svod_bundle(self.current_svod_num)
+        if self.on_svod_changed:
+            try:
+                self.on_svod_changed()
+            except Exception:
+                pass
+        messagebox.showinfo(
+            "Сводная списана в цех",
+            f"✅ Проведена накладная {res['doc_num']} в модуле «Учет».\n"
+            f"Позиций списано: {res['items_cnt']}\n"
+            f"Этап [4] Списан в таблице «Заказы» переведён в зелёный.",
             parent=self,
         )
 
