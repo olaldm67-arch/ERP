@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 25: screen_zp.py (Версия 1.6 — интегрирован в ERP)
+Модуль 25: screen_zp.py (Версия 2.1 — столбец «Дата заявки», фильтр двойным щелчком по датам, выделение мышью и Ctrl+A)
 Экран раздела «ЗП» (ZPFrame) для ERP управления производством ПВХ.
 Изменения v1.5:
   - Строка автосуммы «СУММА» вынесена в отдельный закреплённый внизу таблицы виджет
@@ -16,7 +16,7 @@ from datetime import date, datetime
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-from config_db import MIN_SHIP_DATE, parse_db_date, format_date_obj, clean_str
+from config_db import MIN_SHIP_DATE, parse_db_date, format_date_obj, clean_str, ToolTip
 import zp_engine as ze
 
 try:
@@ -432,16 +432,31 @@ class ZPRulesDialog(tk.Toplevel):
             messagebox.showerror("Ошибка сброса", str(e), parent=self)
 
 
+FILTERABLE_COLS = {"ZP_NUM", "ZAKNUM", "DATE_ZAY", "DATE_SHIP"}
+DATE_FILTER_COLS = {"DATE_ZAY", "DATE_SHIP"}
+EMPTY_FILTER_LBL = "(Пусто)"
+
+
 class ZPFrame(ttk.Frame):
     """Встраиваемый экран раздела «ЗП» для main_erp.py."""
 
-    def __init__(self, parent, on_back_to_vybor=None):
+    def __init__(self, parent, on_back_to_vybor=None, orders_provider=None):
         super().__init__(parent)
         self.on_back_to_vybor = on_back_to_vybor
+        self.orders_provider = orders_provider
 
-        self.rows_all = []
+        self.orders_dates_map = {}  # {zaknum: {"date_ship": date|None, "date_zay": date|None}}
+        self.orders_ship_map = {}   # {zaknum: date_ship_obj_or_None}
+        self.orders_zay_map = {}    # {zaknum: date_zay_obj_or_None}
+        self._drag_anchor_iid = None
+        self.rows_all = []          # все строки CCALC.ZP по заказам из «Заказы»
+        self.rows_displayed = []    # строки после применения фильтров по столбцам
         self.row_by_iid = {}
         self.context_selected_zaknums = []
+
+        self.column_filters = {}    # {col_id: {"op": ..., "value": ..., "raw": ..., "label": ...}}
+        self._filter_popup = None
+
         self.sort_col = "DATE_SHIP"
         self.sort_desc = True
         self._busy = False
@@ -450,119 +465,126 @@ class ZPFrame(ttk.Frame):
         self._pending_excel_orders = None
         self._syncing_x = False
         self._read_only = False
+        self._empty_checked_zaks = set()  # заказы без конструкций в BASE4/BASE7 (чтобы не пересчитывать по кругу)
 
         self._build_ui()
 
+    @staticmethod
+    def _bind_tooltip(widget, text):
+        tip = ToolTip(widget)
+        widget.bind("<Enter>", lambda e: tip.show_at(text, e.x_root, e.y_root))
+        widget.bind("<Leave>", lambda _e: tip.hide())
+
     def _build_ui(self):
-        # 1. Верхняя панель: фильтры + выгрузки Excel + правила
-        top1 = ttk.Frame(self, padding=(8, 6, 8, 2))
-        top1.pack(side=tk.TOP, fill=tk.X)
+        # 1. Единая объединённая панель инструментов (бывшие 3-я и 4-я строки)
+        top = ttk.Frame(self, padding=(8, 6, 8, 4))
+        top.pack(side=tk.TOP, fill=tk.X)
 
         if self.on_back_to_vybor:
-            ttk.Button(top1, text="← К Заказам", command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 8))
+            btn_back = ttk.Button(top, text="← Заказы", command=self.on_back_to_vybor)
+            btn_back.pack(side=tk.LEFT, padx=(0, 6))
+            self._bind_tooltip(btn_back, "Вернуться на экран «Заказы»")
 
-        ttk.Label(top1, text="Отгрузка с:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
-        self.var_dfrom = tk.StringVar(value=format_date_obj(MIN_SHIP_DATE))
-        ttk.Entry(top1, textvariable=self.var_dfrom, width=11).pack(side=tk.LEFT, padx=(3, 6))
-
-        ttk.Label(top1, text="по:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
-        self.var_dto = tk.StringVar(value="")
-        ttk.Entry(top1, textvariable=self.var_dto, width=11).pack(side=tk.LEFT, padx=(3, 8))
-
-        ttk.Label(top1, text="Заказ:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
-        self.var_zak = tk.StringVar(value="")
-        ent_z = ttk.Entry(top1, textvariable=self.var_zak, width=15)
-        ent_z.pack(side=tk.LEFT, padx=(3, 8))
-        ent_z.bind("<Return>", lambda _e: self.reload_table())
-
-        ttk.Label(top1, text="ЗП №:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
-        self.var_zp_filter = tk.StringVar(value="")
-        ent_zp_flt = ttk.Entry(top1, textvariable=self.var_zp_filter, width=8)
-        ent_zp_flt.pack(side=tk.LEFT, padx=(3, 6))
-        ent_zp_flt.bind("<Return>", lambda _e: self.reload_table())
-
-        self.var_only_unnumbered = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            top1, text="Только без ЗП №",
-            variable=self.var_only_unnumbered,
-            command=self.reload_table,
-        ).pack(side=tk.LEFT, padx=(0, 6))
-
-        ttk.Button(top1, text="🔍 Показать", command=self.reload_table).pack(side=tk.LEFT, padx=2)
-        ttk.Button(top1, text="✕ Сброс", width=8, command=self._reset_filters).pack(side=tk.LEFT, padx=2)
-
-        ttk.Button(top1, text="⚙ Правила", command=self._open_rules).pack(side=tk.RIGHT, padx=2)
-        ttk.Button(top1, text="📊 Экспорт таблицы", command=self.export_excel).pack(side=tk.RIGHT, padx=2)
-        tk.Button(
-            top1, text="📊 Выгрузка по ЗП №",
-            bg="#15803d", fg="#ffffff", activebackground="#166534", activeforeground="#ffffff",
-            font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, pady=3, cursor="hand2",
-            command=self.export_by_zp_num,
-        ).pack(side=tk.RIGHT, padx=3)
-
-        # 2. Вторая панель: нумерация ЗП, выделение из Excel и пересчёт
-        top2 = ttk.Frame(self, padding=(8, 4, 8, 4))
-        top2.pack(side=tk.TOP, fill=tk.X)
-
-        ttk.Label(top2, text="Присвоить ЗП №:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        ttk.Label(top, text="ЗП №:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
         self.var_assign_zp = tk.StringVar(value="")
-        ent_assign = ttk.Entry(top2, textvariable=self.var_assign_zp, width=10, font=("Segoe UI", 9, "bold"))
-        ent_assign.pack(side=tk.LEFT, padx=(4, 2))
+        ent_assign = ttk.Entry(top, textvariable=self.var_assign_zp, width=8, font=("Segoe UI", 9, "bold"))
+        ent_assign.pack(side=tk.LEFT, padx=(3, 2))
         ent_assign.bind("<Return>", lambda _e: self.assign_zp_num_to_selected())
 
-        ttk.Button(top2, text="➕ След. №", width=9, command=self.fill_next_zp_num).pack(side=tk.LEFT, padx=2)
+        btn_next = ttk.Button(top, text="➕", width=3, command=self.fill_next_zp_num)
+        btn_next.pack(side=tk.LEFT, padx=1)
+        self._bind_tooltip(btn_next, "Предложить следующий свободный номер ЗП №")
 
-        tk.Button(
-            top2, text="🏷 Присвоить ЗП № выделенным",
+        btn_assign = tk.Button(
+            top, text="🏷 Присвоить",
             bg="#7c3aed", fg="#ffffff", activebackground="#6d28d9", activeforeground="#ffffff",
-            font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, pady=3, cursor="hand2",
+            font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=9, pady=3, cursor="hand2",
             command=self.assign_zp_num_to_selected,
-        ).pack(side=tk.LEFT, padx=(3, 2))
+        )
+        btn_assign.pack(side=tk.LEFT, padx=(3, 2))
+        self._bind_tooltip(btn_assign, "Присвоить указанный ЗП № выделенным строкам")
 
-        ttk.Button(top2, text="🧹 Снять ЗП №", command=self.clear_zp_num_from_selected).pack(side=tk.LEFT, padx=2)
+        btn_clear_zp = ttk.Button(top, text="🧹 Снять ЗП №", command=self.clear_zp_num_from_selected)
+        btn_clear_zp.pack(side=tk.LEFT, padx=2)
+        self._bind_tooltip(btn_clear_zp, "Очистить ЗП № у выделенных строк")
 
-        ttk.Separator(top2, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8)
+        ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
 
-        tk.Button(
-            top2, text="📑 Выделить из Excel",
+        btn_excel_sel = tk.Button(
+            top, text="📑 Из Excel",
             bg="#0284c7", fg="#ffffff", activebackground="#0369a1", activeforeground="#ffffff",
-            font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, pady=3, cursor="hand2",
+            font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=9, pady=3, cursor="hand2",
             command=self.select_orders_from_excel,
-        ).pack(side=tk.LEFT, padx=2)
+        )
+        btn_excel_sel.pack(side=tk.LEFT, padx=2)
+        self._bind_tooltip(btn_excel_sel, "Выделить заказы в таблице по списку из Excel")
 
-        ttk.Separator(top2, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8)
+        ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
 
         self.btn_calc_sel = tk.Button(
-            top2, text="⚡ Пересчитать заказ(ы)",
+            top, text="⚡ Пересчитать",
             bg="#2563eb", fg="#ffffff", activebackground="#1d4ed8", activeforeground="#ffffff",
-            font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, pady=3, cursor="hand2",
+            font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=9, pady=3, cursor="hand2",
             command=self.recalculate_selected_orders,
         )
         self.btn_calc_sel.pack(side=tk.LEFT, padx=2)
+        self._bind_tooltip(self.btn_calc_sel, "Пересчитать выделенные заказы (с предупреждением для заказов с ЗП №)")
 
-        self.btn_calc_period = tk.Button(
-            top2, text="⚡ Пересчитать период (LIST11)",
+        self.btn_calc_all = tk.Button(
+            top, text="⚡ Все",
             bg="#0f766e", fg="#ffffff", activebackground="#115e59", activeforeground="#ffffff",
-            font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, pady=3, cursor="hand2",
-            command=self.recalculate_period_from_list11,
+            font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=8, pady=3, cursor="hand2",
+            command=self.recalculate_all_orders,
         )
-        self.btn_calc_period.pack(side=tk.LEFT, padx=4)
+        self.btn_calc_all.pack(side=tk.LEFT, padx=2)
+        self._bind_tooltip(self.btn_calc_all, "Пересчитать заказы из «Заказы» (с защитой уже пронумерованных ЗП №)")
 
-        self.lbl_sel_count = ttk.Label(top2, text="Выделено: 0 стр. (0 зак.)", font=("Segoe UI", 9, "bold"), foreground="#334155")
-        self.lbl_sel_count.pack(side=tk.RIGHT, padx=6)
+        ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
 
+        btn_refresh = ttk.Button(top, text="🔄", width=3, command=self._on_manual_refresh)
+        btn_refresh.pack(side=tk.LEFT, padx=1)
+        self._bind_tooltip(btn_refresh, "Обновить список из «Заказы» и пересчитать новые заказы")
+
+        self.btn_reset_flt = ttk.Button(top, text="✕ Фильтры", command=self._reset_filters)
+        self.btn_reset_flt.pack(side=tk.LEFT, padx=2)
+        self._bind_tooltip(self.btn_reset_flt, "Сбросить все активные фильтры по столбцам")
+
+        # Правая группа кнопок (бывшая правая часть 3-й строки)
+        btn_rules = ttk.Button(top, text="⚙ Правила", command=self._open_rules)
+        btn_rules.pack(side=tk.RIGHT, padx=2)
+        self._bind_tooltip(btn_rules, "Редактор правил сопоставления CCALC.ZP_RULES")
+
+        btn_exp_tbl = ttk.Button(top, text="📊 Таблица", command=self.export_excel)
+        btn_exp_tbl.pack(side=tk.RIGHT, padx=2)
+        self._bind_tooltip(btn_exp_tbl, "Экспортировать текущую отображаемую таблицу в Excel")
+
+        btn_exp_zp = tk.Button(
+            top, text="📊 Выгрузка по ЗП №",
+            bg="#15803d", fg="#ffffff", activebackground="#166534", activeforeground="#ffffff",
+            font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=9, pady=3, cursor="hand2",
+            command=self.export_by_zp_num,
+        )
+        btn_exp_zp.pack(side=tk.RIGHT, padx=3)
+        self._bind_tooltip(btn_exp_zp, "Выгрузить полную ведомость по выбранному ЗП № в Excel")
+
+        # 2. Строка подсказки и активных фильтров
         hint = ttk.Frame(self, padding=(10, 1))
         hint.pack(side=tk.TOP, fill=tk.X)
         ttk.Label(
             hint,
-            text="Двойной клик по «Нест. ПВХ шт / Перед. ПВХ шт / Нест. СП шт / Перед. СП шт» — ручная правка (MANUAL_LOCK=1)  |  ПКМ по строке — эскиз конструкции",
+            text="ПКМ по заголовку «ЗП № / Заказ / Дата заявки / Отгрузка» — фильтр  |  2×клик по дате — фильтр по дню  |  Мышь / Ctrl+A — выделить  |  2×клик «Нест./Перед.» — правка  |  ПКМ — чертёж",
             foreground="#475569",
             font=("Segoe UI", 8, "italic"),
         ).pack(side=tk.LEFT)
 
+        self.lbl_active_filters = ttk.Label(
+            hint, text="", foreground="#1d4ed8", font=("Segoe UI", 8, "bold")
+        )
+        self.lbl_active_filters.pack(side=tk.RIGHT, padx=(8, 0))
+
         # 3. Нижние информационные панели упаковываем ДО таблицы
         self.lbl_status = ttk.Label(
-            self, text="Модуль расчёта ЗП (v1.6) готов к работе",
+            self, text="Модуль расчёта ЗП (v2.1) готов к работе",
             font=("Segoe UI", 9, "bold"), foreground="#1d4ed8", padding=(10, 3),
         )
         self.lbl_status.pack(side=tk.BOTTOM, fill=tk.X)
@@ -580,11 +602,9 @@ class ZPFrame(ttk.Frame):
 
         col_ids = [c[0] for c in ze.ZP_DISPLAY_COLUMNS]
 
-        # Горизонтальный скроллбар — управляет обеими таблицами синхронно
         self.sb_x = ttk.Scrollbar(table_box, orient=tk.HORIZONTAL, command=self._on_hscroll)
         self.sb_x.pack(side=tk.BOTTOM, fill=tk.X)
 
-        # Закреплённая строка «СУММА» строго внизу (над горизонтальным скроллбаром)
         totals_wrap = ttk.Frame(table_box)
         totals_wrap.pack(side=tk.BOTTOM, fill=tk.X)
 
@@ -595,7 +615,6 @@ class ZPFrame(ttk.Frame):
         self._totals_spacer = ttk.Frame(totals_wrap, width=17)
         self._totals_spacer.pack(side=tk.RIGHT, fill=tk.Y)
 
-        # Основная прокручиваемая таблица
         main_wrap = ttk.Frame(table_box)
         main_wrap.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
@@ -619,11 +638,14 @@ class ZPFrame(ttk.Frame):
         self.tree.tag_configure("numbered", background="#ecfdf5")
         self.tree.tag_configure("locked", background="#fef9c3")
 
+        self.tree.bind("<ButtonPress-1>", self._on_tree_button_press, add="+")
+        self.tree.bind("<B1-Motion>", self._on_tree_drag_select, add="+")
+        self.tree.bind("<ButtonRelease-1>", self._on_tree_button_release, add="+")
         self.tree.bind("<Double-1>", self._on_double_click)
         self.tree.bind("<Button-3>", self._on_right_click)
-        self.tree.bind("<<TreeviewSelect>>", self._on_selection_change)
-        self.tree.bind("<ButtonRelease-1>", self._sync_totals_column_widths, add="+")
-        self.tree.bind("<B1-Motion>", self._sync_totals_column_widths, add="+")
+        self.tree.bind("<Control-KeyPress>", self._on_ctrl_key)
+        self.bind("<Control-KeyPress>", self._on_ctrl_key)
+        self.winfo_toplevel().bind("<Control-KeyPress>", self._on_global_ctrl_key, add="+")
         self.sb_y.bind("<Configure>", self._sync_totals_spacer, add="+")
         self.tree_totals.bind("<Button-1>", lambda _e: "break")
 
@@ -672,58 +694,123 @@ class ZPFrame(ttk.Frame):
     def set_readonly(self, read_only: bool):
         self._read_only = bool(read_only)
 
-    # ================== АКТИВАЦИЯ И ЗАГРУЗКА ==================
-    def on_activate(self, selected_zaknums=None):
+    # ================== СИНХРОНИЗАЦИЯ С ЭКРАНОМ «ЗАКАЗЫ» И ЗАГРУЗКА ==================
+    def _resolve_orders_map(self, orders_source=None):
+        """Собирает {zaknum: {'date_ship': date|None, 'date_zay': date|None}} по всем заказам из «Заказы»."""
+        raw_orders = orders_source
+        if raw_orders is None and callable(self.orders_provider):
+            try:
+                raw_orders = self.orders_provider()
+            except Exception:
+                raw_orders = None
+
+        dates_map = {}
+        if raw_orders:
+            for item in raw_orders:
+                if isinstance(item, dict):
+                    zk = clean_str(item.get("zaknum") or item.get("ZAKNUM"))
+                    if not zk:
+                        continue
+                    dt_ship = item.get("date_ship_obj")
+                    if dt_ship is None and item.get("date_ship"):
+                        dt_ship = parse_db_date(item.get("date_ship"))
+                    dt_zay = item.get("date_zay_obj")
+                    if dt_zay is None and item.get("date_zay"):
+                        dt_zay = parse_db_date(item.get("date_zay"))
+                    dates_map[zk] = {"date_ship": dt_ship, "date_zay": dt_zay}
+                elif isinstance(item, str) and clean_str(item):
+                    dates_map[clean_str(item)] = {"date_ship": None, "date_zay": None}
+            if dates_map:
+                return dates_map
+
+        return ze.fetch_orders_like_zakazy()
+
+    def _set_orders_maps(self, dates_map):
+        self.orders_dates_map = dict(dates_map or {})
+        self.orders_ship_map = {zk: info.get("date_ship") for zk, info in self.orders_dates_map.items()}
+        self.orders_zay_map = {zk: info.get("date_zay") for zk, info in self.orders_dates_map.items()}
+
+    def on_activate(self, selected_zaknums=None, orders_source=None):
         self.context_selected_zaknums = list(selected_zaknums or [])
-        if len(self.context_selected_zaknums) == 1:
-            self.var_zak.set(self.context_selected_zaknums[0])
-        if not self._loaded_once or self.context_selected_zaknums:
-            self._loaded_once = True
-            self.reload_table()
+        self._loaded_once = True
+        self.reload_table(orders_source=orders_source, auto_calc_new=True, highlight_zaknums=self.context_selected_zaknums)
         if not self.var_assign_zp.get().strip():
             self.fill_next_zp_num(silent=True)
 
-    def _parse_ui_date(self, txt):
-        s = clean_str(txt)
-        if not s:
-            return None
-        for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d/%m/%Y"):
-            try:
-                return datetime.strptime(s, fmt).date()
-            except ValueError:
-                pass
-        return None
+    def refresh_if_idle(self, remote_notice=""):
+        if not self._loaded_once or self._busy:
+            return
+        self.reload_table(auto_calc_new=True)
+        if remote_notice:
+            self.lbl_status.configure(text=remote_notice, foreground="#1d4ed8")
+
+    def _on_manual_refresh(self):
+        if self._busy:
+            return
+        self._empty_checked_zaks.clear()
+        self.reload_table(auto_calc_new=True)
 
     def _reset_filters(self):
-        self.var_dfrom.set(format_date_obj(MIN_SHIP_DATE))
-        self.var_dto.set("")
-        self.var_zak.set("")
-        self.var_zp_filter.set("")
-        self.var_only_unnumbered.set(False)
-        self.reload_table()
+        self.column_filters.clear()
+        sel_ids = {r['id'] for r in self._selected_data_rows()}
+        self._render_rows(preserve_selection_ids=sel_ids)
 
-    def reload_table(self, preserve_selection_ids=None):
-        d_from = self._parse_ui_date(self.var_dfrom.get())
-        d_to = self._parse_ui_date(self.var_dto.get())
-        z_flt = self.var_zak.get().strip()
-        zp_flt = self.var_zp_filter.get().strip()
-        only_un = bool(self.var_only_unnumbered.get())
+    def reload_table(self, preserve_selection_ids=None, orders_source=None,
+                     auto_calc_new=False, highlight_zaknums=None):
+        try:
+            self._set_orders_maps(self._resolve_orders_map(orders_source=orders_source))
+        except Exception as e:
+            messagebox.showerror("Ошибка загрузки списка заказов", str(e))
+            return
+
+        order_zaks = list(self.orders_dates_map.keys())
+        if order_zaks and not self._read_only:
+            try:
+                ze.sync_order_dates(self.orders_dates_map)
+            except Exception:
+                pass
 
         try:
-            self.rows_all = ze.fetch_zp_rows(
-                date_from=d_from,
-                date_to=d_to,
-                zaknum_filter=z_flt,
-                zp_num_filter=zp_flt,
-                only_unnumbered=only_un,
-            )
+            if order_zaks:
+                self.rows_all = ze.fetch_zp_rows_for_zaknums(order_zaks)
+            else:
+                self.rows_all = ze.fetch_zp_rows(date_from=MIN_SHIP_DATE)
         except Exception as e:
             messagebox.showerror("Ошибка чтения CCALC.ZP", str(e))
             return
 
-        self._render_rows(preserve_selection_ids=preserve_selection_ids)
+        # Если у отдельных строк DATE_ZAY ещё пустое в БД (например, в режиме только просмотра) — подставляем из «Заказы» для отображения
+        for r in self.rows_all:
+            if r.get("DATE_ZAY") is None:
+                zk = clean_str(r.get("ZAKNUM"))
+                if zk in self.orders_zay_map and self.orders_zay_map[zk] is not None:
+                    r["DATE_ZAY"] = self.orders_zay_map[zk]
+
+        self._render_rows(preserve_selection_ids=preserve_selection_ids, highlight_zaknums=highlight_zaknums)
+
+        # Вычисляем новые заказы (есть в «Заказы», но ещё отсутствуют в CCALC.ZP)
+        existing_zaks_low = {clean_str(r.get("ZAKNUM")).lower() for r in self.rows_all if clean_str(r.get("ZAKNUM"))}
+        new_zaks = [
+            zk for zk in order_zaks
+            if zk.lower() not in existing_zaks_low and zk.lower() not in self._empty_checked_zaks
+        ]
+
+        uniq_in_zp = len(existing_zaks_low)
+        if auto_calc_new and new_zaks and not self._busy and not self._read_only:
+            self._run_calc_async(
+                sorted(new_zaks),
+                date_ship_map={zk: self.orders_ship_map.get(zk) for zk in new_zaks},
+                date_zay_map={zk: self.orders_zay_map.get(zk) for zk in new_zaks},
+                is_auto_new=True,
+                highlight_zaknums=highlight_zaknums,
+            )
+            return
+
         self.lbl_status.configure(
-            text=f"Загружено из CCALC.ZP: {len(self.rows_all)} конструкций",
+            text=(
+                f"Заказов из «Заказы»: {len(order_zaks)}  |  Рассчитано: {uniq_in_zp} зак. ({len(self.rows_all)} констр.)"
+                + (f"  |  Показано: {len(self.rows_displayed)}" if self.column_filters else "")
+            ),
             foreground="#15803d",
         )
 
@@ -734,6 +821,360 @@ class ZPFrame(ttk.Frame):
             if iid in self.row_by_iid
         ]
 
+    # ================== КАСКАДНЫЕ ФИЛЬТРЫ ПО ЗАГОЛОВКАМ (ЗП №, ЗАКАЗ, ОТГРУЗКА) ==================
+    @staticmethod
+    def _natural_zp_key(val):
+        s = clean_str(val)
+        if not s:
+            return (1, [])
+        parts = [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r'(\d+)', s)]
+        return (0, parts)
+
+    def _row_matches_filters(self, row, exclude_col=None) -> bool:
+        for col_id, flt in self.column_filters.items():
+            if col_id == exclude_col:
+                continue
+            op = flt["op"]
+            target = flt["value"]
+
+            if col_id in DATE_FILTER_COLS:
+                d_val = parse_db_date(row.get(col_id))
+                d_str = format_date_obj(d_val) if d_val else ""
+                if op == "in":
+                    if d_str not in target:
+                        return False
+                    continue
+                if d_val is None:
+                    if op != "ne":
+                        return False
+                    continue
+                if op == "eq" and d_val != target:
+                    return False
+                if op == "ne" and d_val == target:
+                    return False
+                if op == "lt" and not (d_val < target):
+                    return False
+                if op == "gt" and not (d_val > target):
+                    return False
+                if op == "between" and not (target[0] <= d_val <= target[1]):
+                    return False
+                continue
+
+            raw_s = clean_str(row.get(col_id))
+            if op == "in":
+                if raw_s not in target:
+                    return False
+            elif op == "contains":
+                if target not in raw_s.lower():
+                    return False
+            elif op == "empty":
+                if raw_s != "":
+                    return False
+            elif op == "nonempty":
+                if raw_s == "":
+                    return False
+        return True
+
+    def _get_rows_for_filter_choices(self, exclude_col):
+        return [r for r in self.rows_all if self._row_matches_filters(r, exclude_col=exclude_col)]
+
+    def _clear_column_filter(self, col_id):
+        self.column_filters.pop(col_id, None)
+        self._render_rows()
+
+    def _open_column_filter_popup(self, col_id, col_title, x_root, y_root):
+        if self._filter_popup is not None:
+            try:
+                if self._filter_popup.winfo_exists():
+                    self._filter_popup.destroy()
+            except tk.TclError:
+                pass
+            self._filter_popup = None
+
+        dlg = tk.Toplevel(self)
+        self._filter_popup = dlg
+        dlg.title(f"Фильтр: {col_title}")
+        dlg.transient(self)
+        dlg.resizable(True, True)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+        cur_flt = self.column_filters.get(col_id)
+        source_rows = self._get_rows_for_filter_choices(col_id)
+
+        container = ttk.Frame(dlg, padding=10)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(
+            container, text=f"Фильтр по столбцу «{col_title}»", font=("Segoe UI", 10, "bold")
+        ).pack(anchor=tk.W, pady=(0, 6))
+
+        apply_fn = None
+
+        # ---------- ФИЛЬТР ПО ДАТЕ (ДАТА ЗАЯВКИ / ОТГРУЗКА) ----------
+        if col_id in DATE_FILTER_COLS:
+            has_empty = any(parse_db_date(r.get(col_id)) is None for r in source_rows)
+            date_objs = sorted(
+                {parse_db_date(r.get(col_id)) for r in source_rows if parse_db_date(r.get(col_id)) is not None},
+                reverse=True,
+            )
+            date_strs = [format_date_obj(d) for d in date_objs]
+            list_keys = ([""] if has_empty else []) + date_strs
+
+            mode_map = [
+                ("Выбор из списка", "in"),
+                ("Равно (=)", "eq"),
+                ("Не равно (≠)", "ne"),
+                ("Раньше (<)", "lt"),
+                ("Позже (>)", "gt"),
+                ("Период (от — до)", "between"),
+            ]
+            op_to_lbl = {op: lbl for lbl, op in mode_map}
+            lbl_to_op = {lbl: op for lbl, op in mode_map}
+
+            init_op = cur_flt["op"] if cur_flt else "in"
+            var_mode = tk.StringVar(value=op_to_lbl.get(init_op, "Выбор из списка"))
+
+            mode_row = ttk.Frame(container)
+            mode_row.pack(fill=tk.X, pady=(0, 6))
+            ttk.Label(mode_row, text="Условие:").pack(side=tk.LEFT)
+            cmb_mode = ttk.Combobox(
+                mode_row, textvariable=var_mode, values=[m[0] for m in mode_map],
+                state="readonly", width=20,
+            )
+            cmb_mode.pack(side=tk.LEFT, padx=(6, 0), fill=tk.X, expand=True)
+
+            body = ttk.Frame(container)
+            body.pack(fill=tk.BOTH, expand=True)
+
+            list_panel = ttk.Frame(body)
+            check_vars = {}
+            pre_selected = cur_flt["value"] if (cur_flt and cur_flt["op"] == "in") else None
+
+            btns_sel = ttk.Frame(list_panel)
+            btns_sel.pack(fill=tk.X, pady=(0, 4))
+            ttk.Button(btns_sel, text="Все", width=6, command=lambda: [v.set(True) for v in check_vars.values()]).pack(side=tk.LEFT)
+            ttk.Button(btns_sel, text="Снять", width=7, command=lambda: [v.set(False) for v in check_vars.values()]).pack(side=tk.LEFT, padx=4)
+
+            cv = tk.Canvas(list_panel, bg="#ffffff", highlightthickness=1, highlightbackground="#cbd5e1", height=185)
+            sb = ttk.Scrollbar(list_panel, orient=tk.VERTICAL, command=cv.yview)
+            cv.configure(yscrollcommand=sb.set)
+            sb.pack(side=tk.RIGHT, fill=tk.Y)
+            cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            inner = ttk.Frame(cv)
+            cv.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+            cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+            for ds in list_keys:
+                disp = EMPTY_FILTER_LBL if ds == "" else ds
+                is_on = True if pre_selected is None else (ds in pre_selected)
+                bv = tk.BooleanVar(value=is_on)
+                check_vars[ds] = bv
+                ttk.Checkbutton(inner, text=disp, variable=bv).pack(anchor=tk.W, padx=4, pady=1)
+
+            input_panel = ttk.Frame(body)
+            try:
+                from tkcalendar import DateEntry
+                has_cal = True
+            except ImportError:
+                has_cal = False
+
+            def _make_date_widget(parent_f, init_str):
+                if has_cal:
+                    w = DateEntry(parent_f, width=14, date_pattern="dd.mm.yyyy", font=("Segoe UI", 9))
+                    d_init = parse_db_date(init_str)
+                    if d_init:
+                        w.set_date(d_init)
+                    return w
+                v = tk.StringVar(value=init_str)
+                return ttk.Combobox(parent_f, textvariable=v, values=date_strs, width=16)
+
+            init_d1 = init_d2 = ""
+            if cur_flt and cur_flt["op"] == "between":
+                init_d1 = format_date_obj(cur_flt["value"][0])
+                init_d2 = format_date_obj(cur_flt["value"][1])
+            elif cur_flt and cur_flt["op"] in ("eq", "ne", "lt", "gt"):
+                init_d1 = format_date_obj(cur_flt["value"])
+            elif date_strs:
+                init_d1 = init_d2 = date_strs[0]
+
+            row_d1 = ttk.Frame(input_panel)
+            row_d1.pack(fill=tk.X, pady=4)
+            lbl_d1 = ttk.Label(row_d1, text="Дата:", width=8)
+            lbl_d1.pack(side=tk.LEFT)
+            w_d1 = _make_date_widget(row_d1, init_d1)
+            w_d1.pack(side=tk.LEFT, padx=4, fill=tk.X, expand=True)
+
+            row_d2 = ttk.Frame(input_panel)
+            ttk.Label(row_d2, text="По:", width=8).pack(side=tk.LEFT)
+            w_d2 = _make_date_widget(row_d2, init_d2)
+            w_d2.pack(side=tk.LEFT, padx=4, fill=tk.X, expand=True)
+
+            def _toggle_date_mode(_e=None):
+                op = lbl_to_op.get(var_mode.get(), "in")
+                list_panel.pack_forget()
+                input_panel.pack_forget()
+                if op == "in":
+                    list_panel.pack(fill=tk.BOTH, expand=True)
+                else:
+                    input_panel.pack(fill=tk.X, pady=4)
+                    if op == "between":
+                        lbl_d1.configure(text="С:")
+                        row_d2.pack(fill=tk.X, pady=4)
+                    else:
+                        lbl_d1.configure(text="Дата:")
+                        row_d2.pack_forget()
+
+            cmb_mode.bind("<<ComboboxSelected>>", _toggle_date_mode)
+            _toggle_date_mode()
+
+            def _apply_date():
+                op = lbl_to_op.get(var_mode.get(), "in")
+                if op == "in":
+                    picked = {k for k, v in check_vars.items() if v.get()}
+                    if not picked or len(picked) == len(check_vars):
+                        self.column_filters.pop(col_id, None)
+                    else:
+                        disp_picked = [EMPTY_FILTER_LBL if k == "" else k for k in sorted(picked)]
+                        raw_lbl = ", ".join(disp_picked[:3]) + ("..." if len(disp_picked) > 3 else "")
+                        self.column_filters[col_id] = {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"}
+                elif op == "between":
+                    d1 = parse_db_date(w_d1.get().strip())
+                    d2 = parse_db_date(w_d2.get().strip())
+                    if not d1 or not d2:
+                        messagebox.showwarning("Дата", "Укажите корректные даты периода.", parent=dlg)
+                        return
+                    if d1 > d2:
+                        d1, d2 = d2, d1
+                    self.column_filters[col_id] = {
+                        "op": "between", "value": (d1, d2),
+                        "raw": f"{format_date_obj(d1)}..{format_date_obj(d2)}", "label": "Период",
+                    }
+                else:
+                    d1 = parse_db_date(w_d1.get().strip())
+                    if not d1:
+                        messagebox.showwarning("Дата", "Некорректный формат даты.", parent=dlg)
+                        return
+                    self.column_filters[col_id] = {
+                        "op": op, "value": d1, "raw": format_date_obj(d1), "label": var_mode.get(),
+                    }
+                self._render_rows()
+                dlg.destroy()
+                self.tree.focus_set()
+
+            apply_fn = _apply_date
+            win_w, win_h = 310, 330
+
+        # ---------- ФИЛЬТР ПО ЗП № ИЛИ ЗАКАЗУ ----------
+        else:
+            raw_vals = sorted(
+                {clean_str(r.get(col_id)) for r in source_rows},
+                key=lambda s: (s != "", self._natural_zp_key(s)),
+            )
+            display_vals = [EMPTY_FILTER_LBL if v == "" else v for v in raw_vals]
+
+            if col_id == "ZP_NUM":
+                preset_row = ttk.Frame(container)
+                preset_row.pack(fill=tk.X, pady=(0, 6))
+
+                def _apply_preset(op_name, lbl_txt):
+                    self.column_filters[col_id] = {"op": op_name, "value": None, "raw": lbl_txt, "label": ""}
+                    self._render_rows()
+                    dlg.destroy()
+
+                ttk.Button(
+                    preset_row, text="Только без ЗП №",
+                    command=lambda: _apply_preset("empty", "Без ЗП №"),
+                ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+                ttk.Button(
+                    preset_row, text="Только с ЗП №",
+                    command=lambda: _apply_preset("nonempty", "С ЗП №"),
+                ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(3, 0))
+
+            var_q = tk.StringVar(value=cur_flt["raw"] if (cur_flt and cur_flt["op"] == "contains") else "")
+            row_q = ttk.Frame(container)
+            row_q.pack(fill=tk.X, pady=(0, 6))
+            ttk.Label(row_q, text="Поиск:").pack(side=tk.LEFT)
+            ent_q = ttk.Entry(row_q, textvariable=var_q)
+            ent_q.pack(side=tk.LEFT, padx=(6, 0), fill=tk.X, expand=True)
+
+            pre_selected = None
+            if cur_flt:
+                if cur_flt["op"] == "in":
+                    pre_selected = cur_flt["value"]
+                elif cur_flt["op"] == "empty":
+                    pre_selected = {""}
+                elif cur_flt["op"] == "nonempty":
+                    pre_selected = {v for v in raw_vals if v != ""}
+
+            check_vars = {v: tk.BooleanVar(value=(True if pre_selected is None else (v in pre_selected))) for v in raw_vals}
+
+            btns_sel = ttk.Frame(container)
+            btns_sel.pack(fill=tk.X, pady=(0, 4))
+
+            cv = tk.Canvas(container, bg="#ffffff", highlightthickness=1, highlightbackground="#cbd5e1", height=205)
+            sb = ttk.Scrollbar(container, orient=tk.VERTICAL, command=cv.yview)
+            cv.configure(yscrollcommand=sb.set)
+            sb.pack(side=tk.RIGHT, fill=tk.Y)
+            cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            inner = ttk.Frame(cv)
+            cv.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+            cv.bind("<MouseWheel>", lambda e: cv.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+            visible_keys = []
+
+            def _rebuild_checks(*_args):
+                q_low = var_q.get().strip().lower()
+                for w in inner.winfo_children():
+                    w.destroy()
+                visible_keys.clear()
+                for raw_v, disp_v in zip(raw_vals, display_vals):
+                    if q_low and q_low not in disp_v.lower():
+                        continue
+                    visible_keys.append(raw_v)
+                    ttk.Checkbutton(inner, text=disp_v, variable=check_vars[raw_v]).pack(anchor=tk.W, padx=4, pady=1)
+
+            ttk.Button(btns_sel, text="Выбрать все", command=lambda: [check_vars[k].set(True) for k in visible_keys]).pack(side=tk.LEFT)
+            ttk.Button(btns_sel, text="Снять все", command=lambda: [check_vars[k].set(False) for k in visible_keys]).pack(side=tk.LEFT, padx=4)
+
+            var_q.trace_add("write", _rebuild_checks)
+            _rebuild_checks()
+            ent_q.focus_set()
+
+            def _apply_text():
+                picked = {k for k in visible_keys if check_vars[k].get()}
+                q_txt = var_q.get().strip()
+                if len(picked) == len(raw_vals) and not q_txt:
+                    self.column_filters.pop(col_id, None)
+                elif picked:
+                    disp_picked = [EMPTY_FILTER_LBL if k == "" else k for k in sorted(picked, key=self._natural_zp_key)]
+                    raw_lbl = ", ".join(disp_picked[:3]) + ("..." if len(disp_picked) > 3 else "")
+                    self.column_filters[col_id] = {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"}
+                elif q_txt:
+                    self.column_filters[col_id] = {"op": "contains", "value": q_txt.lower(), "raw": q_txt, "label": "Содержит"}
+                else:
+                    self.column_filters.pop(col_id, None)
+                self._render_rows()
+                dlg.destroy()
+                self.tree.focus_set()
+
+            ent_q.bind("<Return>", lambda _e: _apply_text())
+            apply_fn = _apply_text
+            win_w, win_h = 330, 385 if col_id == "ZP_NUM" else 350
+
+        btn_bar = ttk.Frame(dlg, padding=(10, 6))
+        btn_bar.pack(side=tk.BOTTOM, fill=tk.X)
+        ttk.Button(btn_bar, text="✅ Применить", command=apply_fn).pack(side=tk.RIGHT, padx=(4, 0))
+        ttk.Button(btn_bar, text="Сбросить", command=lambda: (self._clear_column_filter(col_id), dlg.destroy())).pack(side=tk.LEFT)
+        if self.column_filters:
+            ttk.Button(btn_bar, text="Сбросить всё", command=lambda: (self._reset_filters(), dlg.destroy())).pack(side=tk.LEFT, padx=4)
+
+        scr_w, scr_h = self.winfo_screenwidth(), self.winfo_screenheight()
+        px = max(10, min(x_root, scr_w - win_w - 20))
+        py = max(10, min(y_root, scr_h - win_h - 45))
+        dlg.geometry(f"{win_w}x{win_h}+{px}+{py}")
+
     def _sort_by(self, col_id):
         if self.sort_col == col_id:
             self.sort_desc = not self.sort_desc
@@ -743,15 +1184,7 @@ class ZPFrame(ttk.Frame):
         sel_ids = {r['id'] for r in self._selected_data_rows()}
         self._render_rows(preserve_selection_ids=sel_ids)
 
-    @staticmethod
-    def _natural_zp_key(val):
-        s = clean_str(val)
-        if not s:
-            return (1, [])
-        parts = [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r'(\d+)', s)]
-        return (0, parts)
-
-    def _render_rows(self, preserve_selection_ids=None):
+    def _render_rows(self, preserve_selection_ids=None, highlight_zaknums=None):
         if self._inline_entry:
             try:
                 self._inline_entry.destroy()
@@ -760,12 +1193,24 @@ class ZPFrame(ttk.Frame):
             self._inline_entry = None
 
         fmt_by_col = {c[0]: c[3] for c in ze.ZP_DISPLAY_COLUMNS}
+        title_by_col = {c[0]: c[1] for c in ze.ZP_DISPLAY_COLUMNS}
         for cid, base_title, _w, _fmt in ze.ZP_DISPLAY_COLUMNS:
+            flt_mark = "🔽 " if cid in self.column_filters else ""
             arrow = (" ▼" if self.sort_desc else " ▲") if cid == self.sort_col else ""
-            self.tree.heading(cid, text=base_title + arrow)
+            self.tree.heading(cid, text=flt_mark + base_title + arrow)
+
+        if self.column_filters:
+            flt_parts = [
+                f"{title_by_col.get(cid, cid)}: {flt.get('raw') or flt.get('label', '')}"
+                for cid, flt in self.column_filters.items()
+            ]
+            self.lbl_active_filters.configure(text="Фильтры: " + "  |  ".join(flt_parts))
+        else:
+            self.lbl_active_filters.configure(text="")
+
+        rows = [r for r in self.rows_all if self._row_matches_filters(r)]
 
         fmt_sort = fmt_by_col.get(self.sort_col, "str")
-        rows = list(self.rows_all)
         if fmt_sort in ("int", "f2", "f3"):
             rows.sort(key=lambda r: ze._to_float(r.get(self.sort_col), 0.0), reverse=self.sort_desc)
         elif fmt_sort == "date":
@@ -775,12 +1220,14 @@ class ZPFrame(ttk.Frame):
         else:
             rows.sort(key=lambda r: clean_str(r.get(self.sort_col)).lower(), reverse=self.sort_desc)
 
+        self.rows_displayed = rows
         self.row_by_iid.clear()
         self.tree.delete(*self.tree.get_children())
         self.tree_totals.delete(*self.tree_totals.get_children())
 
         sums = {c[0]: 0.0 for c in ze.ZP_DISPLAY_COLUMNS if c[3] in ("int", "f2", "f3")}
         restore_iids = []
+        hl_set = {clean_str(z).lower() for z in (highlight_zaknums or []) if clean_str(z)}
 
         for idx, r in enumerate(rows):
             iid = f"zp_{r['id']}"
@@ -815,8 +1262,9 @@ class ZPFrame(ttk.Frame):
             self.tree.insert("", tk.END, iid=iid, values=vals, tags=(tag,))
             if preserve_selection_ids and r['id'] in preserve_selection_ids:
                 restore_iids.append(iid)
+            elif not preserve_selection_ids and hl_set and clean_str(r.get("ZAKNUM")).lower() in hl_set:
+                restore_iids.append(iid)
 
-        # Заполняем закреплённую нижнюю строку «СУММА» (все столбцы начиная с «Окна шт»)
         first_sum_idx = next(
             (i for i, c in enumerate(ze.ZP_DISPLAY_COLUMNS) if c[0] == ze.FIRST_SUM_COL),
             6,
@@ -847,7 +1295,6 @@ class ZPFrame(ttk.Frame):
         if restore_iids:
             self.tree.selection_set(restore_iids)
             self.tree.see(restore_iids[0])
-        self._on_selection_change()
 
         works_sht = int(round(
             sums['NESTANDART_PVH'] + sums['PEREDELKA_PVH'] + sums['NESTANDART_SP'] + sums['PEREDELKA_SP']
@@ -865,11 +1312,6 @@ class ZPFrame(ttk.Frame):
                 f"Нест./Перед.: {works_sht} шт"
             )
         )
-
-    def _on_selection_change(self, _event=None):
-        rows = self._selected_data_rows()
-        zaks = {clean_str(r['ZAKNUM']) for r in rows}
-        self.lbl_sel_count.configure(text=f"Выделено: {len(rows)} стр. ({len(zaks)} зак.)")
 
     # ================== ПРИСВОЕНИЕ И СНЯТИЕ «ЗП №» ==================
     def fill_next_zp_num(self, silent=False):
@@ -890,7 +1332,7 @@ class ZPFrame(ttk.Frame):
 
         new_zp = self.var_assign_zp.get().strip()
         if not new_zp:
-            messagebox.showwarning("Присвоение ЗП №", "Укажите номер расчёта в поле «Присвоить ЗП №» (или нажмите «➕ След. №»).")
+            messagebox.showwarning("Присвоение ЗП №", "Укажите номер расчёта в поле «ЗП №» (или нажмите «➕»).")
             return
 
         already_rows = [r for r in selected_rows if clean_str(r.get('ZP_NUM'))]
@@ -1017,7 +1459,6 @@ class ZPFrame(ttk.Frame):
             self.tree.see(matched_iids[0])
         else:
             self.tree.selection_remove(self.tree.selection())
-        self._on_selection_change()
 
         missing_in_db = []
         hidden_by_filter = []
@@ -1085,101 +1526,216 @@ class ZPFrame(ttk.Frame):
         self._run_calc_async(sorted(missing_zaks), date_ship_map=None, reselect_excel_after=True)
 
     def _reset_filters_and_reselect_excel(self):
-        self.var_dfrom.set("")
-        self.var_dto.set("")
-        self.var_zak.set("")
-        self.var_zp_filter.set("")
-        self.var_only_unnumbered.set(False)
-        self.reload_table()
+        self.column_filters.clear()
+        self._render_rows()
         if self._pending_excel_orders:
             excel_orders, filename, col_label = self._pending_excel_orders
             self._apply_excel_selection(excel_orders, filename=filename, col_label=col_label)
 
-    # ================== ПЕРЕСЧЁТ В ФОНОВОМ ПОТОКЕ ==================
+    # ================== ПЕРЕСЧЁТ В ФОНОВОМ ПОТОКЕ С ЗАЩИТОЙ ЗП № ==================
     def _set_busy(self, busy, status_text=None):
         self._busy = busy
-        state = tk.DISABLED if busy else tk.NORMAL
+        state = tk.DISABLED if (busy or self._read_only) else tk.NORMAL
         self.btn_calc_sel.configure(state=state)
-        self.btn_calc_period.configure(state=state)
+        self.btn_calc_all.configure(state=state)
         if status_text:
             self.lbl_status.configure(text=status_text, foreground="#b45309" if busy else "#15803d")
 
+    def _confirm_recalc_with_zp_warning(self, zaks, bulk_mode=False):
+        """
+        Проверяет, есть ли среди `zaks` заказы с уже присвоенным ЗП №.
+        Заказы с существующим ЗП № пересчитываются ТОЛЬКО после явного подтверждения с предупреждением.
+        Возвращает итоговый список заказов для пересчёта (или [] при отмене).
+        """
+        clean_zaks = sorted({clean_str(z) for z in zaks if clean_str(z)})
+        if not clean_zaks:
+            return []
+
+        try:
+            db_info = ze.check_orders_in_zp_db(clean_zaks)
+        except Exception:
+            db_info = {}
+
+        numbered_list = []
+        unnumbered_list = []
+        for zk in clean_zaks:
+            info = db_info.get(zk.lower())
+            zps = (info or {}).get("zp_nums") or []
+            if zps:
+                numbered_list.append((zk, zps))
+            else:
+                unnumbered_list.append(zk)
+
+        if not numbered_list:
+            if bulk_mode:
+                ok = messagebox.askyesno(
+                    "Пересчёт заказов",
+                    f"Пересчитать {len(unnumbered_list)} заказов без ЗП № из «Заказы»?\n"
+                    f"(Ручные правки MANUAL_LOCK=1 сохранятся.)",
+                    parent=self,
+                )
+                return unnumbered_list if ok else []
+            return unnumbered_list
+
+        preview_lines = [f"• {zk} — ЗП № {', '.join(zps)}" for zk, zps in numbered_list[:12]]
+        if len(numbered_list) > 12:
+            preview_lines.append(f"... и ещё {len(numbered_list) - 12} заказов с ЗП №.")
+        preview_txt = "\n".join(preview_lines)
+
+        if not unnumbered_list:
+            ok = messagebox.askyesno(
+                "⚠ Предупреждение: заказы уже имеют ЗП №",
+                f"У выбранных заказов ({len(numbered_list)} шт.) уже присвоен номер ЗП:\n\n"
+                f"{preview_txt}\n\n"
+                f"Пересчёт обновит расчётные показатели этих заказов (номер ЗП № и ручные правки MANUAL_LOCK=1 сохранятся).\n"
+                f"Вы действительно хотите пересчитать заказы с существующим ЗП №?",
+                parent=self,
+            )
+            return clean_zaks if ok else []
+
+        if bulk_mode:
+            ans = messagebox.askyesnocancel(
+                "⚠ Предупреждение: есть заказы с существующим ЗП №",
+                f"Всего заказов из «Заказы»: {len(clean_zaks)} шт.\n"
+                f"• Без ЗП № (включая новые): {len(unnumbered_list)} шт.\n"
+                f"• С уже присвоенным ЗП №: {len(numbered_list)} шт.\n\n"
+                f"Заказы с существующим ЗП №:\n{preview_txt}\n\n"
+                f"• «Да» — пересчитать ТОЛЬКО без ЗП № ({len(unnumbered_list)} шт.)\n"
+                f"• «Нет» — пересчитать ВСЕ, включая заказы с существующим ЗП № ({len(clean_zaks)} шт.)\n"
+                f"• «Отмена» — ничего не пересчитывать",
+                parent=self,
+            )
+            if ans is None:
+                return []
+            if ans is True:
+                return unnumbered_list
+            # Пользователь нажал «Нет» (хочет пересчитать включая уже пронумерованные) — дополнительное подтверждение
+            confirm_all = messagebox.askyesno(
+                "Подтверждение пересчёта заказов с ЗП №",
+                f"Подтвердите пересчёт ВСЕХ {len(clean_zaks)} заказов, включая {len(numbered_list)} шт. с уже присвоенным ЗП №?\n"
+                f"(Номера ЗП № и ручные правки MANUAL_LOCK=1 сохранятся.)",
+                parent=self,
+            )
+            return clean_zaks if confirm_all else []
+
+        ans = messagebox.askyesnocancel(
+            "⚠ Предупреждение: среди выбранных есть заказы с ЗП №",
+            f"Среди выбранных заказов уже есть пронумерованные ({len(numbered_list)} шт.):\n\n"
+            f"{preview_txt}\n\n"
+            f"• «Да» — пересчитать ВСЕ выбранные ({len(clean_zaks)} шт., включая с ЗП №)\n"
+            f"• «Нет» — пересчитать ТОЛЬКО без ЗП № ({len(unnumbered_list)} шт.)\n"
+            f"• «Отмена» — ничего не пересчитывать",
+            parent=self,
+        )
+        if ans is None:
+            return []
+        return clean_zaks if ans else unnumbered_list
+
     def recalculate_selected_orders(self):
-        if self._busy:
+        if self._busy or self._read_only:
             return
         zaks = {clean_str(r['ZAKNUM']) for r in self._selected_data_rows() if r.get('ZAKNUM')}
-        if not zaks and self.var_zak.get().strip():
-            zaks.add(self.var_zak.get().strip())
         if not zaks and self.context_selected_zaknums:
             zaks.update(self.context_selected_zaknums)
 
         if not zaks:
             messagebox.showwarning(
                 "Пересчёт ЗП",
-                "Укажите номер заказа в поле «Заказ», выделите строки в таблице ЗП "
-                "или выделите нужные заказы на вкладке «Выбор»."
+                "Выделите нужные строки в таблице ЗП (мышью или Ctrl+A).",
+                parent=self,
             )
             return
 
-        self._run_calc_async(sorted(zaks), date_ship_map=None)
-
-    def recalculate_period_from_list11(self):
-        if self._busy:
+        target_zaks = self._confirm_recalc_with_zp_warning(zaks, bulk_mode=False)
+        if not target_zaks:
             return
-        d_from = self._parse_ui_date(self.var_dfrom.get()) or MIN_SHIP_DATE
-        d_to = self._parse_ui_date(self.var_dto.get())
+
+        ship_map = {zk: self.orders_ship_map.get(zk) for zk in target_zaks if zk in self.orders_ship_map}
+        zay_map = {zk: self.orders_zay_map.get(zk) for zk in target_zaks if zk in self.orders_zay_map}
+        self._run_calc_async(target_zaks, date_ship_map=ship_map or None, date_zay_map=zay_map or None)
+
+    def recalculate_all_orders(self):
+        if self._busy or self._read_only:
+            return
         try:
-            ship_map = ze.fetch_eligible_orders_from_list11(date_from=d_from, date_to=d_to)
+            self._set_orders_maps(self._resolve_orders_map())
         except Exception as e:
-            messagebox.showerror("Ошибка LIST11", f"Не удалось получить список заказов из LIST11:\n{e}")
+            messagebox.showerror("Ошибка списка заказов", str(e), parent=self)
             return
 
-        if not ship_map:
-            messagebox.showinfo("Пересчёт периода", "В LIST11 нет ПВХ-заказов за указанный период.")
+        all_zaks = sorted(self.orders_dates_map.keys())
+        if not all_zaks:
+            messagebox.showinfo("Пересчёт", "Нет заказов для пересчёта.", parent=self)
             return
 
-        if not messagebox.askyesno(
-            "Подтверждение пересчёта",
-            f"Найдено заказов в LIST11: {len(ship_map)} шт.\n"
-            f"Пересчитать и обновить данные в CCALC.ZP?\n"
-            f"(Присвоенные ЗП № и ручные правки MANUAL_LOCK=1 сохранятся)"
-        ):
+        target_zaks = self._confirm_recalc_with_zp_warning(all_zaks, bulk_mode=True)
+        if not target_zaks:
             return
 
-        self._run_calc_async(sorted(ship_map.keys()), date_ship_map=ship_map)
+        self._empty_checked_zaks.clear()
+        ship_map = {zk: self.orders_ship_map.get(zk) for zk in target_zaks}
+        zay_map = {zk: self.orders_zay_map.get(zk) for zk in target_zaks}
+        self._run_calc_async(target_zaks, date_ship_map=ship_map, date_zay_map=zay_map)
 
-    def _run_calc_async(self, zaknums, date_ship_map=None, reselect_excel_after=False):
-        self._set_busy(True, f"Запуск расчёта ЗП по {len(zaknums)} заказам...")
+    def _run_calc_async(self, zaknums, date_ship_map=None, date_zay_map=None, reselect_excel_after=False,
+                        is_auto_new=False, highlight_zaknums=None):
+        prefix = "Автопересчёт новых заказов" if is_auto_new else "Расчёт ЗП"
+        self._set_busy(True, f"{prefix}: {len(zaknums)} зак....")
+        req_zaks = list(zaknums)
 
         def _worker():
             try:
                 def _prog(msg):
-                    self.after(0, lambda m=msg: self.lbl_status.configure(text=m, foreground="#b45309"))
+                    self.after(0, lambda m=msg: self.lbl_status.configure(text=m, foreground="#b45309") if self.winfo_exists() else None)
 
-                stats = ze.calculate_and_save_zp(zaknums, date_ship_map=date_ship_map, progress_cb=_prog)
-                self.after(0, lambda s=stats: self._on_calc_done(s, None, reselect_excel_after))
+                stats = ze.calculate_and_save_zp(
+                    req_zaks,
+                    date_ship_map=date_ship_map,
+                    date_zay_map=date_zay_map,
+                    progress_cb=_prog,
+                )
+                self.after(
+                    0,
+                    lambda s=stats: self._on_calc_done(
+                        s, None, reselect_excel_after, is_auto_new, req_zaks, highlight_zaknums
+                    ),
+                )
             except Exception as e:
-                self.after(0, lambda err=e: self._on_calc_done(None, err, False))
+                self.after(0, lambda err=e: self._on_calc_done(None, err, False, is_auto_new, req_zaks, None))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_calc_done(self, stats, err, reselect_excel_after=False):
+    def _on_calc_done(self, stats, err, reselect_excel_after=False, is_auto_new=False,
+                      req_zaks=None, highlight_zaknums=None):
         self._set_busy(False)
+        if not self.winfo_exists():
+            return
         if err is not None:
             self.lbl_status.configure(text=f"⚠ Ошибка расчёта ЗП: {err}", foreground="#b91c1c")
-            messagebox.showerror("Ошибка расчёта ЗП", str(err))
+            if not is_auto_new:
+                messagebox.showerror("Ошибка расчёта ЗП", str(err), parent=self)
             return
-        self.reload_table()
+
+        self.reload_table(auto_calc_new=False, highlight_zaknums=highlight_zaknums)
+
+        # Заказы, по которым не нашлось конструкций в BASE4/BASE7, помечаем на сессию, чтобы не зацикливаться
+        if req_zaks:
+            present_low = {clean_str(r.get("ZAKNUM")).lower() for r in self.rows_all}
+            for zk in req_zaks:
+                if clean_str(zk).lower() not in present_low:
+                    self._empty_checked_zaks.add(clean_str(zk).lower())
+
         missing = stats.get('missing_formulas') or []
+        label_act = "Автопересчёт новых" if is_auto_new else "Пересчитано"
         if missing:
             sample = ", ".join(missing[:3]) + ("…" if len(missing) > 3 else "")
             self.lbl_status.configure(
-                text=f"✅ Пересчитано: заказов {stats['orders']}, констр. {stats['saved']}  |  ⚠ Нет в GLASS_FORMULAS ({len(missing)}): {sample}",
+                text=f"✅ {label_act}: заказов {stats['orders']}, констр. {stats['saved']}  |  ⚠ Нет в GLASS_FORMULAS ({len(missing)}): {sample}",
                 foreground="#b45309",
             )
         else:
             self.lbl_status.configure(
-                text=f"✅ Пересчитано: заказов {stats['orders']}, конструкций {stats['saved']}",
+                text=f"✅ {label_act}: заказов {stats['orders']}, конструкций {stats['saved']}  |  Всего в таблице: {len(self.rows_displayed)}",
                 foreground="#15803d",
             )
 
@@ -1187,10 +1743,126 @@ class ZPFrame(ttk.Frame):
             excel_orders, filename, col_label = self._pending_excel_orders
             self._apply_excel_selection(excel_orders, filename=filename, col_label=col_label)
 
-    # ================== INLINE-ПРАВКА, ПКМ-ЭСКИЗ, ПРАВИЛА, ЭКСПОРТ ==================
-    def _on_double_click(self, event):
-        if self._read_only:
+    # ================== ВЫДЕЛЕНИЕ МЫШЬЮ И CTRL+A, ДВОЙНОЙ КЛИК (ФИЛЬТР ПО ДАТЕ / ПРАВКА) ==================
+    def _on_tree_button_press(self, event):
+        region = self.tree.identify_region(event.x, event.y)
+        if region in ("cell", "tree"):
+            iid = self.tree.identify_row(event.y)
+            self._drag_anchor_iid = iid or None
+            self.tree.focus_set()
+        else:
+            self._drag_anchor_iid = None
+
+    def _on_tree_drag_select(self, event):
+        self._sync_totals_column_widths(event)
+        if not self._drag_anchor_iid:
             return
+        # Не перебиваем модификаторы Ctrl/Shift
+        if event.state & 0x0004 or event.state & 0x0001:
+            return
+        cur_iid = self.tree.identify_row(event.y)
+        if not cur_iid or not self.tree.exists(self._drag_anchor_iid):
+            return
+        children = self.tree.get_children()
+        try:
+            i1 = children.index(self._drag_anchor_iid)
+            i2 = children.index(cur_iid)
+        except ValueError:
+            return
+        lo, hi = (i1, i2) if i1 <= i2 else (i2, i1)
+        self.tree.selection_set(children[lo:hi + 1])
+        self.tree.focus(cur_iid)
+
+    def _on_tree_button_release(self, event):
+        self._drag_anchor_iid = None
+        self._sync_totals_column_widths(event)
+
+    def _select_all_visible(self):
+        children = self.tree.get_children()
+        if not children:
+            return
+        self.tree.selection_set(children)
+        self.tree.focus(children[0])
+        self.tree.focus_set()
+        zaks = {clean_str(self.row_by_iid[iid].get("ZAKNUM")) for iid in children if iid in self.row_by_iid}
+        zaks.discard("")
+        self.lbl_status.configure(
+            text=f"✅ Выделены все отображаемые строки: {len(children)} констр. ({len(zaks)} зак.)",
+            foreground="#1d4ed8",
+        )
+
+    @staticmethod
+    def _is_ctrl_a_event(event) -> bool:
+        ks = (getattr(event, "keysym", "") or "").lower()
+        kc = getattr(event, "keycode", 0)
+        return ks in ("a", "cyrillic_ef") or (ks == "??" and kc == 65)
+
+    def _on_ctrl_key(self, event):
+        if not self._is_ctrl_a_event(event):
+            return
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox)):
+            return
+        self._select_all_visible()
+        return "break"
+
+    def _on_global_ctrl_key(self, event):
+        if not self.winfo_exists() or not self.winfo_ismapped():
+            return
+        if not self._is_ctrl_a_event(event):
+            return
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox)):
+            return
+        # Если открыт модальный диалог поверх главного окна — не перехватываем
+        try:
+            if event.widget.winfo_toplevel() != self.winfo_toplevel():
+                return
+        except Exception:
+            return
+        self._select_all_visible()
+        return "break"
+
+    def _toggle_date_filter_by_cell(self, clicked_iid, col_key):
+        """Двойной щелчок по ячейке «Дата заявки» или «Отгрузка» — включает/снимает фильтр по этой дате."""
+        row = self.row_by_iid.get(clicked_iid)
+        if not row:
+            return
+        target_dt = parse_db_date(row.get(col_key))
+        target_str = format_date_obj(target_dt) if target_dt else ""
+        disp_lbl = target_str if target_str else EMPTY_FILTER_LBL
+        col_title = next((c[1] for c in ze.ZP_DISPLAY_COLUMNS if c[0] == col_key), col_key)
+
+        cur_flt = self.column_filters.get(col_key)
+        is_same_single = bool(
+            cur_flt
+            and (
+                (cur_flt.get("op") == "in" and cur_flt.get("value") == {target_str})
+                or (cur_flt.get("op") == "eq" and target_dt is not None and cur_flt.get("value") == target_dt)
+            )
+        )
+
+        if is_same_single:
+            self.column_filters.pop(col_key, None)
+            self._render_rows()
+            self.tree.focus_set()
+            self.lbl_status.configure(
+                text=f"✕ Снят фильтр «{col_title}» — показано {len(self.rows_displayed)} констр.",
+                foreground="#15803d",
+            )
+        else:
+            self.column_filters[col_key] = {
+                "op": "in",
+                "value": {target_str},
+                "raw": disp_lbl,
+                "label": "Выбрано",
+            }
+            self._render_rows()
+            self.tree.focus_set()
+            self.lbl_status.configure(
+                text=f"🔍 Фильтр «{col_title}» = {disp_lbl}: показано {len(self.rows_displayed)} констр. (выделение: мышью или Ctrl+A)",
+                foreground="#1d4ed8",
+            )
+
+    def _on_double_click(self, event):
         if self.tree.identify("region", event.x, event.y) != "cell":
             return
         iid = self.tree.identify_row(event.y)
@@ -1201,6 +1873,14 @@ class ZPFrame(ttk.Frame):
         if not (0 <= col_idx < len(ze.ZP_DISPLAY_COLUMNS)):
             return
         col_key = ze.ZP_DISPLAY_COLUMNS[col_idx][0]
+
+        # Двойной клик по «Дата заявки» или «Отгрузка» — фильтрация по выбранной дате (не выделение)
+        if col_key in DATE_FILTER_COLS:
+            self._toggle_date_filter_by_cell(iid, col_key)
+            return
+
+        if self._read_only:
+            return
         if col_key not in MANUAL_EDIT_COLS:
             return
 
@@ -1251,7 +1931,20 @@ class ZPFrame(ttk.Frame):
         entry.bind("<FocusOut>", _commit)
         entry.bind("<Escape>", _cancel)
 
+    # ================== ПКМ: ФИЛЬТР ПО ЗАГОЛОВКУ ИЛИ ЧЕРТЁЖ ПО СТРОКЕ ==================
     def _on_right_click(self, event):
+        region = self.tree.identify_region(event.x, event.y)
+        if region == "heading":
+            col_ident = self.tree.identify_column(event.x)
+            if not col_ident or not col_ident.startswith("#"):
+                return "break"
+            col_idx = int(col_ident.lstrip("#")) - 1
+            if 0 <= col_idx < len(ze.ZP_DISPLAY_COLUMNS):
+                col_id, col_title = ze.ZP_DISPLAY_COLUMNS[col_idx][0], ze.ZP_DISPLAY_COLUMNS[col_idx][1]
+                if col_id in FILTERABLE_COLS:
+                    self._open_column_filter_popup(col_id, col_title, event.x_root, event.y_root)
+            return "break"
+
         if ConstructionCanvas is None:
             return
         iid = self.tree.identify_row(event.y)
@@ -1307,7 +2000,7 @@ class ZPFrame(ttk.Frame):
             messagebox.showwarning(
                 "Выгрузка по ЗП №",
                 "В базе CCALC.ZP пока нет ни одного присвоенного номера ЗП.\n"
-                "Сначала выделите нужные заказы и нажмите «🏷 Присвоить ЗП № выделенным»."
+                "Сначала выделите нужные заказы и нажмите «🏷 Присвоить»."
             )
             return
 
@@ -1315,8 +2008,6 @@ class ZPFrame(ttk.Frame):
         sel_rows = self._selected_data_rows()
         if sel_rows and clean_str(sel_rows[0].get("ZP_NUM")):
             init_zp = clean_str(sel_rows[0].get("ZP_NUM"))
-        elif self.var_zp_filter.get().strip():
-            init_zp = self.var_zp_filter.get().strip()
         elif self.var_assign_zp.get().strip():
             init_zp = self.var_assign_zp.get().strip()
 
@@ -1345,10 +2036,10 @@ class ZPFrame(ttk.Frame):
             messagebox.showerror("Ошибка выгрузки Excel", str(e))
 
     def export_excel(self):
-        if not self.rows_all:
+        rows_out = self.rows_displayed if self.rows_displayed else self.rows_all
+        if not rows_out:
             messagebox.showwarning("Экспорт Excel", "Нет данных для выгрузки. Сначала загрузите или пересчитайте ЗП.")
             return
-        zp_flt = self.var_zp_filter.get().strip() or None
         dst = filedialog.asksaveasfilename(
             defaultextension=".xlsx",
             initialfile=f"ZP_export_{date.today().strftime('%Y%m%d')}.xlsx",
@@ -1357,8 +2048,8 @@ class ZPFrame(ttk.Frame):
         if not dst:
             return
         try:
-            ze.export_zp_to_excel(self.rows_all, dst, zp_num=zp_flt)
-            self.lbl_status.configure(text=f"✅ Выгружено в Excel: {dst}", foreground="#15803d")
+            ze.export_zp_to_excel(rows_out, dst, zp_num=None)
+            self.lbl_status.configure(text=f"✅ Выгружено в Excel ({len(rows_out)} констр.): {dst}", foreground="#15803d")
         except Exception as e:
             messagebox.showerror("Ошибка экспорта Excel", str(e))
 

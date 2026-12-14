@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 11: screen_workshop.py (Версия 1.2)
+Модуль 11: screen_workshop.py (Версия 1.3)
 Экран «ЦЕХ» — анализ таблиц WORKER_TIME и DETAL_TIME в БД `workshop`.
-Изменения v1.2:
-  - Просмотр конструкции по ПКМ на вкладках «Заказы» и «Детали» сделан как в разделе «ЗП»:
-    открывается большой векторный эскиз конструкции (ConstructionCanvas, compact=False)
-    с переключением между конструкциями заказа.
-  - Кнопка обновления переименована в «📥 Обновить даты отгрузки» и обновляет
-    только даты отгрузки и номера машин из 2010.mdb [Лист1] в CCALC.LIST11 / LIST1.
-  - Для пользователя «Отгрузка» кнопка «Экспорт в CSV» скрывается.
+Изменения v1.3:
+  - Для пользователя «Отгрузка» добавлено ограничение отображения заказов на вкладке «Заказы»
+    по дате отгрузки: показываются заказы с «сегодняшний день - 4 недели» (28 дней).
+  - Полностью удалена вкладка «Проверка» для всех пользователей.
+  - Сохранены изменения v1.2: большой векторный чертёж по ПКМ (как в «ЗП»), кнопка
+    «📥 Обновить даты отгрузки» (только даты отгрузки и машины из 2010.mdb) и скрытие
+    кнопки «Экспорт в CSV» для пользователя «Отгрузка».
 """
 
 import re
@@ -51,6 +51,7 @@ ALLOWED_WORKPLACE_IPS = (201, 202, 203, 204, 205, 206)
 EXCLUDED_WORKPLACES = ('ТЕСТ0',)
 EXCLUDED_WORKPLACE_IPS = (250,)
 ORDERS_DAYS_BACK = 90
+OTGRUZKA_SHIP_WEEKS_BACK = 4
 TAXEL_DAYS_DEFAULT = 30
 AUTO_REFRESH_MS = 30000
 
@@ -379,35 +380,6 @@ def get_timesheet_data(cursor, date_from: date, date_to: date):
     return dates_list, workers, cells
 
 
-def get_problematic_sessions(cursor):
-    cursor.execute(
-        "SELECT wt.RAB, w.FIO, wt.IP, wp.NAME, wt.TIME_START_W, wt.TIME_END_W, "
-        "       TIMESTAMPDIFF(MINUTE, wt.TIME_START_W, wt.TIME_END_W) AS minutes "
-        "FROM WORKER_TIME wt "
-        "LEFT JOIN WORKER w ON wt.RAB = w.RAB "
-        "LEFT JOIN WORKPLACE wp ON wt.IP = wp.IP "
-        "WHERE wt.TIME_END_W IS NOT NULL "
-        "  AND wt.TIME_END_W > TIMESTAMP(DATE(wt.TIME_START_W), '18:00:00') "
-        "ORDER BY wt.TIME_START_W DESC"
-    )
-    return cursor.fetchall()
-
-
-def fix_problematic_sessions(cursor, conn, cutoff_date: date):
-    cutoff_dt = datetime.combine(cutoff_date, datetime.min.time())
-    cursor.execute(
-        "UPDATE WORKER_TIME "
-        "SET TIME_END_W = TIMESTAMP(DATE(TIME_START_W), '18:00:00') "
-        "WHERE TIME_END_W IS NOT NULL "
-        "  AND TIME_END_W > TIMESTAMP(DATE(TIME_START_W), '18:00:00') "
-        "  AND TIME_START_W < %s",
-        (cutoff_dt,),
-    )
-    affected = cursor.rowcount
-    conn.commit()
-    return affected
-
-
 class GridTable(tk.Frame):
     def __init__(
         self,
@@ -649,7 +621,6 @@ class WorkshopFrame(ttk.Frame):
 
         self.notebook = ttk.Notebook(self, style="Workshop.TNotebook")
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
-        self.notebook.bind("<<NotebookTabChanged>>", self.on_tab_changed)
 
         # Вкладка 1: Работники
         self.tab_workers = ttk.Frame(self.notebook)
@@ -758,29 +729,6 @@ class WorkshopFrame(ttk.Frame):
         self.grid_taxel = GridTable(self.tab_taxel, row_height=28, header_height=48)
         self.grid_taxel.pack(fill=tk.BOTH, expand=True)
 
-        # Вкладка 5: Проверка
-        self.tab_check = ttk.Frame(self.notebook)
-        self.notebook.add(self.tab_check, text="  Проверка  ")
-
-        check_top = tk.Frame(self.tab_check)
-        check_top.pack(fill=tk.X, padx=5, pady=5)
-
-        tk.Button(check_top, text="🔍 Найти проблемные сессии", font=("Arial", 11),
-                  command=self.check_sessions).pack(side=tk.LEFT, padx=5)
-        tk.Button(check_top, text="🛠 Исправить все (18:00 дня открытия)", font=("Arial", 11),
-                  bg="#f4c842",
-                  command=self.fix_sessions).pack(side=tk.LEFT, padx=15)
-
-        tk.Label(check_top,
-                 text="Проблема: TIME_END_W позже 18:00 дня открытия сессии.\n"
-                      "Исправление не затрагивает сессии, начатые сегодня.",
-                 font=("Arial", 10), fg="gray", justify='left').pack(side=tk.LEFT, padx=20)
-
-        self.check_info = tk.Label(self.tab_check, text="", font=("Arial", 11), fg="blue")
-        self.check_info.pack(fill=tk.X, padx=10, pady=(0, 5))
-
-        self.grid_check = GridTable(self.tab_check, row_height=28, header_height=48)
-        self.grid_check.pack(fill=tk.BOTH, expand=True)
         self.apply_user_role()
 
     def set_user(self, user):
@@ -795,14 +743,21 @@ class WorkshopFrame(ttk.Frame):
         uname = clean_str(getattr(u, "username", u)).lower()
         return uname == "отгрузка"
 
-    def apply_user_role(self, user=None):
-        """Для пользователя «Отгрузка» скрывает кнопку «Экспорт в CSV»."""
-        if not hasattr(self, "btn_export_csv"):
-            return
+    def _get_otgruzka_min_ship_date(self, user=None):
+        """Для пользователя «Отгрузка» возвращает минимальную дату отгрузки (сегодня - 4 недели), иначе None."""
         if self._is_otgruzka_user(user):
-            self.btn_export_csv.pack_forget()
-        elif not self.btn_export_csv.winfo_ismapped():
-            self.btn_export_csv.pack(side=tk.LEFT, padx=4, before=self.status)
+            return date.today() - timedelta(weeks=OTGRUZKA_SHIP_WEEKS_BACK)
+        return None
+
+    def apply_user_role(self, user=None):
+        """Применяет ограничения роли «Отгрузка» (скрытие CSV и фильтр заказов по дате отгрузки)."""
+        if hasattr(self, "btn_export_csv"):
+            if self._is_otgruzka_user(user):
+                self.btn_export_csv.pack_forget()
+            elif not self.btn_export_csv.winfo_ismapped():
+                self.btn_export_csv.pack(side=tk.LEFT, padx=4, before=self.status)
+        if self.orders_rows_cache and hasattr(self, "grid_orders"):
+            self._render_orders_grid()
 
     def ensure_loaded(self):
         self.apply_user_role()
@@ -1091,11 +1046,6 @@ class WorkshopFrame(ttk.Frame):
         self.date_var.set(d.strftime("%Y-%m-%d"))
         self.refresh_all()
 
-    def on_tab_changed(self, event):
-        current = self.notebook.index(self.notebook.select())
-        if current == 4 and not self.grid_check.rows:
-            self.check_sessions()
-
     def refresh_all(self):
         target_date = self._parse_target_date(show_alert=True)
         if target_date is None:
@@ -1296,6 +1246,9 @@ class WorkshopFrame(ttk.Frame):
 
     def _update_orders_filters_label(self):
         parts = []
+        min_ship = self._get_otgruzka_min_ship_date()
+        if min_ship is not None:
+            parts.append(f"Отгрузка с {format_date_obj(min_ship)}")
         if self.orders_ship_date_filter:
             parts.append(f"Дата отгрузки: {self.orders_ship_date_filter}")
         if self.orders_machine_filter:
@@ -1558,9 +1511,14 @@ class WorkshopFrame(ttk.Frame):
 
         ship_idx = self._get_orders_col_idx("ship_date")
         mach_idx = self._get_orders_col_idx("machine")
+        min_ship_dt = self._get_otgruzka_min_ship_date()
 
         rows_to_show = []
         for disp_row, sort_row in self.orders_rows_cache:
+            if min_ship_dt is not None and ship_idx is not None:
+                ship_dt_val = sort_row[ship_idx]
+                if not isinstance(ship_dt_val, date) or ship_dt_val < min_ship_dt:
+                    continue
             if self.orders_ship_date_filter and ship_idx is not None:
                 if str(disp_row[ship_idx] or "").strip() != self.orders_ship_date_filter:
                     continue
@@ -1626,89 +1584,6 @@ class WorkshopFrame(ttk.Frame):
 
         self.grid_taxel.set_data(headers, widths, anchors, rows)
 
-    def check_sessions(self):
-        if not self._ensure_connection(show_error=False):
-            messagebox.showerror("Ошибка", "Нет подключения к БД.")
-            return
-        try:
-            rows = get_problematic_sessions(self.cursor)
-        except Exception as e:
-            self._safe_rollback()
-            workshop_logger.error("Ошибка проверки сессий: %s", e)
-            messagebox.showerror("Ошибка", f"Не удалось получить список:\n{e}")
-            return
-
-        headers = [
-            "RAB", "ФИО", "IP", "Рабочее место",
-            "Начало", "Конец (неверный)", "Часов",
-        ]
-        widths = [95, 215, 70, 195, 155, 155, 85]
-        anchors = ["center", "w", "center", "w", "center", "center", "center"]
-
-        grid_rows = []
-        for rab, fio, ip, place, ts, te, minutes in rows:
-            hours = round(float(minutes) / 60.0, 1) if minutes else 0.0
-            grid_rows.append([
-                rab,
-                fio or "",
-                ip,
-                place or "-",
-                ts.strftime("%Y-%m-%d %H:%M") if ts else "",
-                te.strftime("%Y-%m-%d %H:%M") if te else "",
-                f"{hours:.1f}",
-            ])
-
-        self.grid_check.set_data(headers, widths, anchors, grid_rows)
-        self.check_info.config(
-            text=f"Найдено проблемных сессий: {len(rows)}. "
-                 f"(Закрытие позже 18:00 дня открытия, включая дни, которые уже прошли.)"
-        )
-
-    def fix_sessions(self):
-        if not self._ensure_connection(show_error=False):
-            messagebox.showerror("Ошибка", "Нет подключения к БД.")
-            return
-        try:
-            rows = get_problematic_sessions(self.cursor)
-        except Exception as e:
-            self._safe_rollback()
-            messagebox.showerror("Ошибка", f"Не удалось получить список:\n{e}")
-            return
-
-        cutoff_day = date.today()
-        fixable = [r for r in rows if r[4] and r[4].date() < cutoff_day]
-        if not fixable:
-            messagebox.showinfo(
-                "Нечего исправлять",
-                "Нет проблемных сессий, начатых до сегодняшнего дня.",
-            )
-            return
-
-        if not messagebox.askyesno(
-            "Подтверждение",
-            f"Будет исправлено {len(fixable)} сессий (до {cutoff_day}).\n"
-            f"Время окончания будет установлено в 18:00 дня открытия.\n"
-            f"Продолжить?",
-        ):
-            return
-
-        try:
-            affected = fix_problematic_sessions(self.cursor, self.conn, cutoff_day)
-            workshop_logger.info("Исправлено проблемных сессий: %s (до %s)", affected, cutoff_day)
-        except Exception as e:
-            self._safe_rollback()
-            workshop_logger.error("Ошибка исправления сессий: %s", e)
-            messagebox.showerror("Ошибка", f"Не удалось исправить:\n{e}")
-            return
-
-        messagebox.showinfo(
-            "Готово",
-            f"Исправлено сессий: {affected}.\n"
-            f"Список проблемных сессий и табель обновлены.",
-        )
-        self.check_sessions()
-        self.refresh_timesheet()
-
     def on_orders_search_change(self, *args):
         if self._orders_search_job is not None:
             try:
@@ -1744,7 +1619,6 @@ class WorkshopFrame(ttk.Frame):
             1: ("detals", self.grid_detals),
             2: ("orders", self.grid_orders),
             3: ("taxel", self.grid_taxel),
-            4: ("check", self.grid_check),
         }
         name, grid = tab_map.get(current, ("workers", self.grid_workers))
 
@@ -1775,8 +1649,7 @@ class WorkshopFrame(ttk.Frame):
     def auto_refresh(self):
         try:
             if self.winfo_exists() and self.winfo_ismapped():
-                if self.notebook.index(self.notebook.select()) != 4:
-                    self.refresh_all()
+                self.refresh_all()
         except Exception as e:
             workshop_logger.error("Ошибка автообновления: %s", e)
             self.status.config(text=f"Ошибка: {e}", fg="red")

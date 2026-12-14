@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 4 (Точка входа): main_erp.py (Версия 8.2 — передача роли пользователя в «ЦЕХ»)
+Модуль 4 (Точка входа): main_erp.py (Версия 8.3 — синхронизация ЗП со списком «Заказы»)
 Главное окно приложения с авторизацией пользователей, разграничением прав доступа
 (CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
 разделов с меню «Настройки» и информационным экраном «Заказы» (точечная коррекция
@@ -842,7 +842,10 @@ class WindowProductionERP(tk.Tk):
         elif section_name == "ЦЕХ":
             self.workshop_screen.ensure_loaded()
         elif section_name == "ЗП":
-            self.zp_screen.on_activate(selected_zaknums=self.selected_zaknums_for_cut)
+            self.zp_screen.on_activate(
+                selected_zaknums=self.selected_zaknums_for_cut,
+                orders_source=self.all_orders,
+            )
         elif section_name == "ЧПУ":
             sel_rnum = open_saved_raskroi_num if open_saved_raskroi_num is not None else self._get_selected_raskroi_num()
             self.cnc_screen.load_saved_raskrois_list(select_raskroi_num=sel_rnum)
@@ -1031,6 +1034,11 @@ class WindowProductionERP(tk.Tk):
                 self.uchet_screen.refresh_if_idle(remote_notice=notice)
             except Exception:
                 pass
+        if self._active_section == "ЗП" and (changed_areas & {"ORDERS", "LIST11"}):
+            try:
+                self.zp_screen.refresh_if_idle(remote_notice=notice)
+            except Exception:
+                pass
 
     def _build_screens_container(self):
         self.container = ttk.Frame(self)
@@ -1088,7 +1096,8 @@ class WindowProductionERP(tk.Tk):
         step("22f2. Init ZPFrame")
         self.zp_screen = ZPFrame(
             self.container,
-            on_back_to_vybor=lambda: self.switch_screen("Заказы")
+            on_back_to_vybor=lambda: self.switch_screen("Заказы"),
+            orders_provider=lambda: self.all_orders,
         )
 
         step("22g. Init AboutFrame")

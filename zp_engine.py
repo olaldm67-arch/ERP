@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 24: zp_engine.py (Версия 1.6)
+Модуль 24: zp_engine.py (Версия 1.8 — столбец «Дата заявки» DATE_ZAY, синхронизация дат без затрагивания ЗП №)
 Движок расчёта показателей заработной платы (таблицы CCALC.ZP и CCALC.ZP_RULES).
 Изменения v1.6:
   - Москитные сетки из BASE10 разделены на оконные (`MS_SHT`, «М/С окн шт») и дверные
@@ -32,6 +32,7 @@ ZP_DISPLAY_COLUMNS = [
     ("ZAKNUM",          "Заказ",                110, "str"),
     ("KONNUM",          "Констр.",               62, "int"),
     ("KOLVO_KON",       "Кол-во к.",             68, "int"),
+    ("DATE_ZAY",        "Дата заявки",           88, "date"),
     ("DATE_SHIP",       "Отгрузка",              86, "date"),
     ("COLOR",           "Цвет",                 115, "str"),
     ("OKNA_SHT",        "Окна шт",               62, "int"),
@@ -433,6 +434,7 @@ def ensure_zp_tables(conn=None):
                     `KONNUM` INT NOT NULL,
                     `KONID` INT NOT NULL DEFAULT 0,
                     `KOLVO_KON` INT NOT NULL DEFAULT 1,
+                    `DATE_ZAY` DATE DEFAULT NULL,
                     `DATE_SHIP` DATE DEFAULT NULL,
                     `COLOR` VARCHAR(100) DEFAULT '',
                     `OKNA_SHT` INT NOT NULL DEFAULT 0,
@@ -496,6 +498,7 @@ def ensure_zp_tables(conn=None):
                     `UPDATED_AT` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                     UNIQUE KEY `uq_zp_zak_kon` (`ZAKNUM`, `KONNUM`),
                     KEY `idx_zp_num` (`ZP_NUM`),
+                    KEY `idx_zp_datezay` (`DATE_ZAY`),
                     KEY `idx_zp_dateship` (`DATE_SHIP`),
                     KEY `idx_zp_zaknum` (`ZAKNUM`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -505,6 +508,7 @@ def ensure_zp_tables(conn=None):
             existing_zp_cols = {r[0].upper() for r in cur.fetchall()}
             migrations = [
                 ("ZP_NUM",      "VARCHAR(32) NOT NULL DEFAULT '' AFTER `id`"),
+                ("DATE_ZAY",    "DATE DEFAULT NULL AFTER `KOLVO_KON`"),
                 ("MS_DVER_SHT", "INT NOT NULL DEFAULT 0 AFTER `MS_SHT`"),
                 ("ST_MKV",      "DECIMAL(10,3) NOT NULL DEFAULT 0.000 AFTER `SENDVICH_SHT`"),
                 ("ST_SHT",      "INT NOT NULL DEFAULT 0 AFTER `ST_MKV`"),
@@ -521,6 +525,13 @@ def ensure_zp_tables(conn=None):
             if not cur.fetchall():
                 try:
                     cur.execute(f"ALTER TABLE `{SRC_DB}`.`ZP` ADD KEY `idx_zp_num` (`ZP_NUM`)")
+                except Exception:
+                    pass
+
+            cur.execute(f"SHOW INDEX FROM `{SRC_DB}`.`ZP` WHERE Key_name = 'idx_zp_datezay'")
+            if not cur.fetchall():
+                try:
+                    cur.execute(f"ALTER TABLE `{SRC_DB}`.`ZP` ADD KEY `idx_zp_datezay` (`DATE_ZAY`)")
                 except Exception:
                     pass
 
@@ -995,7 +1006,7 @@ def _rule_matches(rule, text, normalizer=_norm_spaces, exact=False):
     return _match_any_token(text, pat, normalizer=normalizer)
 
 
-def calculate_and_save_zp(zaknums, date_ship_map=None, progress_cb=None):
+def calculate_and_save_zp(zaknums, date_ship_map=None, date_zay_map=None, progress_cb=None):
     clean_zaks = sorted({clean_str(z) for z in (zaknums or []) if clean_str(z)})
     stats = {'orders': len(clean_zaks), 'constructions': 0, 'saved': 0, 'missing_formulas': [], 'errors': []}
     if not clean_zaks:
@@ -1035,12 +1046,17 @@ def calculate_and_save_zp(zaknums, date_ship_map=None, progress_cb=None):
                 b10_name_col = _find_col(b10_cols, ['NAME', 'MSNAME', 'MATNAME'], ['name'])
 
         ship_map = dict(date_ship_map or {})
-        if not ship_map:
+        zay_map = dict(date_zay_map or {})
+        if not ship_map or not zay_map or any(zk not in zay_map for zk in clean_zaks):
             try:
-                all_ship = fetch_eligible_orders_from_list11(date_from=date(2000, 1, 1))
+                all_dates = fetch_orders_like_zakazy(min_ship_date=date(2000, 1, 1), include_empty_ship_date=True)
                 for zk in clean_zaks:
-                    if zk in all_ship:
-                        ship_map[zk] = all_ship[zk]
+                    d_info = all_dates.get(zk)
+                    if d_info:
+                        if zk not in ship_map and d_info.get('date_ship') is not None:
+                            ship_map[zk] = d_info.get('date_ship')
+                        if zk not in zay_map and d_info.get('date_zay') is not None:
+                            zay_map[zk] = d_info.get('date_zay')
             except Exception:
                 pass
 
@@ -1212,6 +1228,7 @@ def calculate_and_save_zp(zaknums, date_ship_map=None, progress_cb=None):
                         zk=zk,
                         knum=knum,
                         date_ship=ship_map.get(zk),
+                        date_zay=zay_map.get(zk),
                         b4=base4_map.get(key) or {},
                         b1_color=base1_color.get(zk, ''),
                         b7_rows=base7_by_kon.get(key) or [],
@@ -1245,7 +1262,7 @@ def calculate_and_save_zp(zaknums, date_ship_map=None, progress_cb=None):
 def _compute_single_construction_zp(zk, knum, date_ship, b4, b1_color,
                                     b7_rows, b3_rows, b6_rows, b8_rows, b10_rows, b14_rows,
                                     b14_area, glass_formulas_map, rules,
-                                    missing_formulas_out=None):
+                                    missing_formulas_out=None, date_zay=None):
     konid = int(b4.get('KONID') or 0)
     numizd_set = set()
     rama_colors = []
@@ -1625,6 +1642,7 @@ def _compute_single_construction_zp(zk, knum, date_ship, b4, b1_color,
         'KONNUM': int(knum),
         'KONID': int(konid),
         'KOLVO_KON': int(kolvo_kon),
+        'DATE_ZAY': date_zay,
         'DATE_SHIP': date_ship,
         'COLOR': color_val[:100],
         'OKNA_SHT': int(okna_sht),
@@ -1691,7 +1709,7 @@ def _upsert_zp_rows(conn, rows):
     if not rows:
         return
     cols = [
-        'ZAKNUM', 'KONNUM', 'KONID', 'KOLVO_KON', 'DATE_SHIP', 'COLOR',
+        'ZAKNUM', 'KONNUM', 'KONID', 'KOLVO_KON', 'DATE_ZAY', 'DATE_SHIP', 'COLOR',
         'OKNA_SHT', 'OKNA_MKV', 'DVERI_SHT', 'DVERI_MKV', 'GLUHAR_SHT', 'GLUHAR_MKV',
         'RAMA_SHT', 'RAMA_M', 'STVORKA_SHT', 'STVORKA_M', 'IMPOST_SHT', 'IMPOST_M',
         'SHTULP_SHT', 'SHTULP_M', 'POROG_SHT', 'POROG_M', 'ARM_STD_M', 'ARM_DVER_M',
@@ -1769,6 +1787,215 @@ def fetch_zp_rows(date_from=None, date_to=None, zaknum_filter=None,
                 conn.close()
             except Exception:
                 pass
+
+
+def fetch_orders_like_zakazy(min_ship_date=None, include_empty_ship_date=True, min_zay_date=None):
+    """
+    Возвращает словарь {ZAKNUM: {"date_ship": date|None, "date_zay": date|None}} по тем же правилам, что и экран «Заказы»
+    (объединение LIST1 и LIST11, исключение Проф IN ('ав', 'алюминий'), учёт порогов дат).
+    Используется как резервный источник при автономном запуске ЗП или до загрузки «Заказы».
+    """
+    conn = None
+    try:
+        conn = connect_db(SRC_DB)
+        with conn.cursor(dictionary=True, buffered=True) as cur:
+            cur.execute(f"SELECT * FROM `{SRC_DB}`.`LIST11`")
+            rows11 = cur.fetchall()
+            cur.execute(f"SELECT * FROM `{SRC_DB}`.`LIST1`")
+            rows1 = cur.fetchall()
+
+        list1_by_zak = {}
+        c1_date = c1_ship = None
+        if rows1:
+            c1_keys = list(rows1[0].keys())
+            c1_zak = _find_col(c1_keys, ['Заказчи', 'Заказчик'], ['заказч', 'zakaz']) or c1_keys[0]
+            c1_date = _find_col(c1_keys, ['Дата заявки', 'дата заявки', 'Дата'], ['дата заяв'])
+            c1_ship = _find_col(c1_keys, ['Дата отгрузки', 'дата отгрузки'], ['отгруз'])
+            for r1 in rows1:
+                zk = clean_str(r1.get(c1_zak))
+                if zk:
+                    list1_by_zak[zk] = r1
+
+        list11_by_zak = {}
+        c11_ship = c11_date = None
+        if rows11:
+            c11_keys = list(rows11[0].keys())
+            c11_zak = _find_col(c11_keys, ['Заказчи', 'Заказчик', 'Заказ', 'ZAKNUM'], ['заказ', 'zak']) or c11_keys[0]
+            c11_ship = _find_col(c11_keys, ['Дата отгрузки', 'дата отгрузки', 'Отгрузка'], ['отгруз', 'ship'])
+            c11_date = _find_col(c11_keys, ['дата заявки', 'Дата заявки', 'Дата'], ['дата заяв', 'дата'])
+            for r11 in rows11:
+                zk = clean_str(r11.get(c11_zak))
+                if zk and zk not in list11_by_zak:
+                    list11_by_zak[zk] = r11
+
+        eff_min_ship = MIN_SHIP_DATE if min_ship_date is None else min_ship_date
+        all_zaks = list(dict.fromkeys(list(list1_by_zak.keys()) + list(list11_by_zak.keys())))
+        result = {}
+        for zk in all_zaks:
+            r1 = list1_by_zak.get(zk, {})
+            r11 = list11_by_zak.get(zk, {})
+
+            d_ship = (parse_db_date(r11.get(c11_ship)) if (r11 and c11_ship) else None) or (
+                parse_db_date(r1.get(c1_ship)) if (r1 and c1_ship) else None
+            )
+            d_zay = (parse_db_date(r1.get(c1_date)) if (r1 and c1_date) else None) or (
+                parse_db_date(r11.get(c11_date)) if (r11 and c11_date) else None
+            )
+
+            if eff_min_ship is not None:
+                if d_ship is not None:
+                    if d_ship < eff_min_ship:
+                        continue
+                else:
+                    if not include_empty_ship_date:
+                        continue
+                    if d_zay is not None and d_zay < eff_min_ship:
+                        continue
+
+            if min_zay_date is not None:
+                if d_zay is None or d_zay < min_zay_date:
+                    continue
+
+            proizvod = clean_str(r11.get('Проф')) or clean_str(r1.get('Проф'))
+            if proizvod.lower() in ('ав', 'алюминий'):
+                continue
+
+            result[zk] = {'date_ship': d_ship, 'date_zay': d_zay}
+        return result
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def fetch_zp_rows_for_zaknums(zaknums):
+    """Загружает все строки из CCALC.ZP для указанного списка заказов (батчами)."""
+    clean_zaks = list(dict.fromkeys(clean_str(z) for z in (zaknums or []) if clean_str(z)))
+    if not clean_zaks:
+        return []
+    conn = None
+    try:
+        conn = connect_db(SRC_DB)
+        ensure_zp_tables(conn)
+        rows = []
+        batch_size = 250
+        with conn.cursor(dictionary=True, buffered=True) as cur:
+            for i in range(0, len(clean_zaks), batch_size):
+                batch = clean_zaks[i:i + batch_size]
+                ph = ", ".join(["%s"] * len(batch))
+                cur.execute(
+                    f"""
+                    SELECT * FROM `{SRC_DB}`.`ZP`
+                    WHERE `ZAKNUM` IN ({ph})
+                    ORDER BY `DATE_SHIP` DESC, `ZAKNUM` DESC, `KONNUM` ASC
+                    """,
+                    tuple(batch),
+                )
+                rows.extend(cur.fetchall())
+        rows.sort(
+            key=lambda r: (
+                parse_db_date(r.get('DATE_SHIP')) or date.min,
+                clean_str(r.get('ZAKNUM')).lower(),
+                -int(r.get('KONNUM') or 0),
+            ),
+            reverse=True,
+        )
+        return rows
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def sync_order_dates(orders_dates_map):
+    """
+    Синхронизирует `DATE_SHIP` и `DATE_ZAY` в CCALC.ZP по данным из экрана «Заказы»:
+      - для строк БЕЗ присвоенного `ZP_NUM`: обновляет `DATE_SHIP` и `DATE_ZAY` при изменении;
+      - для строк С присвоенным `ZP_NUM`: не перезаписывает существующие даты,
+        но однократно заполняет `DATE_ZAY`, если оно ещё NULL (после миграции колонки).
+    orders_dates_map: {zaknum: {'date_ship': date|None, 'date_zay': date|None}}
+    """
+    if not orders_dates_map:
+        return 0
+    conn = None
+    try:
+        conn = connect_db(SRC_DB)
+        ensure_zp_tables(conn)
+        zaks = list(orders_dates_map.keys())
+        upd_unnumbered = []
+        backfill_zay_numbered = []
+        batch_size = 250
+        with conn.cursor(buffered=True) as cur:
+            for i in range(0, len(zaks), batch_size):
+                batch = zaks[i:i + batch_size]
+                ph = ", ".join(["%s"] * len(batch))
+                cur.execute(
+                    f"""
+                    SELECT DISTINCT
+                        `ZAKNUM`,
+                        CASE WHEN TRIM(COALESCE(`ZP_NUM`, '')) = '' THEN 0 ELSE 1 END AS has_zp,
+                        `DATE_SHIP`,
+                        `DATE_ZAY`
+                    FROM `{SRC_DB}`.`ZP`
+                    WHERE `ZAKNUM` IN ({ph})
+                    """,
+                    tuple(batch),
+                )
+                for zk_raw, has_zp, cur_ship_raw, cur_zay_raw in cur.fetchall():
+                    zk = clean_str(zk_raw)
+                    info = orders_dates_map.get(zk)
+                    if not info:
+                        continue
+                    new_ship = parse_db_date(info.get('date_ship'))
+                    new_zay = parse_db_date(info.get('date_zay'))
+                    cur_ship = parse_db_date(cur_ship_raw)
+                    cur_zay = parse_db_date(cur_zay_raw)
+
+                    if not has_zp:
+                        if cur_ship != new_ship or cur_zay != new_zay:
+                            upd_unnumbered.append((new_ship, new_zay, zk))
+                    else:
+                        if cur_zay is None and new_zay is not None:
+                            backfill_zay_numbered.append((new_zay, zk))
+
+            if upd_unnumbered:
+                cur.executemany(
+                    f"""
+                    UPDATE `{SRC_DB}`.`ZP`
+                    SET `DATE_SHIP` = %s, `DATE_ZAY` = %s
+                    WHERE `ZAKNUM` = %s AND TRIM(COALESCE(`ZP_NUM`, '')) = ''
+                    """,
+                    upd_unnumbered,
+                )
+            if backfill_zay_numbered:
+                cur.executemany(
+                    f"""
+                    UPDATE `{SRC_DB}`.`ZP`
+                    SET `DATE_ZAY` = %s
+                    WHERE `ZAKNUM` = %s AND `DATE_ZAY` IS NULL
+                    """,
+                    backfill_zay_numbered,
+                )
+            if upd_unnumbered or backfill_zay_numbered:
+                conn.commit()
+        return len(upd_unnumbered) + len(backfill_zay_numbered)
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def sync_unnumbered_ship_dates(date_ship_map):
+    """Обратная совместимость: обновляет DATE_SHIP для строк без ZP_NUM."""
+    if not date_ship_map:
+        return 0
+    return sync_order_dates({zk: {'date_ship': dt, 'date_zay': None} for zk, dt in date_ship_map.items()})
 
 
 def update_zp_manual_field(row_id, col_name, new_value):
