@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Модуль: screen_zp.py (v1.5-test)
-Тестовый экран «ЗП» (ZPFrame) для ERP управления производством ПВХ.
+Модуль 25: screen_zp.py (Версия 1.6 — интегрирован в ERP)
+Экран раздела «ЗП» (ZPFrame) для ERP управления производством ПВХ.
 Изменения v1.5:
   - Строка автосуммы «СУММА» вынесена в отдельный закреплённый внизу таблицы виджет
     `tree_totals` (всегда видна при вертикальной прокрутке, синхронизируется с основной
@@ -449,6 +449,7 @@ class ZPFrame(ttk.Frame):
         self._loaded_once = False
         self._pending_excel_orders = None
         self._syncing_x = False
+        self._read_only = False
 
         self._build_ui()
 
@@ -458,7 +459,7 @@ class ZPFrame(ttk.Frame):
         top1.pack(side=tk.TOP, fill=tk.X)
 
         if self.on_back_to_vybor:
-            ttk.Button(top1, text="← К Выбору заказов", command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 8))
+            ttk.Button(top1, text="← К Заказам", command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 8))
 
         ttk.Label(top1, text="Отгрузка с:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
         self.var_dfrom = tk.StringVar(value=format_date_obj(MIN_SHIP_DATE))
@@ -561,7 +562,7 @@ class ZPFrame(ttk.Frame):
 
         # 3. Нижние информационные панели упаковываем ДО таблицы
         self.lbl_status = ttk.Label(
-            self, text="Тестовый модуль ЗП (v1.5) готов к работе",
+            self, text="Модуль расчёта ЗП (v1.6) готов к работе",
             font=("Segoe UI", 9, "bold"), foreground="#1d4ed8", padding=(10, 3),
         )
         self.lbl_status.pack(side=tk.BOTTOM, fill=tk.X)
@@ -667,6 +668,9 @@ class ZPFrame(ttk.Frame):
                 self._totals_spacer.configure(width=w)
         except tk.TclError:
             pass
+
+    def set_readonly(self, read_only: bool):
+        self._read_only = bool(read_only)
 
     # ================== АКТИВАЦИЯ И ЗАГРУЗКА ==================
     def on_activate(self, selected_zaknums=None):
@@ -1185,6 +1189,8 @@ class ZPFrame(ttk.Frame):
 
     # ================== INLINE-ПРАВКА, ПКМ-ЭСКИЗ, ПРАВИЛА, ЭКСПОРТ ==================
     def _on_double_click(self, event):
+        if self._read_only:
+            return
         if self.tree.identify("region", event.x, event.y) != "cell":
             return
         iid = self.tree.identify_row(event.y)
@@ -1359,7 +1365,7 @@ class ZPFrame(ttk.Frame):
 
 if __name__ == "__main__":
     root = tk.Tk()
-    root.title("Тестовый модуль ЗП (CCALC.ZP)")
+    root.title("Расчёт ЗП (CCALC.ZP)")
     root.geometry("1520x820")
     app = ZPFrame(root)
     app.pack(fill=tk.BOTH, expand=True)

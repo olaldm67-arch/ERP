@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 4 (Точка входа): main_erp.py (Версия 8.0 — подключение модуля «Учет»)
+Модуль 4 (Точка входа): main_erp.py (Версия 8.1 — подключение раздела «ЗП» после «ЦЕХ»)
 Главное окно приложения с авторизацией пользователей, разграничением прав доступа
 (CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
 разделов с меню «Настройки» и информационным экраном «Заказы» (точечная коррекция
@@ -91,6 +91,9 @@ from screen_svodnaya import SvodnayaFrame
 
 step("12b. Importing screen_uchet")
 from screen_uchet import UchetFrame
+
+step("12c. Importing screen_zp")
+from screen_zp import ZPFrame
 
 step("13. All top-level imports succeeded")
 
@@ -406,6 +409,7 @@ class WindowProductionERP(tk.Tk):
         "Задания в цех",
         "ЧПУ",
         "ЦЕХ",
+        "ЗП",
         "О программе"
     ]
 
@@ -420,6 +424,7 @@ class WindowProductionERP(tk.Tk):
         "Задания в цех",
         "ЧПУ",
         "ЦЕХ",
+        "ЗП",
         "О программе",
     }
 
@@ -833,6 +838,8 @@ class WindowProductionERP(tk.Tk):
             )
         elif section_name == "ЦЕХ":
             self.workshop_screen.ensure_loaded()
+        elif section_name == "ЗП":
+            self.zp_screen.on_activate(selected_zaknums=self.selected_zaknums_for_cut)
         elif section_name == "ЧПУ":
             sel_rnum = open_saved_raskroi_num if open_saved_raskroi_num is not None else self._get_selected_raskroi_num()
             self.cnc_screen.load_saved_raskrois_list(select_raskroi_num=sel_rnum)
@@ -1075,6 +1082,12 @@ class WindowProductionERP(tk.Tk):
             on_back_to_vybor=lambda: self.switch_screen("Заказы")
         )
 
+        step("22f2. Init ZPFrame")
+        self.zp_screen = ZPFrame(
+            self.container,
+            on_back_to_vybor=lambda: self.switch_screen("Заказы")
+        )
+
         step("22g. Init AboutFrame")
         self.about_screen = AboutFrame(
             self.container,
@@ -1090,6 +1103,7 @@ class WindowProductionERP(tk.Tk):
             "Задания в цех": self.shop_tasks_screen,
             "ЧПУ": self.cnc_screen,
             "ЦЕХ": self.workshop_screen,
+            "ЗП": self.zp_screen,
             "О программе": self.about_screen,
         }
 

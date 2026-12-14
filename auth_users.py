@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 20: auth_users.py (Версия 6.9 — раздел «Учет»)
+Модуль 20: auth_users.py (Версия 7.0 — раздел «ЗП» после «ЦЕХ», актуализация прав и миграция ERP_USERS)
 Разграничение прав пользователей ERP:
   - Таблица MySQL CCALC.ERP_USERS (7 базовых ролей из 'роли.xlsx', пароль по умолчанию пустой)
   - Хеширование паролей (SHA-256 с солью; пустой пароль хранится как '')
@@ -29,45 +29,46 @@ ALL_SECTIONS = [
     "Задания в цех",
     "ЧПУ",
     "ЦЕХ",
+    "ЗП",
     "О программе",
 ]
 
 # Начальные 7 пользователей из файла 'роли.xlsx' (пароль по умолчанию пустой "")
 DEFAULT_USERS: list[tuple[str, bool, bool, dict[str, bool]]] = [
     ("Админ", True, False, {
-        "Выбор": True, "Добавление данных": True, "Сводная": True, "Наличие из 1С": True,
-        "Выгрузка в 1С": True, "Раскрой": True, "Раскрой стекла": True, "Задания в цех": True,
-        "ЧПУ": True, "ЦЕХ": True, "О программе": True,
+        "Заказы": True, "Добавление данных": True, "Сводная": True, "Учет": True,
+        "Раскрой": True, "Раскрой стекла": True, "Задания в цех": True,
+        "ЧПУ": True, "ЦЕХ": True, "ЗП": True, "О программе": True,
     }),
     ("Подготовка производства", False, False, {
-        "Выбор": True, "Добавление данных": True, "Сводная": True, "Наличие из 1С": False,
-        "Выгрузка в 1С": False, "Раскрой": True, "Раскрой стекла": True, "Задания в цех": True,
-        "ЧПУ": True, "ЦЕХ": True, "О программе": False,
+        "Заказы": True, "Добавление данных": True, "Сводная": True, "Учет": False,
+        "Раскрой": True, "Раскрой стекла": True, "Задания в цех": True,
+        "ЧПУ": True, "ЦЕХ": True, "ЗП": False, "О программе": False,
     }),
     ("Учет", False, False, {
-        "Выбор": True, "Добавление данных": False, "Сводная": True, "Наличие из 1С": True,
-        "Выгрузка в 1С": True, "Раскрой": True, "Раскрой стекла": False, "Задания в цех": False,
-        "ЧПУ": False, "ЦЕХ": False, "О программе": False,
+        "Заказы": True, "Добавление данных": False, "Сводная": True, "Учет": True,
+        "Раскрой": True, "Раскрой стекла": False, "Задания в цех": False,
+        "ЧПУ": False, "ЦЕХ": False, "ЗП": True, "О программе": False,
     }),
     ("Логистика", False, False, {
-        "Выбор": True, "Добавление данных": False, "Сводная": True, "Наличие из 1С": True,
-        "Выгрузка в 1С": True, "Раскрой": True, "Раскрой стекла": True, "Задания в цех": True,
-        "ЧПУ": False, "ЦЕХ": True, "О программе": False,
+        "Заказы": True, "Добавление данных": False, "Сводная": True, "Учет": True,
+        "Раскрой": True, "Раскрой стекла": True, "Задания в цех": True,
+        "ЧПУ": False, "ЦЕХ": True, "ЗП": False, "О программе": False,
     }),
     ("Отгрузка", False, True, {
-        "Выбор": False, "Добавление данных": False, "Сводная": False, "Наличие из 1С": False,
-        "Выгрузка в 1С": False, "Раскрой": False, "Раскрой стекла": False, "Задания в цех": False,
-        "ЧПУ": False, "ЦЕХ": True, "О программе": False,
+        "Заказы": False, "Добавление данных": False, "Сводная": False, "Учет": False,
+        "Раскрой": False, "Раскрой стекла": False, "Задания в цех": False,
+        "ЧПУ": False, "ЦЕХ": True, "ЗП": False, "О программе": False,
     }),
     ("Начальник Производства", False, False, {
-        "Выбор": True, "Добавление данных": True, "Сводная": True, "Наличие из 1С": True,
-        "Выгрузка в 1С": True, "Раскрой": True, "Раскрой стекла": True, "Задания в цех": True,
-        "ЧПУ": True, "ЦЕХ": True, "О программе": False,
+        "Заказы": True, "Добавление данных": True, "Сводная": True, "Учет": True,
+        "Раскрой": True, "Раскрой стекла": True, "Задания в цех": True,
+        "ЧПУ": True, "ЦЕХ": True, "ЗП": True, "О программе": False,
     }),
     ("Руководство", False, True, {
-        "Выбор": True, "Добавление данных": False, "Сводная": True, "Наличие из 1С": True,
-        "Выгрузка в 1С": True, "Раскрой": True, "Раскрой стекла": True, "Задания в цех": True,
-        "ЧПУ": True, "ЦЕХ": True, "О программе": True,
+        "Заказы": True, "Добавление данных": False, "Сводная": True, "Учет": True,
+        "Раскрой": True, "Раскрой стекла": True, "Задания в цех": True,
+        "ЧПУ": True, "ЦЕХ": True, "ЗП": True, "О программе": True,
     }),
 ]
 
@@ -163,6 +164,37 @@ def ensure_users_table() -> None:
                 """,
                 rows,
             )
+        else:
+            # Актуализация прав у существующих пользователей при добавлении новых разделов («Учет», «ЗП»):
+            # переносим устаревшие ключи («Выбор», «Наличие из 1С», «Выгрузка в 1С») и однократно
+            # проставляем «ЗП» для базовых ролей, не затирая ручные настройки Администратора.
+            default_zp_by_role = {
+                uname.lower(): bool(perms.get("ЗП", False))
+                for uname, _adm, _ro, perms in DEFAULT_USERS
+            }
+            cur.execute(f"SELECT `id`, `username`, `is_admin`, `permissions_json` FROM `{SRC_DB}`.`ERP_USERS`")
+            for uid, uname_raw, is_adm_raw, raw_json in cur.fetchall():
+                is_adm = bool(is_adm_raw)
+                try:
+                    raw_dict = json.loads(raw_json or "{}")
+                    if not isinstance(raw_dict, dict):
+                        raw_dict = {}
+                except Exception:
+                    raw_dict = {}
+
+                has_legacy = any(k in raw_dict for k in ("Выбор", "Наличие из 1С", "Выгрузка в 1С"))
+                missing_zp = ("ЗП" not in raw_dict)
+                if not has_legacy and not missing_zp:
+                    continue
+
+                norm_perms = _parse_permissions_json(raw_json, is_adm)
+                if missing_zp:
+                    norm_perms["ЗП"] = True if is_adm else default_zp_by_role.get(clean_str(uname_raw).lower(), False)
+
+                cur.execute(
+                    f"UPDATE `{SRC_DB}`.`ERP_USERS` SET `permissions_json` = %s WHERE `id` = %s",
+                    (json.dumps(norm_perms, ensure_ascii=False), int(uid)),
+                )
         conn.commit()
     finally:
         cur.close()
@@ -178,7 +210,19 @@ def _parse_permissions_json(raw_json: str, is_admin: bool) -> dict[str, bool]:
             data = {}
     except Exception:
         data = {}
-    return {s: bool(data.get(s, False)) for s in ALL_SECTIONS}
+    res: dict[str, bool] = {}
+    for s in ALL_SECTIONS:
+        if s == "Заказы":
+            res[s] = bool(data.get("Заказы", False) or data.get("Выбор", False))
+        elif s == "Учет":
+            res[s] = bool(
+                data.get("Учет", False)
+                or data.get("Наличие из 1С", False)
+                or data.get("Выгрузка в 1С", False)
+            )
+        else:
+            res[s] = bool(data.get(s, False))
+    return res
 
 
 def load_users(only_active: bool = False) -> list[UserAccount]:
@@ -373,6 +417,10 @@ _MUTATING_BUTTON_KEYWORDS = (
     "импорт",
     "запустить",
     "синхрониз",
+    "присвоить",
+    "снять зп",
+    "пересчитать",
+    "сбросить к умолчаниям",
 )
 
 _SAFE_BUTTON_KEYWORDS = (
@@ -400,6 +448,11 @@ def apply_readonly_mode(container: tk.Misc, read_only: bool) -> None:
     Рекурсивно отключает кнопки записи/модификации данных внутри экрана при read_only=True
     и восстанавливает их исходное состояние при read_only=False (например, при смене пользователя).
     """
+    if hasattr(container, "set_readonly") and callable(getattr(container, "set_readonly")):
+        try:
+            container.set_readonly(bool(read_only))
+        except Exception:
+            pass
     for child in container.winfo_children():
         if isinstance(child, (tk.Button, ttk.Button)):
             try:
@@ -728,7 +781,7 @@ class UsersAdminDialog(tk.Toplevel):
         self.v_read_only.set(False)
         self.v_is_active.set(True)
         self._set_all_perms(False)
-        self.perm_vars["Выбор"].set(True)
+        self.perm_vars["Заказы"].set(True)
         self._on_admin_toggled()
         self.ent_uname.focus_set()
 
