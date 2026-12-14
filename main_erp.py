@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 4 (Точка входа): main_erp.py (Версия 8.1 — подключение раздела «ЗП» после «ЦЕХ»)
+Модуль 4 (Точка входа): main_erp.py (Версия 8.2 — передача роли пользователя в «ЦЕХ»)
 Главное окно приложения с авторизацией пользователей, разграничением прав доступа
 (CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
 разделов с меню «Настройки» и информационным экраном «Заказы» (точечная коррекция
@@ -715,6 +715,9 @@ class WindowProductionERP(tk.Tk):
             if can_add:
                 self.btn_add_data.pack(side=tk.RIGHT, padx=4)
                 self.btn_add_data.configure(state=tk.DISABLED if ro else tk.NORMAL)
+
+        if hasattr(self, "workshop_screen") and hasattr(self.workshop_screen, "set_user"):
+            self.workshop_screen.set_user(user)
 
         for sec_name, screen in self.screens.items():
             if sec_name != "Заказы":

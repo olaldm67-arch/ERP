@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-Модуль: screen_workshop.py
+Модуль 11: screen_workshop.py (Версия 1.2)
 Экран «ЦЕХ» — анализ таблиц WORKER_TIME и DETAL_TIME в БД `workshop`.
-Во вкладке «Заказы» отображаются все заказы из `CCALC`.`LIST1`, имеющие изделия
-в `workshop`.`CCALC` (включая те, по которым ещё не было фиксаций на рабочих местах),
-а после рабочих мест добавлены столбцы из `CCALC`.`LIST11`:
-  - «Дата отгрузки» <- `CCALC`.`LIST11`.`Дата отгрузки` (двойной клик — фильтр)
-  - «МАШИНА»        <- `CCALC`.`LIST11`.`Отливы` (двойной клик — фильтр)
-  - ПКМ по строке заказа — просмотр плитки квадратных эскизов конструкций заказа
-    (OrderConstructionsPopup, аналогично окну «Выбор»).
+Изменения v1.2:
+  - Просмотр конструкции по ПКМ на вкладках «Заказы» и «Детали» сделан как в разделе «ЗП»:
+    открывается большой векторный эскиз конструкции (ConstructionCanvas, compact=False)
+    с переключением между конструкциями заказа.
+  - Кнопка обновления переименована в «📥 Обновить даты отгрузки» и обновляет
+    только даты отгрузки и номера машин из 2010.mdb [Лист1] в CCALC.LIST11 / LIST1.
+  - Для пользователя «Отгрузка» кнопка «Экспорт в CSV» скрывается.
 """
 
 import re
@@ -23,23 +23,28 @@ from pymysql.err import MySQLError
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+import config_db
 from config_db import (
-    DB_HOST,
-    DB_USER,
-    DB_PASSWORD,
-    DB_CHARSET,
     SRC_DB,
     DST_DB,
+    connect_db,
     parse_db_date,
     format_date_obj,
     clean_str,
 )
-from migration_engine import force_update_ship_date_and_zayavka
-from construction_preview import OrderConstructionsPopup
+from construction_preview import (
+    ConstructionCanvas,
+    OrderConstructionsPopup,
+    fetch_order_constructions_geometry,
+)
+try:
+    from sync_bus import bump_sync_state
+except Exception:
+    bump_sync_state = None
 
 DB_NAME = DST_DB
 
-# Временная кнопка «Обновить из ACCESS» (поставьте False для отключения)
+# Кнопка «Обновить даты отгрузки» из 2010.mdb (поставьте False для отключения)
 ENABLE_TEMP_ACCESS_BTN = True
 
 ALLOWED_WORKPLACE_IPS = (201, 202, 203, 204, 205, 206)
@@ -65,11 +70,11 @@ if not any(
 
 def connect_workshop_db():
     return pymysql.connect(
-        host=DB_HOST,
-        user=DB_USER,
-        password=DB_PASSWORD,
-        database=DB_NAME,
-        charset=DB_CHARSET,
+        host=config_db.DB_HOST,
+        user=config_db.DB_USER,
+        password=config_db.DB_PASSWORD,
+        database=config_db.DST_DB,
+        charset=config_db.DB_CHARSET,
         autocommit=False,
         connect_timeout=5,
         read_timeout=15,
@@ -569,6 +574,7 @@ class WorkshopFrame(ttk.Frame):
         self._initialized_once = False
         self._last_list11_warn = ""
         self._order_preview_popup = None
+        self._current_user = None
 
         self.taxel_date_to = date.today()
         self.taxel_date_from = self.taxel_date_to - timedelta(days=TAXEL_DAYS_DEFAULT - 1)
@@ -593,7 +599,7 @@ class WorkshopFrame(ttk.Frame):
         top.pack(fill=tk.X, padx=10, pady=5)
 
         if self.on_back_to_vybor:
-            tk.Button(top, text="← К Выбору заказов", font=("Arial", 11),
+            tk.Button(top, text="← К Заказам", font=("Arial", 11),
                       command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 8))
 
         tk.Button(top, text="◀ Назад", font=("Arial", 11),
@@ -627,13 +633,16 @@ class WorkshopFrame(ttk.Frame):
 
         if ENABLE_TEMP_ACCESS_BTN:
             self.btn_refresh_access = tk.Button(
-                top, text="📥 Обновить из ACCESS", font=("Arial", 11),
+                top, text="📥 Обновить даты отгрузки", font=("Arial", 11),
                 command=self._on_refresh_from_access,
             )
             self.btn_refresh_access.pack(side=tk.LEFT, padx=4)
 
-        tk.Button(top, text="Экспорт в CSV", font=("Arial", 11),
-                  command=self.export_current_tab).pack(side=tk.LEFT, padx=4)
+        self.btn_export_csv = tk.Button(
+            top, text="Экспорт в CSV", font=("Arial", 11),
+            command=self.export_current_tab,
+        )
+        self.btn_export_csv.pack(side=tk.LEFT, padx=4)
 
         self.status = tk.Label(top, text="", font=("Arial", 11), fg="blue")
         self.status.pack(side=tk.RIGHT, padx=10)
@@ -673,6 +682,7 @@ class WorkshopFrame(ttk.Frame):
             row_height=28,
             header_height=48,
             on_cell_double_click=self.on_detals_double_click,
+            on_cell_right_click=self.on_orders_right_click,
         )
         self.grid_detals.pack(fill=tk.BOTH, expand=True)
 
@@ -708,7 +718,7 @@ class WorkshopFrame(ttk.Frame):
 
         tk.Label(
             search_frame,
-            text="Клик по заголовку — сортировка | 2×клик: Заказ / Дата отгрузки / МАШИНА — фильтр | ПКМ — эскизы заказа",
+            text="Клик по заголовку — сортировка | 2×клик: Заказ / Дата отгрузки / МАШИНА — фильтр | ПКМ — большой чертёж конструкции",
             font=("Arial", 10),
             fg="gray",
         ).pack(side=tk.RIGHT, padx=10)
@@ -771,8 +781,31 @@ class WorkshopFrame(ttk.Frame):
 
         self.grid_check = GridTable(self.tab_check, row_height=28, header_height=48)
         self.grid_check.pack(fill=tk.BOTH, expand=True)
+        self.apply_user_role()
+
+    def set_user(self, user):
+        """Устанавливает текущего пользователя ERP и обновляет видимость элементов под его роль."""
+        self._current_user = user
+        self.apply_user_role(user)
+
+    def _is_otgruzka_user(self, user=None) -> bool:
+        u = user if user is not None else self._current_user
+        if u is None:
+            u = getattr(self.root, "current_user", None)
+        uname = clean_str(getattr(u, "username", u)).lower()
+        return uname == "отгрузка"
+
+    def apply_user_role(self, user=None):
+        """Для пользователя «Отгрузка» скрывает кнопку «Экспорт в CSV»."""
+        if not hasattr(self, "btn_export_csv"):
+            return
+        if self._is_otgruzka_user(user):
+            self.btn_export_csv.pack_forget()
+        elif not self.btn_export_csv.winfo_ismapped():
+            self.btn_export_csv.pack(side=tk.LEFT, padx=4, before=self.status)
 
     def ensure_loaded(self):
+        self.apply_user_role()
         if not self._initialized_once:
             self._initialized_once = True
             self.refresh_all()
@@ -786,23 +819,194 @@ class WorkshopFrame(ttk.Frame):
             padding=[18, 9],
         )
 
+    @staticmethod
+    def _sync_ship_and_machine_from_2010_only():
+        """
+        Читает 2010.mdb [Лист1] (ReadOnly) и обновляет ТОЛЬКО даты отгрузки и номера машин
+        в CCALC.LIST11 (а также даты отгрузки в CCALC.LIST1).
+        Не обращается к СПИСАНИЕ 2007.mdb и не изменяет заявки, статусы или остальные поля.
+        """
+        import pyodbc
+
+        mdb_2010 = Path(config_db.ACCESS_DIR) / "2010.mdb"
+        if not mdb_2010.exists():
+            raise FileNotFoundError(f"Файл 2010.mdb не найден: {mdb_2010}")
+
+        acc_conn = None
+        last_err = None
+        for drv in (
+            r"DRIVER={Microsoft Access Driver (*.mdb, *.accdb)};",
+            r"DRIVER={Microsoft Access Driver (*.mdb)};",
+        ):
+            try:
+                acc_conn = pyodbc.connect(f"{drv}DBQ={mdb_2010};ReadOnly=1;", autocommit=True)
+                break
+            except Exception as exc:
+                last_err = exc
+        if acc_conn is None:
+            raise RuntimeError(f"Не удалось открыть {mdb_2010} через ODBC Access: {last_err}")
+
+        records = {}  # zaknum -> [ship_date_obj_or_None, machine_str]
+        try:
+            ac = acc_conn.cursor()
+            ac.execute("SELECT TOP 1 * FROM [Лист1]")
+            cols = [c[0] for c in ac.description]
+            c_zak = _resolve_exact_column(cols, ("Заказчи", "Заказчик", "ZAKNUM"))
+            c_ship = _resolve_exact_column(cols, ("Дата отгрузки", "Отгрузка"))
+            c_car = _resolve_exact_column(cols, ("Отливы", "Машина", "Номер машины"))
+            if not c_zak:
+                raise RuntimeError("В 2010.mdb [Лист1] не найден столбец номера заказа (Заказчи / ZAKNUM).")
+            if not c_ship and not c_car:
+                raise RuntimeError("В 2010.mdb [Лист1] не найдены столбцы «Дата отгрузки» и «Отливы».")
+
+            sel = [
+                f"[{c_zak}]",
+                f"[{c_ship}]" if c_ship else "NULL",
+                f"[{c_car}]" if c_car else "NULL",
+            ]
+            ac.execute(f"SELECT {', '.join(sel)} FROM [Лист1] WHERE [{c_zak}] IS NOT NULL")
+            for zk_raw, sh_raw, cr_raw in ac.fetchall():
+                zk = clean_str(zk_raw)
+                if not zk:
+                    continue
+                sh_dt = parse_db_date(sh_raw)
+                car_s = _format_machine_value(cr_raw)
+                prev = records.get(zk)
+                if prev is None:
+                    records[zk] = [sh_dt, car_s]
+                else:
+                    if sh_dt is not None and (prev[0] is None or sh_dt > prev[0]):
+                        prev[0] = sh_dt
+                    if car_s and (not prev[1] or prev[1] == "0"):
+                        prev[1] = car_s
+            ac.close()
+        finally:
+            try:
+                acc_conn.close()
+            except Exception:
+                pass
+
+        src_db = config_db.SRC_DB
+        conn = connect_db(src_db)
+        try:
+            upd_11 = 0
+            ins_11 = 0
+            upd_1 = 0
+            with conn.cursor(buffered=True) as cur:
+                # 1. Обновляем только Дата отгрузки и Отливы (машина) в CCALC.LIST11
+                cur.execute(f"SHOW COLUMNS FROM `{src_db}`.`LIST11`")
+                l11_cols = [r[0] for r in cur.fetchall()]
+                k11 = _resolve_exact_column(l11_cols, ("Заказчи", "Заказчик", "ZAKNUM"))
+                s11 = _resolve_exact_column(l11_cols, ("Дата отгрузки",))
+                m11 = _resolve_exact_column(l11_cols, ("Отливы", "Машина"))
+
+                if k11 and (s11 or m11):
+                    cur.execute(
+                        f"SELECT DISTINCT TRIM(`{k11}`) FROM `{src_db}`.`LIST11` "
+                        f"WHERE `{k11}` IS NOT NULL AND TRIM(`{k11}`) <> ''"
+                    )
+                    existing_l11 = {clean_str(r[0]).upper() for r in cur.fetchall() if clean_str(r[0])}
+
+                    set_parts = []
+                    if s11:
+                        set_parts.append(f"`{s11}` = %s")
+                    if m11:
+                        set_parts.append(f"`{m11}` = %s")
+                    sql_upd_11 = f"UPDATE `{src_db}`.`LIST11` SET {', '.join(set_parts)} WHERE TRIM(`{k11}`) = %s"
+
+                    ins_cols = [f"`{k11}`"]
+                    if s11:
+                        ins_cols.append(f"`{s11}`")
+                    if m11:
+                        ins_cols.append(f"`{m11}`")
+                    sql_ins_11 = (
+                        f"INSERT INTO `{src_db}`.`LIST11` ({', '.join(ins_cols)}) "
+                        f"VALUES ({', '.join(['%s'] * len(ins_cols))})"
+                    )
+
+                    batch_upd = []
+                    batch_ins = []
+                    for zk, (sh_dt, car_s) in records.items():
+                        car_val = car_s if car_s else None
+                        if zk.upper() in existing_l11:
+                            row_u = []
+                            if s11:
+                                row_u.append(sh_dt)
+                            if m11:
+                                row_u.append(car_val)
+                            row_u.append(zk)
+                            batch_upd.append(tuple(row_u))
+                        elif sh_dt is not None or car_val is not None:
+                            row_i = [zk]
+                            if s11:
+                                row_i.append(sh_dt)
+                            if m11:
+                                row_i.append(car_val)
+                            batch_ins.append(tuple(row_i))
+
+                    for i in range(0, len(batch_upd), 300):
+                        cur.executemany(sql_upd_11, batch_upd[i:i + 300])
+                        upd_11 += len(batch_upd[i:i + 300])
+
+                    if batch_ins:
+                        try:
+                            for i in range(0, len(batch_ins), 300):
+                                cur.executemany(sql_ins_11, batch_ins[i:i + 300])
+                                ins_11 += len(batch_ins[i:i + 300])
+                        except Exception as ins_exc:
+                            workshop_logger.warning("Вставка новых строк в LIST11 пропущена: %s", ins_exc)
+
+                # 2. Обновляем только Дата отгрузки в CCALC.LIST1 (заявки и статусы не трогаем)
+                cur.execute(f"SHOW COLUMNS FROM `{src_db}`.`LIST1`")
+                l1_cols = [r[0] for r in cur.fetchall()]
+                k1 = _resolve_exact_column(l1_cols, ("Заказчи", "Заказчик", "ZAKNUM"))
+                s1 = _resolve_exact_column(l1_cols, ("Дата отгрузки",))
+                if k1 and s1:
+                    sql_upd_1 = f"UPDATE `{src_db}`.`LIST1` SET `{s1}` = %s WHERE TRIM(`{k1}`) = %s"
+                    batch_1 = [(sh_dt, zk) for zk, (sh_dt, _car) in records.items() if sh_dt is not None]
+                    for i in range(0, len(batch_1), 300):
+                        cur.executemany(sql_upd_1, batch_1[i:i + 300])
+                        upd_1 += cur.rowcount if cur.rowcount > 0 else 0
+
+            if bump_sync_state:
+                bump_sync_state(["LIST11", "ORDERS"], note="Обновлены даты отгрузки и машины из 2010.mdb", conn=conn)
+            conn.commit()
+            return {
+                "total_2010": len(records),
+                "list11_updated": upd_11,
+                "list11_inserted": ins_11,
+                "list1_updated": upd_1,
+            }
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def _on_refresh_from_access(self):
         if not messagebox.askyesno(
-            "Обновление из ACCESS",
-            "Полностью обновить в БД:\n"
-            "• «Дата отгрузки» из 2010.mdb (Лист1)\n"
-            "• «Заявка» из СПИСАНИЕ 2007.mdb (Лист1)?",
+            "Обновление дат отгрузки",
+            "Обновить из 2010.mdb [Лист1] только:\n"
+            "• «Дата отгрузки»\n"
+            "• Номер машины («Отливы»)?\n\n"
+            "(СПИСАНИЕ 2007.mdb, заявки и статусы не затрагиваются.)",
             parent=self.root,
         ):
             return
 
         self.btn_refresh_access.configure(state=tk.DISABLED, text="⏳ Обновление...")
-        self.status.config(text="Чтение 2010.mdb и СПИСАНИЕ 2007.mdb...", fg="blue")
+        self.status.config(text="Чтение дат отгрузки и машин из 2010.mdb [Лист1]...", fg="blue")
 
         def _worker():
             try:
-                stats = force_update_ship_date_and_zayavka()
-                self.root.after(0, lambda: self._on_refresh_from_access_done(stats, None))
+                stats = self._sync_ship_and_machine_from_2010_only()
+                self.root.after(0, lambda s=stats: self._on_refresh_from_access_done(s, None))
             except Exception as exc:
                 self.root.after(0, lambda e=exc: self._on_refresh_from_access_done(None, e))
 
@@ -812,18 +1016,19 @@ class WorkshopFrame(ttk.Frame):
         if not self.winfo_exists():
             return
         if hasattr(self, "btn_refresh_access"):
-            self.btn_refresh_access.configure(state=tk.NORMAL, text="📥 Обновить из ACCESS")
+            self.btn_refresh_access.configure(state=tk.NORMAL, text="📥 Обновить даты отгрузки")
         if error:
-            self.status.config(text="Ошибка обновления из ACCESS", fg="red")
-            messagebox.showerror("Ошибка обновления из ACCESS", str(error), parent=self.root)
+            self.status.config(text="Ошибка обновления дат отгрузки", fg="red")
+            messagebox.showerror("Ошибка обновления из 2010.mdb", str(error), parent=self.root)
             return
 
         self.refresh_all()
         messagebox.showinfo(
-            "Обновление из ACCESS завершено",
-            f"Обработано записей:\n"
-            f"• Дата отгрузки (2010.mdb): {stats['ship_date']}\n"
-            f"• Заявка (СПИСАНИЕ 2007.mdb): {stats['zayavka']}",
+            "Даты отгрузки обновлены",
+            f"Обновлены только даты отгрузки и машины из 2010.mdb [Лист1]:\n"
+            f"• Прочитано заказов из 2010.mdb: {stats['total_2010']:,}\n"
+            f"• Обновлено в LIST11: {stats['list11_updated']:,} (добавлено: {stats['list11_inserted']:,})\n"
+            f"• Изменено дат в LIST1: {stats['list1_updated']:,}",
             parent=self.root,
         )
 
@@ -1141,15 +1346,20 @@ class WorkshopFrame(ttk.Frame):
             self.refresh_orders()
 
     def on_orders_right_click(self, row_idx: int, col_idx: int, row_values):
-        """ПКМ по строке на вкладке «Заказы» — открывает плитку эскизов конструкций заказа."""
+        """ПКМ по строке на вкладках «Заказы» и «Детали» — открывает большой чертёж конструкции (как в ЗП)."""
         if not row_values:
             return
         zaknum = str(row_values[0] or "").strip()
         if not zaknum:
             return
+        konname = str(row_values[1] or "").strip() if len(row_values) > 1 else ""
         ship_idx = self._get_orders_col_idx("ship_date")
-        ship_str = str(row_values[ship_idx] or "").strip() if (ship_idx is not None and ship_idx < len(row_values)) else ""
-        self.open_order_constructions_preview(zaknum, ship_date_str=ship_str)
+        ship_str = (
+            str(row_values[ship_idx] or "").strip()
+            if (ship_idx is not None and ship_idx < len(row_values))
+            else ""
+        )
+        self.open_order_constructions_preview(zaknum, konname=konname, ship_date_str=ship_str)
 
     def _get_order_info_for_preview(self, zaknum: str, ship_date_str: str = "") -> dict:
         """Собирает шапку заказа для OrderConstructionsPopup (из кэша «Выбор» или из CCALC.BASE1)."""
@@ -1185,8 +1395,27 @@ class WorkshopFrame(ttk.Frame):
 
         return info
 
-    def open_order_constructions_preview(self, zaknum: str, ship_date_str: str = ""):
-        """Открывает всплывающее окно эскизов конструкций заказа (аналогично окну «Выбор»)."""
+    def _resolve_kon_id_from_workshop(self, zaknum: str, konname: str):
+        """Находит числовой KONID конструкции по её имени KONNAME в workshop.CCALC."""
+        kname = clean_str(konname)
+        if not kname:
+            return None
+        if self._ensure_connection(show_error=False):
+            try:
+                self.cursor.execute(
+                    "SELECT KONID FROM CCALC WHERE TRIM(ZAKNUM) = %s AND TRIM(KONNAME) = %s LIMIT 1",
+                    (zaknum, kname),
+                )
+                row = self.cursor.fetchone()
+                if row and row[0] is not None:
+                    return int(row[0])
+            except Exception:
+                self._safe_rollback()
+        m = re.search(r"\d+", kname)
+        return int(m.group(0)) if m else None
+
+    def open_order_constructions_preview(self, zaknum: str, konname: str = "", ship_date_str: str = ""):
+        """Открывает большой векторный эскиз конструкции ConstructionCanvas(compact=False), как в ЗП."""
         if self._order_preview_popup is not None:
             try:
                 if self._order_preview_popup.winfo_exists():
@@ -1196,7 +1425,102 @@ class WorkshopFrame(ttk.Frame):
             self._order_preview_popup = None
 
         order_info = self._get_order_info_for_preview(zaknum, ship_date_str=ship_date_str)
-        self._order_preview_popup = OrderConstructionsPopup(self.root, zaknum, order_info=order_info)
+        target_kon = self._resolve_kon_id_from_workshop(zaknum, konname)
+
+        try:
+            items = fetch_order_constructions_geometry(zaknum)
+        except Exception as exc:
+            messagebox.showerror(
+                "Ошибка БД",
+                f"Не удалось загрузить геометрию заказа {zaknum}:\n{exc}",
+                parent=self.root,
+            )
+            return
+
+        # Резерв: если заказ без оконной геометрии в BASE7 (например, только М/С, отливы, доборки)
+        if not items:
+            self._order_preview_popup = OrderConstructionsPopup(self.root, zaknum, order_info=order_info)
+            return
+
+        cur_idx = 0
+        if target_kon is not None:
+            for idx, it in enumerate(items):
+                if int(it.get("konid") or 0) == target_kon or int(it.get("konnum") or 0) == target_kon:
+                    cur_idx = idx
+                    break
+
+        dlg = tk.Toplevel(self.root)
+        dlg.geometry("780x780")
+        dlg.minsize(560, 560)
+        dlg.transient(self.root)
+        self._order_preview_popup = dlg
+
+        hdr = tk.Frame(dlg, bg="#0f172a", padx=10, pady=6)
+        hdr.pack(side=tk.TOP, fill=tk.X)
+
+        lbl_title = tk.Label(
+            hdr, text="", bg="#0f172a", fg="#f8fafc",
+            font=("Segoe UI", 10, "bold"), anchor="w",
+        )
+        lbl_title.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        tk.Button(
+            hdr, text="✕ Закрыть", command=dlg.destroy,
+            bg="#334155", fg="#f8fafc", activebackground="#475569", activeforeground="#ffffff",
+            font=("Segoe UI", 8, "bold"), relief=tk.FLAT, padx=10, pady=2, cursor="hand2",
+        ).pack(side=tk.RIGHT)
+
+        adress_txt = clean_str(order_info.get("adress"))
+        if adress_txt:
+            addr_bar = tk.Frame(dlg, bg="#1e293b", padx=10, pady=4)
+            addr_bar.pack(side=tk.TOP, fill=tk.X)
+            tk.Label(
+                addr_bar,
+                text=f"📍 Адрес объекта: {adress_txt}",
+                bg="#1e293b", fg="#e2e8f0", font=("Segoe UI", 9), anchor="w",
+            ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        state = {"idx": cur_idx}
+        lbl_nav = None
+        if len(items) > 1:
+            nav = tk.Frame(dlg, bg="#e2e8f0", padx=8, pady=4)
+            nav.pack(side=tk.TOP, fill=tk.X)
+            btn_prev = tk.Button(nav, text="◀ Пред.", font=("Segoe UI", 9, "bold"))
+            btn_prev.pack(side=tk.LEFT)
+            lbl_nav = tk.Label(nav, text="", bg="#e2e8f0", fg="#0f172a", font=("Segoe UI", 9, "bold"))
+            lbl_nav.pack(side=tk.LEFT, padx=12)
+            btn_next = tk.Button(nav, text="След. ▶", font=("Segoe UI", 9, "bold"))
+            btn_next.pack(side=tk.LEFT)
+
+        cv = ConstructionCanvas(dlg, compact=False)
+        cv.pack(fill=tk.BOTH, expand=True)
+
+        def _render_idx(new_idx: int):
+            state["idx"] = new_idx % len(items)
+            c_data = items[state["idx"]]
+            knum = c_data.get("konnum", "")
+            kolvo = int(c_data.get("kolvo_kon") or 1)
+            parts_hdr = [f"Заказ: {zaknum}", f"Конструкция К{knum} ({kolvo} шт.)"]
+            if order_info.get("seriya"):
+                parts_hdr.append(str(order_info["seriya"]))
+            if order_info.get("color"):
+                parts_hdr.append(str(order_info["color"]))
+            if order_info.get("date_ship"):
+                parts_hdr.append(f"Отгр: {order_info['date_ship']}")
+            lbl_title.configure(text="   •   ".join(parts_hdr))
+            dlg.title(f"Чертёж конструкции — {zaknum} К{knum}")
+            if lbl_nav is not None:
+                lbl_nav.configure(text=f"К{knum}  ({state['idx'] + 1} из {len(items)})")
+            cv.set_data(c_data)
+
+        if len(items) > 1:
+            btn_prev.configure(command=lambda: _render_idx(state["idx"] - 1))
+            btn_next.configure(command=lambda: _render_idx(state["idx"] + 1))
+            dlg.bind("<Left>", lambda _e: _render_idx(state["idx"] - 1))
+            dlg.bind("<Right>", lambda _e: _render_idx(state["idx"] + 1))
+
+        _render_idx(cur_idx)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
 
     @staticmethod
     def _natural_key(text: str):
@@ -1412,6 +1736,8 @@ class WorkshopFrame(ttk.Frame):
         self.refresh_orders()
 
     def export_current_tab(self):
+        if self._is_otgruzka_user():
+            return
         current = self.notebook.index(self.notebook.select())
         tab_map = {
             0: ("workers", self.grid_workers),
