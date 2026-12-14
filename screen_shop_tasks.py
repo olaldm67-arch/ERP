@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 13: screen_shop_tasks.py (Версия 6.6)
+Модуль 13: screen_shop_tasks.py (Версия 6.8 — выбор формата «Этикетки раскрой»: Термо 100×35 / Бумага A4)
 Экран раздела «Задания в цех» (ShopTasksFrame).
 Подключены 4 печатные формы в едином левом реестре:
-  1. Этикетки раскрой       — термоэтикетки ПВХ (nakl_raskroy.py, вектор, GDI 100×35)
+  1. Этикетки раскрой       — термоэтикетки 100×35 (по умолчанию) или бумага A4 (205×36, 8/лист, принтер ПК по умолчанию)
   2. Дистанция (Список)     — книжная A4 (SHPROSS -> Ш, солар->S, энерго->i, L/H Bold, Арфа, сортировка)
   3. Наклейки на СП (12/А4) — 1 столбец × 12 шт/А4 (23.5 мм, Заказ и L/H +30%, сортировка)
   4. Раскрой стекла (А4)    — карты раскроя на A4 + кнопка «📤 На стол ЧПУ» (Optima/Bottero HEX)
@@ -56,14 +56,22 @@ class ShopTasksFrame(ttk.Frame):
         self.is_raskroi_source = False
 
         self._printers_list = nr.list_printers()
+        self._system_default_printer = nr.get_default_printer()
+        if self._system_default_printer and self._system_default_printer not in self._printers_list:
+            self._printers_list = [self._system_default_printer] + self._printers_list
+
         self._thermo_printer = next(
             (p for p in self._printers_list if nr.DEFAULT_PRINTER.lower() in p.lower()),
             self._printers_list[0] if self._printers_list else "",
         )
-        self._a4_printer = next(
-            (p for p in self._printers_list if nr.DEFAULT_PRINTER.lower() not in p.lower() and "hprt" not in p.lower()),
-            self._printers_list[0] if self._printers_list else "",
-        )
+        # Для формата A4 по умолчанию используется принтер по умолчанию компьютера
+        if self._system_default_printer:
+            self._a4_printer = self._system_default_printer
+        else:
+            self._a4_printer = next(
+                (p for p in self._printers_list if nr.DEFAULT_PRINTER.lower() not in p.lower() and "hprt" not in p.lower()),
+                self._printers_list[0] if self._printers_list else "",
+            )
 
         self.pdf_doc = None
         self.pdf_path = None
@@ -96,7 +104,7 @@ class ShopTasksFrame(ttk.Frame):
         src_bar.pack(side=tk.TOP, fill=tk.X)
 
         if self.on_back_to_vybor:
-            ttk.Button(src_bar, text="← К Выбору заказов", command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 8))
+            ttk.Button(src_bar, text="← К Заказам", command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 8))
 
         ttk.Label(src_bar, text="Раскрой №:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
         self.var_raskroi = tk.StringVar(value="")
@@ -278,6 +286,30 @@ class ShopTasksFrame(ttk.Frame):
         self._bind_tooltip(self.btn_print_fwd, "Печать всех страниц в прямом порядке")
         self._bind_tooltip(self.btn_save_pdf, "Сохранить печатную форму в файл PDF")
 
+        # --- Контекстная полоса опций для формы 1 («Этикетки раскрой»: Термо 100×35 / Бумага A4) ---
+        self.pvh_labels_bar = ttk.Frame(self.right_frame, padding=(6, 4))
+        ttk.Label(self.pvh_labels_bar, text="Формат этикеток:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+        self.var_label_format = tk.StringVar(value="THERMO")
+        ttk.Radiobutton(
+            self.pvh_labels_bar,
+            text="Термопринтер (100×35 мм)",
+            variable=self.var_label_format,
+            value="THERMO",
+            command=self._on_label_format_changed,
+        ).pack(side=tk.LEFT, padx=4)
+        ttk.Radiobutton(
+            self.pvh_labels_bar,
+            text="Бумага A4 (205×36 мм, 8 шт/лист)",
+            variable=self.var_label_format,
+            value="A4",
+            command=self._on_label_format_changed,
+        ).pack(side=tk.LEFT, padx=6)
+
+        self.lbl_pvh_fmt_hint = ttk.Label(
+            self.pvh_labels_bar, text="", font=("Segoe UI", 8, "italic"), foreground="#475569"
+        )
+        self.lbl_pvh_fmt_hint.pack(side=tk.RIGHT, padx=4)
+
         # --- Контекстная полоса опций для формы 2 («Дистанция») ---
         self.sp_dist_bar = ttk.Frame(self.right_frame, padding=(6, 4))
         ttk.Label(self.sp_dist_bar, text="Сортировка:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 4))
@@ -366,21 +398,52 @@ class ShopTasksFrame(ttk.Frame):
         widget.bind("<Enter>", lambda e: tip.show_at(text, e.x_root, e.y_root))
         widget.bind("<Leave>", lambda _e: tip.hide())
 
+    def _is_a4_active(self) -> bool:
+        if self.active_form_id in A4_FORMS:
+            return True
+        return self.active_form_id == "labels_raskroy" and self.var_label_format.get() == "A4"
+
+    def _on_label_format_changed(self):
+        # При выборе A4 всегда подставляем принтер по умолчанию компьютера (если пользователь не сменил его позже вручную)
+        if self.var_label_format.get() == "A4":
+            sys_def = nr.get_default_printer()
+            if sys_def:
+                self._system_default_printer = sys_def
+                if sys_def not in self._printers_list:
+                    self._printers_list = [sys_def] + self._printers_list
+                    self.cmb_printer.configure(values=self._printers_list)
+                self._a4_printer = sys_def
+        self._sync_toolbar_for_form()
+        self.rebuild_preview(reset_page=True)
+
     def _on_printer_changed(self, _event=None):
         chosen = self.printer_var.get().strip()
-        if self.active_form_id in A4_FORMS:
+        if self._is_a4_active():
             self._a4_printer = chosen
         else:
             self._thermo_printer = chosen
 
     def _sync_toolbar_for_form(self):
+        self.pvh_labels_bar.pack_forget()
         self.sp_dist_bar.pack_forget()
         self.sp_labels_bar.pack_forget()
         self.sp_cut_bar.pack_forget()
 
-        is_a4 = self.active_form_id in A4_FORMS
-        if is_a4:
+        is_pvh_labels = (self.active_form_id == "labels_raskroy")
+        is_a4 = self._is_a4_active()
+
+        if is_pvh_labels:
+            self.pvh_order_frame.pack(side=tk.LEFT)
+            self.pvh_labels_bar.pack(side=tk.TOP, fill=tk.X, before=self.preview_wrap)
+            if is_a4:
+                def_lbl = self._a4_printer or "принтер по умолчанию ПК"
+                self.lbl_pvh_fmt_hint.configure(text=f"Печать A4 → {def_lbl}")
+            else:
+                self.lbl_pvh_fmt_hint.configure(text=f"Термопечать 100×35 → {self._thermo_printer or nr.DEFAULT_PRINTER}")
+        else:
             self.pvh_order_frame.pack_forget()
+
+        if is_a4:
             self.btn_layout.configure(state=tk.DISABLED)
             self.btn_print_fwd.configure(
                 text="🖨 Печать A4", bg="#2563eb", fg="#ffffff",
@@ -401,7 +464,6 @@ class ShopTasksFrame(ttk.Frame):
                 self._refresh_cut_materials_combo()
                 self.sp_cut_bar.pack(side=tk.TOP, fill=tk.X, before=self.preview_wrap)
         else:
-            self.pvh_order_frame.pack(side=tk.LEFT)
             self.btn_layout.configure(state=tk.NORMAL)
             self.btn_print_rev.configure(
                 text="🖨 Печать (обр.)", bg="#2563eb", fg="#ffffff",
@@ -692,25 +754,33 @@ class ShopTasksFrame(ttk.Frame):
                 'MATCOLOR': '#Белый (в массе)', 'LENGTH': 1378, 'ANGLE_L': 45, 'ANGLE_R': 45,
                 'FRN_NAME': 'Поворотно-откидной запор Roto NT', 'FRN_TYPENAME': 'ПО',
                 'FRN_NAPRNAME': 'Пр', 'SEAL_COLOR': 'Черный (EPDM)', 'STAP_NAME': '* Штапик 40мм ГРАЦИО',
-                'PRIMPROIZV': 'Демо-образец для настройки макета'
+                'PRIMPROIZV': 'Демо-образец для настройки макета', 'SHIP_CAR': '15.12 М:3'
             }]
             g_cache = {('DEMO-123', 1): nr._get_demo_geometry()}
 
         keep_raskroi_order = self.is_raskroi_source and (self.var_order_mode.get() == "RASKROI")
+        label_fmt = self.var_label_format.get()
         safe_tag = re.sub(r"[^A-Za-zА-Яа-я0-9_-]", "_", self.current_title_tag)[:30]
 
         pdf_bytes = nr.build_pdf_bytes(
-            self.current_title_tag, recs, keep_raskroi_order=keep_raskroi_order, geom_cache=g_cache
+            self.current_title_tag,
+            recs,
+            keep_raskroi_order=keep_raskroi_order,
+            geom_cache=g_cache,
+            page_format=label_fmt,
         ).getvalue()
 
-        tmp = Path(tempfile.gettempdir()) / f"labels_{safe_tag}_{uuid.uuid4().hex[:6]}.pdf"
+        fmt_tag = "A4" if label_fmt == "A4" else "thermo"
+        tmp = Path(tempfile.gettempdir()) / f"labels_{fmt_tag}_{safe_tag}_{uuid.uuid4().hex[:6]}.pdf"
         tmp.write_bytes(pdf_bytes)
         self._open_generated_pdf(tmp, reset_page=reset_page)
 
         mode_lbl = "по раскрою" if keep_raskroi_order else "по группам"
+        fmt_lbl = "A4 (205×36, 8/лист)" if label_fmt == "A4" else "Термо 100×35"
         demo_note = " [ДЕМО]" if not self.recs else ""
         self.lbl_status.configure(
-            text=f"Этикетки раскрой — {self.current_title_tag}{demo_note} | Страниц: {len(self.pdf_doc)} ({mode_lbl})",
+            text=f"Этикетки раскрой [{fmt_lbl}] — {self.current_title_tag}{demo_note} | "
+                 f"Деталей: {len(recs)} | Стр.: {len(self.pdf_doc)} ({mode_lbl})",
             foreground="#15803d" if self.recs else "#b45309",
         )
 
@@ -787,7 +857,7 @@ class ShopTasksFrame(ttk.Frame):
         self.var_cur_page.set(str(self.cur_page + 1))
         self.lbl_total_pages.configure(text=str(total))
 
-        render_scale = 2.0 if self.active_form_id in A4_FORMS else 3.0
+        render_scale = 2.0 if self._is_a4_active() else 3.0
         pil = self.pdf_doc[self.cur_page].render(scale=render_scale).to_pil()
         w, h = self.image_label.winfo_width(), self.image_label.winfo_height()
         if w > 120 and h > 120:
@@ -840,7 +910,7 @@ class ShopTasksFrame(ttk.Frame):
         indices = [self.cur_page] if single else (list(range(total - 1, -1, -1)) if reverse else list(range(total)))
         printer = self.printer_var.get().strip() or None
 
-        if self.active_form_id in A4_FORMS:
+        if self._is_a4_active():
             if printer and (nr.DEFAULT_PRINTER.lower() in printer.lower() or "hprt" in printer.lower()):
                 if not messagebox.askyesno(
                     "Внимание: выбран термопринтер",
@@ -872,7 +942,7 @@ class ShopTasksFrame(ttk.Frame):
             "sp_labels":      "nakleyki_sp",
             "sp_cutting":     "raskroy_stekla",
         }
-        pref = prefix_map.get(self.active_form_id, "form")
+        pref = "labels_A4" if (self.active_form_id == "labels_raskroy" and self.var_label_format.get() == "A4") else prefix_map.get(self.active_form_id, "form")
         dst = filedialog.asksaveasfilename(
             defaultextension=".pdf",
             initialfile=f"{pref}_{self.current_title_tag}.pdf",

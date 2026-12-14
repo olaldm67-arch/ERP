@@ -1,17 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 12: nakl_raskroy.py (v6.2 / NAKL6.2-ERP)
+Модуль 12: nakl_raskroy.py (v6.6 / NAKL6.6-ERP — Термо 100×35 + A4: кол.1=75мм, крупный профиль/упл./штапик)
 Движок термоэтикеток (100x35 мм, HPRT LPG4) с чистой векторной генерацией эскизов
 из MySQL (`CCALC`.`BASE7`, `BASE8`, `BASE3`, `BASE6`) и прямой GDI-печатью:
   - контуры рам, порогов, импостов, штульпов, створок и арок (GEOMETRY);
   - подсветка текущей детали сплошной заливкой (с контрастной ручкой);
   - сплошные линии открывания (`vec_open_line_w`), ручки, оконные и дверные петли;
   - отображение заполнения из BASE6 (сэндвич СД24/СД32, СП 1К/2К + -S<цвет> + -I);
-  - резервная загрузка деталей/фурнитуры/уплотнения из `CCALC`.`BASE7`/`BASE4`/`BASE8`,
-    если заказ отсутствует в `workshop`.`CCALC` (например, переименован с «-» при том же BARCODE);
-  - попарная сортировка «по группам» (В→Н→Л→П по каждому экземпляру конструкции);
-  - вывод даты отгрузки и номера машины из `CCALC`.`LIST11` в правом нижнем углу
-    в одну строку крупно с возможностью наложения на эскиз конструкции;
   - прямая GDI-печать на Windows с калибровкой сдвига X/Y (`print_offset_x`, `print_offset_y`).
 """
 
@@ -54,6 +49,7 @@ except ImportError:
     MISSING_DEPS.append("Pillow")
 
 try:
+    from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import mm
     from reportlab.lib.colors import black, white
     from reportlab.pdfgen.canvas import Canvas
@@ -61,7 +57,7 @@ try:
     from reportlab.pdfbase.ttfonts import TTFont
     from reportlab.lib.utils import ImageReader
 except ImportError:
-    mm = black = white = Canvas = pdfmetrics = TTFont = ImageReader = None
+    A4 = mm = black = white = Canvas = pdfmetrics = TTFont = ImageReader = None
     MISSING_DEPS.append("reportlab")
 
 try:
@@ -71,7 +67,7 @@ except ImportError:
     MISSING_DEPS.append("pypdfium2")
 
 
-VERSION = 'NAKL6.2-ERP'
+VERSION = 'NAKL6.6-ERP'
 DEFAULT_PRINTER = 'HPRT LPG4'
 LAYOUT_FILE = Path(__file__).with_name('label_layout.json')
 
@@ -128,10 +124,6 @@ DEFAULT_LAYOUT = {
     "vec_show_dims": 1,
     "vec_highlight_part": 1,
     "vec_show_infill": 1,
-    "ship_show": 1,
-    "ship_right_x": 99.0,
-    "ship_y": 1.5,
-    "ship_bg": 1,
     "print_offset_x": 0.0,
     "print_offset_y": 0.0,
     "stroke_w": 1.2,
@@ -141,15 +133,11 @@ DEFAULT_LAYOUT = {
     "y_l7": 8.0, "y_l8": 5.0, "y_l8b": 2.5,
     "sz_zaknum": 24, "sz_role": 18, "sz_matname": 12, "sz_color": 12,
     "sz_length": 14, "sz_angles": 14, "sz_frn": 8, "sz_seal": 8,
-    "sz_prim": 8, "sz_ship": 12, "sz_qr_val": 7, "sz_nofile": 7
+    "sz_prim": 8, "sz_qr_val": 7, "sz_nofile": 7,
+    "sz_ship_car": 13, "y_ship_car": 1.2
 }
 
 LAYOUT_LABELS = {
-    "ship_show": "Отгрузка/Машина: показывать (0/1)",
-    "ship_right_x": "Отгрузка/Машина: правый край X (мм)",
-    "ship_y": "Отгрузка/Машина: Y (мм)",
-    "sz_ship": "Шрифт: Отгрузка / Машина (pt)",
-    "ship_bg": "Отгрузка/Машина: белая подложка (0/1)",
     "vec_line_w": "Эскиз: толщина линий контура (pt)",
     "vec_open_line_w": "Эскиз: толщина линий открывания (pt)",
     "vec_highlight_part": "Эскиз: подсветка текущей детали (0/1)",
@@ -175,12 +163,13 @@ LAYOUT_LABELS = {
     "sz_matname": "Шрифт: Материал (pt)", "sz_color": "Шрифт: Цвет (pt)",
     "sz_length": "Шрифт: Длина (pt)", "sz_angles": "Шрифт: Углы (pt)",
     "sz_frn": "Шрифт: Фурнитура (pt)", "sz_seal": "Шрифт: Упл./ШТП (pt)",
-    "sz_prim": "Шрифт: Примечание (pt)", "sz_qr_val": "Шрифт: Код под QR (pt)"
+    "sz_prim": "Шрифт: Примечание (pt)", "sz_qr_val": "Шрифт: Код под QR (pt)",
+    "sz_ship_car": "Шрифт: Отгрузка/Машина (pt)", "y_ship_car": "Y Отгрузка/Машина (мм)"
 }
 
 INT_KEYS = (
     {k for k in DEFAULT_LAYOUT if k.startswith('sz_')}
-    | {'vec_show_dims', 'vec_highlight_part', 'vec_show_infill', 'ship_show', 'ship_bg'}
+    | {'vec_show_dims', 'vec_highlight_part', 'vec_show_infill'}
 )
 LAYOUT = DEFAULT_LAYOUT.copy()
 
@@ -897,7 +886,7 @@ def _pdf_draw_infill_badge(c, x0, y0, x1, y1, kind, label):
         c.restoreState()
 
 
-def draw_vector_sketch(c, geom_data, L, current_rec=None):
+def draw_vector_sketch(c, geom_data, L, current_rec=None, box_rect=None):
     if not geom_data or not geom_data.get('parts'):
         return False
 
@@ -936,24 +925,32 @@ def draw_vector_sketch(c, geom_data, L, current_rec=None):
     min_y, max_y = min(all_y), max(all_y)
     w_mm, h_mm = max(max_x - min_x, 1.0), max(max_y - min_y, 1.0)
 
-    lh = float(L['label_h']) * mm
-    img_right = float(L['img_right_edge']) * mm
-    box_h = float(L['img_max_h']) * mm
-    box_w = float(L.get('img_max_w', 30.0)) * mm
     show_dims = bool(int(L.get('vec_show_dims', 1)))
     line_w = max(0.25, float(L.get('vec_line_w', 0.7)))
     open_lw = max(0.25, float(L.get('vec_open_line_w', 0.55)))
 
-    pad_l = (2.8 * mm) if show_dims else (0.5 * mm)
-    pad_b = (3.2 * mm) if show_dims else (0.8 * mm)
-    pad_r, pad_t = 0.6 * mm, 0.8 * mm
-
-    scale = min(max(box_w - pad_l - pad_r, 6.0 * mm) / w_mm, max(box_h - pad_b - pad_t, 6.0 * mm) / h_mm)
-    draw_w, draw_h = w_mm * scale, h_mm * scale
-
-    x0 = img_right - pad_r - draw_w
-    total_block_h = draw_h + pad_b + pad_t
-    y0 = ((lh - total_block_h) / 2.0 if L.get('img_v_center', True) else 0.0) + pad_b
+    if box_rect is not None:
+        bx, by, bw, bh = box_rect
+        pad_l = (3.2 * mm) if show_dims else (0.8 * mm)
+        pad_b = (3.2 * mm) if show_dims else (0.8 * mm)
+        pad_r, pad_t = 0.8 * mm, 0.8 * mm
+        scale = min(max(bw - pad_l - pad_r, 6.0 * mm) / w_mm, max(bh - pad_b - pad_t, 6.0 * mm) / h_mm)
+        draw_w, draw_h = w_mm * scale, h_mm * scale
+        x0 = bx + pad_l + (bw - pad_l - pad_r - draw_w) / 2.0
+        y0 = by + pad_b + (bh - pad_b - pad_t - draw_h) / 2.0
+    else:
+        lh = float(L['label_h']) * mm
+        img_right = float(L['img_right_edge']) * mm
+        box_h = float(L['img_max_h']) * mm
+        box_w = float(L.get('img_max_w', 30.0)) * mm
+        pad_l = (2.8 * mm) if show_dims else (0.5 * mm)
+        pad_b = (3.2 * mm) if show_dims else (0.8 * mm)
+        pad_r, pad_t = 0.6 * mm, 0.8 * mm
+        scale = min(max(box_w - pad_l - pad_r, 6.0 * mm) / w_mm, max(box_h - pad_b - pad_t, 6.0 * mm) / h_mm)
+        draw_w, draw_h = w_mm * scale, h_mm * scale
+        x0 = img_right - pad_r - draw_w
+        total_block_h = draw_h + pad_b + pad_t
+        y0 = ((lh - total_block_h) / 2.0 if L.get('img_v_center', True) else 0.0) + pad_b
 
     def to_pt(x_mm, y_mm):
         return (x0 + (x_mm - min_x) * scale, y0 + (y_mm - min_y) * scale)
@@ -1133,7 +1130,7 @@ def _enrich_parts_from_workshop(cur_ws, parts):
         return parts
     ph = ", ".join(["%s"] * len(zaknums))
 
-    frn_map, tbl_map, list11_map = {}, {}, {}
+    frn_map, tbl_map = {}, {}
     try:
         cur_ws.execute(
             f"SELECT ZAKNUM, KONID, NAME, TYPENAME, NAPRNAME FROM `{DST_DB}`.`CCALC_FRN` "
@@ -1158,96 +1155,86 @@ def _enrich_parts_from_workshop(cur_ws, parts):
     except Exception:
         pass
 
-    # Добираем дату отгрузки и машину из CCALC.LIST11, а также резервно фурнитуру/уплотнение/штапик из BASE8/BASE7
-    frn_zaks_found = {k[0] for k in frn_map}
-    tbl_zaks_found = {k[0] for k in tbl_map}
-    missing_frn_zaks = [z for z in zaknums if z not in frn_zaks_found]
-    missing_tbl_zaks = [z for z in zaknums if z not in tbl_zaks_found]
-
-    conn_src = None
-    try:
-        conn_src = connect_db(SRC_DB)
-        with conn_src.cursor(dictionary=True) as cur_src:
-            try:
-                cur_src.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`LIST11`")
-                cols11 = [r['Field'] for r in cur_src.fetchall()]
-                cmap11 = {c.strip().lower(): c for c in cols11}
-                c11_zak = (
-                    cmap11.get('заказчи') or cmap11.get('заказчик')
-                    or cmap11.get('заказ') or cmap11.get('zaknum')
-                    or (cols11[0] if cols11 else None)
-                )
-                c11_d2 = cmap11.get('дата отгрузки')
-                c11_car = cmap11.get('отливы') or cmap11.get('машина') or cmap11.get('номер машины')
-
-                if c11_zak and (c11_d2 or c11_car):
-                    sel_d2 = f"MAX(`{c11_d2}`)" if c11_d2 else "NULL"
-                    sel_car = f"MAX(NULLIF(TRIM(CAST(`{c11_car}` AS CHAR)), ''))" if c11_car else "NULL"
-                    cur_src.execute(
-                        f"SELECT `{c11_zak}` AS ZAKNUM, {sel_d2} AS SHIP_DATE, {sel_car} AS MACHINE_NUM "
-                        f"FROM `{SRC_DB}`.`LIST11` WHERE `{c11_zak}` IN ({ph}) GROUP BY `{c11_zak}`",
-                        tuple(zaknums),
-                    )
-                    for r in cur_src.fetchall():
-                        zk = clean_str(r.get('ZAKNUM'))
-                        if zk:
-                            list11_map[zk] = r
-            except Exception:
-                pass
-
-            if missing_frn_zaks:
-                try:
-                    ph_f = ", ".join(["%s"] * len(missing_frn_zaks))
-                    cur_src.execute(
-                        f"SELECT ZAKNUM, KONID, KONNUM, NAME, TYPENAME, NAPRNAME "
-                        f"FROM `{SRC_DB}`.`BASE8` WHERE ZAKNUM IN ({ph_f}) "
-                        f"ORDER BY ZAKNUM, KONID, NAMEID DESC",
-                        tuple(missing_frn_zaks),
-                    )
-                    for r in cur_src.fetchall():
-                        kid = r.get('KONID') if r.get('KONID') is not None else r.get('KONNUM')
-                        key = (clean_str(r.get('ZAKNUM')), kid)
-                        frn_map[key] = r
-                except Exception:
-                    pass
-
-            if missing_tbl_zaks:
-                try:
-                    ph_t = ", ".join(["%s"] * len(missing_tbl_zaks))
-                    cur_src.execute(
-                        f"SELECT ZAKNUM, COALESCE(KONID, KONNUM) AS KONID, "
-                        f"MIN(CASE WHEN LOWER(COALESCE(MATNAME, '')) LIKE '%уплотн%' THEN MATCOLOR END) AS SEAL, "
-                        f"MIN(CASE WHEN PROFILTYPE = 5 OR LOWER(COALESCE(MATNAME, '')) LIKE '%штапик%' THEN MATNAME END) AS STAP "
-                        f"FROM `{SRC_DB}`.`BASE7` WHERE ZAKNUM IN ({ph_t}) "
-                        f"GROUP BY ZAKNUM, COALESCE(KONID, KONNUM)",
-                        tuple(missing_tbl_zaks),
-                    )
-                    for r in cur_src.fetchall():
-                        key = (clean_str(r.get('ZAKNUM')), r.get('KONID'))
-                        tbl_map[key] = r
-                except Exception:
-                    pass
-    except Exception:
-        pass
-    finally:
-        if conn_src:
-            try:
-                conn_src.close()
-            except Exception:
-                pass
-
     for p in parts:
-        zk = clean_str(p.get('ZAKNUM'))
-        key = (zk, p.get('KONID'))
-        f, t, l11 = frn_map.get(key, {}), tbl_map.get(key, {}), list11_map.get(zk, {})
+        key = (clean_str(p.get('ZAKNUM')), p.get('KONID'))
+        f, t = frn_map.get(key, {}), tbl_map.get(key, {})
         p['FRN_NAME'] = f.get('NAME')
         p['FRN_TYPENAME'] = f.get('TYPENAME')
         p['FRN_NAPRNAME'] = f.get('NAPRNAME')
         p['SEAL_COLOR'] = t.get('SEAL')
         p['STAP_NAME'] = t.get('STAP')
-        p['SHIP_DATE'] = l11.get('SHIP_DATE')
-        p['MACHINE_NUM'] = l11.get('MACHINE_NUM')
+
+    # Подтягиваем дату отгрузки и номер машины из CCALC.LIST11
+    _attach_ship_car_from_list11(parts, zaknums)
     return parts
+
+
+def _format_ship_car_short(ship_val, car_val):
+    dt = parse_db_date(ship_val)
+    d_s = dt.strftime('%d.%m') if dt else ''
+    c_s = clean_str(car_val)
+    if c_s.endswith('.0'):
+        c_s = c_s[:-2]
+    if c_s == '0':
+        c_s = ''
+    if c_s and re.fullmatch(r'\d+[A-Za-zА-Яа-яЁё]?', c_s):
+        c_s = f'М:{c_s}'
+    return ' '.join(x for x in (d_s, c_s) if x)
+
+
+def _attach_ship_car_from_list11(parts, zaknums):
+    if not parts or not zaknums:
+        return
+    conn_s = None
+    try:
+        conn_s = connect_db(SRC_DB)
+        ph = ", ".join(["%s"] * len(zaknums))
+        raw_map = {}  # zk -> [ship_val, car_val]
+
+        with conn_s.cursor(dictionary=True) as cur_s:
+            for tbl_name in ('LIST11', 'LIST1'):
+                cur_s.execute(f"SHOW TABLES FROM `{SRC_DB}` LIKE %s", (tbl_name,))
+                if not cur_s.fetchone():
+                    continue
+                cur_s.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`{tbl_name}`")
+                cols = [r['Field'] for r in cur_s.fetchall()]
+                cmap = {c.strip().lower(): c for c in cols}
+                c_zak = cmap.get('заказчи') or cmap.get('заказчик') or cmap.get('zaknum') or cols[0]
+                c_ship = cmap.get('дата отгрузки') or next((c for c in cols if 'отгруз' in c.lower()), None)
+                c_car = cmap.get('отливы') or next((c for c in cols if 'машин' in c.lower()), None)
+                if not (c_ship or c_car):
+                    continue
+                s_sh = f"MAX(`{c_ship}`)" if c_ship else "NULL"
+                s_cr = f"MAX(NULLIF(TRIM(CAST(`{c_car}` AS CHAR)), ''))" if c_car else "NULL"
+                cur_s.execute(
+                    f"SELECT `{c_zak}` AS ZK, {s_sh} AS SH, {s_cr} AS CR "
+                    f"FROM `{SRC_DB}`.`{tbl_name}` WHERE `{c_zak}` IN ({ph}) GROUP BY `{c_zak}`",
+                    tuple(zaknums),
+                )
+                for r in cur_s.fetchall():
+                    zk = clean_str(r.get('ZK'))
+                    if not zk:
+                        continue
+                    slot = raw_map.setdefault(zk, [None, None])
+                    if slot[0] is None and r.get('SH') not in (None, ''):
+                        slot[0] = r.get('SH')
+                    if slot[1] is None and clean_str(r.get('CR')) not in ('', '0', '0.0'):
+                        slot[1] = r.get('CR')
+
+        for p in parts:
+            zk = clean_str(p.get('ZAKNUM'))
+            if zk in raw_map:
+                sc = _format_ship_car_short(raw_map[zk][0], raw_map[zk][1])
+                if sc:
+                    p['SHIP_CAR'] = sc
+    except Exception:
+        pass
+    finally:
+        if conn_s:
+            try:
+                conn_s.close()
+            except Exception:
+                pass
 
 
 def fetch_orders_from_mysql():
@@ -1331,81 +1318,6 @@ def fetch_saved_raskrois_summary():
                 pass
 
 
-def _fetch_parts_from_src_base7(zaknums):
-    """Резервная загрузка деталей напрямую из CCALC.BASE7 + BASE4, если заказа нет в workshop.CCALC."""
-    if not zaknums:
-        return []
-    ph = ", ".join(["%s"] * len(zaknums))
-    conn_src = None
-    try:
-        conn_src = connect_db(SRC_DB)
-        with conn_src.cursor(dictionary=True) as cur_src:
-            b4_prim = {}
-            try:
-                cur_src.execute(
-                    f"SELECT ZAKNUM, COALESCE(KONID, KONNUM) AS KONID, MAX(PRIMPROIZV) AS PRIM "
-                    f"FROM `{SRC_DB}`.`BASE4` WHERE ZAKNUM IN ({ph}) "
-                    f"GROUP BY ZAKNUM, COALESCE(KONID, KONNUM)",
-                    tuple(zaknums),
-                )
-                for b4 in cur_src.fetchall():
-                    b4_prim[(clean_str(b4.get('ZAKNUM')), b4.get('KONID'))] = clean_str(b4.get('PRIM'))
-            except Exception:
-                pass
-
-            cur_src.execute(
-                f"SELECT ZAKNUM, KONNAME, NUMIZDELIE, BARCODE, BARCODEIZD, PROFILTYPE, "
-                f"KONID, KONNUM, RAMAID, MATNAME, MATART, ELEMID, OBJID, MATCOLOR, "
-                f"LENGTH, ZAKID, ANGLE_L, ANGLE_R, STAR, ORIENT, ORIENT2, "
-                f"IMPOST, RUCHKA, ZAMOK, DUGA "
-                f"FROM `{SRC_DB}`.`BASE7` "
-                f"WHERE ZAKNUM IN ({ph}) "
-                f"  AND PROFILTYPE IN (1, 2, 3) "
-                f"  AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%уплотн%' "
-                f"ORDER BY ZAKNUM, KONID, NUMIZDELIE, OBJID, ELEMID",
-                tuple(zaknums),
-            )
-            result = []
-            for r in cur_src.fetchall():
-                zk = clean_str(r.get('ZAKNUM'))
-                kid = r.get('KONID') if r.get('KONID') is not None else r.get('KONNUM')
-                result.append({
-                    'ZAKNUM': zk,
-                    'KONNAME': r.get('KONNAME'),
-                    'NUMIZDELIE': r.get('NUMIZDELIE'),
-                    'DETAL': clean_str(r.get('BARCODE')),
-                    'PRIMPROIZV': b4_prim.get((zk, kid), ''),
-                    'BCI': clean_str(r.get('BARCODEIZD')),
-                    'PROFILTYPE': r.get('PROFILTYPE'),
-                    'KONID': kid,
-                    'GRI': _infer_gri(r.get('PROFILTYPE'), r.get('MATNAME')),
-                    'RAMAID': r.get('RAMAID'),
-                    'MATNAME': r.get('MATNAME'),
-                    'MATART': r.get('MATART'),
-                    'ELEMID': r.get('ELEMID'),
-                    'OBJID': r.get('OBJID'),
-                    'MATCOLOR': r.get('MATCOLOR'),
-                    'LENGTH': r.get('LENGTH'),
-                    'ZAKID': r.get('ZAKID'),
-                    'ANGLE_L': r.get('ANGLE_L'),
-                    'ANGLE_R': r.get('ANGLE_R'),
-                    'STAR': r.get('STAR'),
-                    'ORIENT': r.get('ORIENT'),
-                    'ORIENT2': r.get('ORIENT2'),
-                    'IMPOST': r.get('IMPOST'),
-                    'RUCHKA': r.get('RUCHKA'),
-                    'ZAMOK': r.get('ZAMOK'),
-                    'DUGA': r.get('DUGA'),
-                })
-            return result
-    finally:
-        if conn_src:
-            try:
-                conn_src.close()
-            except Exception:
-                pass
-
-
 def fetch_parts(zaknums):
     z_list = [zaknums.strip()] if isinstance(zaknums, str) and zaknums.strip() else (
         [str(z).strip() for z in (zaknums or []) if str(z).strip()] if not isinstance(zaknums, str) else []
@@ -1426,13 +1338,81 @@ def fetch_parts(zaknums):
                 tuple(z_list),
             )
             parts = cur.fetchall()
+            if parts:
+                return _enrich_parts_from_workshop(cur, parts)
 
-            found_zaks = {clean_str(p.get('ZAKNUM')) for p in parts}
-            missing_zaks = [z for z in z_list if z not in found_zaks]
-            if missing_zaks:
-                parts.extend(_fetch_parts_from_src_base7(missing_zaks))
+        # Резерв: если заказ ещё не перенесён в workshop.CCALC — читаем напрямую из CCALC.BASE7/BASE4/BASE8
+        conn_src = None
+        try:
+            conn_src = connect_db(SRC_DB)
+            with conn_src.cursor(dictionary=True) as cur_s:
+                cur_s.execute(
+                    f"SELECT ZAKNUM, KONNAME, NUMIZDELIE, BARCODE AS DETAL, BARCODEIZD AS BCI, "
+                    f"PROFILTYPE, COALESCE(KONID, KONNUM) AS KONID, RAMAID, MATNAME, MATART, "
+                    f"ELEMID, OBJID, MATCOLOR, LENGTH, ZAKID, ANGLE_L, ANGLE_R, STAR, "
+                    f"ORIENT, ORIENT2, IMPOST, RUCHKA, ZAMOK, DUGA "
+                    f"FROM `{SRC_DB}`.`BASE7` WHERE ZAKNUM IN ({ph}) AND PROFILTYPE IN (1, 2, 3) "
+                    f"AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%уплотн%'",
+                    tuple(z_list),
+                )
+                parts = cur_s.fetchall()
+                if not parts:
+                    return []
 
-            return _enrich_parts_from_workshop(cur, parts) if parts else []
+                prim_map, frn_map, seal_map, stap_map = {}, {}, {}, {}
+                try:
+                    cur_s.execute(
+                        f"SELECT ZAKNUM, COALESCE(KONID, KONNUM) AS KID, MAX(PRIMPROIZV) AS PRIM "
+                        f"FROM `{SRC_DB}`.`BASE4` WHERE ZAKNUM IN ({ph}) GROUP BY ZAKNUM, KID",
+                        tuple(z_list),
+                    )
+                    for r4 in cur_s.fetchall():
+                        prim_map[(clean_str(r4.get('ZAKNUM')), r4.get('KID'))] = clean_str(r4.get('PRIM'))
+                except Exception:
+                    pass
+                try:
+                    cur_s.execute(
+                        f"SELECT ZAKNUM, COALESCE(KONID, KONNUM) AS KID, NAME, TYPENAME, NAPRNAME "
+                        f"FROM `{SRC_DB}`.`BASE8` WHERE ZAKNUM IN ({ph}) ORDER BY ZAKNUM, KID, NAMEID DESC",
+                        tuple(z_list),
+                    )
+                    for r8 in cur_s.fetchall():
+                        frn_map[(clean_str(r8.get('ZAKNUM')), r8.get('KID'))] = r8
+                except Exception:
+                    pass
+                try:
+                    cur_s.execute(
+                        f"SELECT ZAKNUM, COALESCE(KONID, KONNUM) AS KID, "
+                        f"MIN(CASE WHEN LOWER(COALESCE(MATNAME, '')) LIKE '%уплотн%' THEN MATCOLOR END) AS SEAL, "
+                        f"MIN(CASE WHEN PROFILTYPE = 5 OR LOWER(COALESCE(MATNAME, '')) LIKE '%штапик%' THEN MATNAME END) AS STAP "
+                        f"FROM `{SRC_DB}`.`BASE7` WHERE ZAKNUM IN ({ph}) GROUP BY ZAKNUM, KID",
+                        tuple(z_list),
+                    )
+                    for r7 in cur_s.fetchall():
+                        k7 = (clean_str(r7.get('ZAKNUM')), r7.get('KID'))
+                        seal_map[k7] = r7.get('SEAL')
+                        stap_map[k7] = r7.get('STAP')
+                except Exception:
+                    pass
+
+                for p in parts:
+                    k = (clean_str(p.get('ZAKNUM')), p.get('KONID'))
+                    p['GRI'] = _infer_gri(p.get('PROFILTYPE'), p.get('MATNAME'))
+                    p['PRIMPROIZV'] = prim_map.get(k, '')
+                    f8 = frn_map.get(k, {})
+                    p['FRN_NAME'] = f8.get('NAME')
+                    p['FRN_TYPENAME'] = f8.get('TYPENAME')
+                    p['FRN_NAPRNAME'] = f8.get('NAPRNAME')
+                    p['SEAL_COLOR'] = seal_map.get(k)
+                    p['STAP_NAME'] = stap_map.get(k)
+            _attach_ship_car_from_list11(parts, z_list)
+            return parts
+        finally:
+            if conn_src:
+                try:
+                    conn_src.close()
+                except Exception:
+                    pass
     finally:
         if conn:
             try:
@@ -1547,10 +1527,7 @@ def fetch_parts_by_raskroi(raskroi_num):
 def sort_for_print(parts, keep_raskroi_order=False):
     allowed = {'r', 's', '3', 'п', 'ш', 'w', 't', 'т'}
     gri_of = lambda p: str(p.get('GRI') or '').strip().lower()
-
-    def to_int(v):
-        s = str(v if v is not None else '').strip()
-        return int(s) if s.isdigit() else 10**9
+    to_int = lambda v: int(v) if str(v).isdigit() else 10**9
 
     filtered = [
         p for p in parts
@@ -1561,59 +1538,13 @@ def sort_for_print(parts, keep_raskroi_order=False):
     if keep_raskroi_order:
         return [('РАСКРОЙ', filtered)] if filtered else []
 
-    def sort_rs(items):
-        pre = sorted(
-            items,
-            key=lambda p: (
-                str(p.get('ZAKNUM') or ''),
-                to_int(p.get('KONID')),
-                to_int(p.get('OBJID')),
-                to_int(p.get('NUMIZDELIE')),
-                ORIENT_ORDER.get(str(p.get('ORIENT') or '').strip().upper(), 99),
-                to_int(p.get('ELEMID')),
-                str(p.get('DETAL') or ''),
-            ),
-        )
-
-        obj_needs_slot = {}
-        seen_izd = set()
-        for p in pre:
-            ok = (str(p.get('ZAKNUM') or ''), to_int(p.get('KONID')), to_int(p.get('OBJID')))
-            izd_raw = p.get('NUMIZDELIE')
-            ek = (ok, str(p.get('ORIENT') or '').strip().upper(), to_int(p.get('ELEMID')), to_int(izd_raw))
-            if izd_raw in (None, '', '\\N') or ek in seen_izd:
-                obj_needs_slot[ok] = True
-            seen_izd.add(ek)
-
-        slot_cnt = {}
-        decorated = []
-        for idx, p in enumerate(pre):
-            zk = str(p.get('ZAKNUM') or '')
-            kid = to_int(p.get('KONID'))
-            oid = to_int(p.get('OBJID'))
-            ok = (zk, kid, oid)
-            orient_s = str(p.get('ORIENT') or '').strip().upper()
-            el = to_int(p.get('ELEMID'))
-            sk = (ok, orient_s, el)
-            slot = slot_cnt.get(sk, 0)
-            slot_cnt[sk] = slot + 1
-
-            copy_key = (
-                (slot, to_int(p.get('NUMIZDELIE')))
-                if obj_needs_slot.get(ok)
-                else (to_int(p.get('NUMIZDELIE')), slot)
-            )
-            decorated.append((
-                (zk, kid, oid, copy_key, ORIENT_ORDER.get(orient_s, 99), el, str(p.get('DETAL') or ''), idx),
-                p,
-            ))
-
-        decorated.sort(key=lambda x: x[0])
-        return [p for _, p in decorated]
-
+    key_rs = lambda p: (
+        str(p.get('ZAKNUM') or ''), to_int(p.get('KONID')), to_int(p.get('NUMIZDELIE')), to_int(p.get('OBJID')),
+        ORIENT_ORDER.get(str(p.get('ORIENT') or '').strip(), 99), str(p.get('DETAL') or ''),
+    )
     groups = [
-        ('РАМЫ',    sort_rs([p for p in filtered if gri_of(p) == 'r'])),
-        ('СТВОРКИ', sort_rs([p for p in filtered if gri_of(p) == 's'])),
+        ('РАМЫ',    sorted([p for p in filtered if gri_of(p) == 'r'], key=key_rs)),
+        ('СТВОРКИ', sorted([p for p in filtered if gri_of(p) == 's'], key=key_rs)),
         ('ИМПОСТА', [p for p in filtered if gri_of(p) == '3']),
         ('ШТУЛЬПЫ', [p for p in filtered if gri_of(p) not in ('r', 's', '3', 'п')]),
         ('ПОРОГИ',  [p for p in filtered if gri_of(p) == 'п']),
@@ -1637,30 +1568,6 @@ def get_qr_reader(data):
 def clean_color(v):
     s = str(v or '').strip().lstrip('#')
     return re.sub(r'\s+', ' ', re.sub(r'\(.*?\)', '', s)).strip()
-
-
-def _format_ship_date_short(val):
-    dt = parse_db_date(val)
-    if dt:
-        return dt.strftime('%d.%m.%y')
-    s = clean_str(val)
-    m = re.match(r'^(\d{2}\.\d{2})\.\d{2}(\d{2})$', s)
-    if m:
-        return f"{m.group(1)}.{m.group(2)}"
-    return s
-
-
-def _format_machine_num(val):
-    s = clean_str(val)
-    if not s or s == '0':
-        return ''
-    if re.fullmatch(r'\d+\.0+', s):
-        s = s.split('.', 1)[0]
-    if s == '0':
-        return ''
-    if re.fullmatch(r'\d+[A-Za-zА-Яа-яЁё]?', s):
-        return f"М:{s}"
-    return s
 
 
 def wrap_text(c, text, font, size, max_w, max_lines=3):
@@ -1788,60 +1695,312 @@ def draw_label(c, rec, cfg=None, geom_cache=None):
         c.setFont(FONT_BOLD, L['sz_seal'])
         c.drawString(txt_x, L['y_l7'] * mm, "  ".join(l7))
 
-    # Подготовка строки «Дата отгрузки + Машина» (из LIST11)
-    ship_line = ''
-    ship_x = ship_y = ship_w = 0.0
-    sz_ship = int(L.get('sz_ship', 12))
-    if bool(int(L.get('ship_show', 1))):
-        ship_date_str = _format_ship_date_short(rec.get('SHIP_DATE'))
-        car_str = _format_machine_num(rec.get('MACHINE_NUM'))
-        if zak == 'DEMO-123' and not ship_date_str and not car_str:
-            ship_date_str, car_str = '15.12.26', 'М:5'
-        ship_line = "  ".join(p for p in (ship_date_str, car_str) if p)
-        if ship_line:
-            ship_rx = float(L.get('ship_right_x', 99.0)) * mm
-            ship_y = float(L.get('ship_y', 1.5)) * mm
-            ship_w = c.stringWidth(ship_line, FONT_BOLD, sz_ship)
-            ship_x = max(left_x, ship_rx - ship_w)
+    ship_car = clean_str(rec.get('SHIP_CAR'))
 
     prim = shorten_text(rec.get('PRIMPROIZV'))
     if prim:
-        prim_max_w = lw - 1.5 * mm - txt_x
-        if ship_line and ship_y <= max(L['y_l8'], L['y_l8b']) * mm + 1.5 * mm and ship_x > txt_x + 20.0 * mm:
-            prim_max_w = min(prim_max_w, ship_x - 1.5 * mm - txt_x)
         c.setFont(FONT_BOLD, L['sz_prim'])
-        p_lines = wrap_text(c, prim, FONT_BOLD, L['sz_prim'], prim_max_w, int(L['prim_max_lines']))
+        prim_right_limit = (img_right - 34.0 * mm) if ship_car else (lw - 1.5 * mm)
+        prim_w = max(22.0 * mm, prim_right_limit - txt_x)
+        p_lines = wrap_text(c, prim, FONT_BOLD, L['sz_prim'], prim_w, int(L['prim_max_lines']))
         for idx, y_key in enumerate(('y_l8', 'y_l8b')):
             if idx < len(p_lines):
                 c.drawString(txt_x, L[y_key] * mm, p_lines[idx])
 
-    # --- ДАТА ОТГРУЗКИ И НОМЕР МАШИНЫ (ПОВЕРХ ЭСКИЗА В ПРАВОМ НИЖНЕМ УГЛУ) ---
-    if ship_line:
-        if bool(int(L.get('ship_bg', 1))):
-            pad_x = 0.8 * mm
-            pad_b = 0.45 * mm
-            pad_t = 0.45 * mm
-            c.saveState()
-            try:
-                c.setFillColor(white)
-                c.setStrokeColor(white)
-                c.rect(
-                    ship_x - pad_x,
-                    ship_y - pad_b,
-                    ship_w + 2.0 * pad_x,
-                    sz_ship * 0.78 + pad_b + pad_t,
-                    stroke=0,
-                    fill=1,
-                )
-            finally:
-                c.restoreState()
+    # --- ДАТА ОТГРУЗКИ И НОМЕР МАШИНЫ В ПРАВОМ НИЖНЕМ УГЛУ (КРУПНО ПОВЕРХ ЭСКИЗА) ---
+    if ship_car:
+        max_sc_w = max(24.0 * mm, float(L.get('img_max_w', 30.0)) * mm + 6.0 * mm)
+        sz_sc = _fit_font_size(c, ship_car, FONT_BOLD, float(L.get('sz_ship_car', 13)), 8.0, max_sc_w)
+        tw = c.stringWidth(ship_car, FONT_BOLD, sz_sc)
+        th = sz_sc * 0.85
+        pad_x = 1.0 * mm
+        pad_y = 0.7 * mm
+        rx = img_right
+        by = float(L.get('y_ship_car', 1.2)) * mm
 
+        c.saveState()
+        try:
+            c.setFillColor(white)
+            c.setStrokeColor(white)
+            c.rect(rx - tw - pad_x * 2, by - pad_y * 0.6, tw + pad_x * 2, th + pad_y * 1.6, stroke=0, fill=1)
+            c.setFillColor(black)
+            c.setFont(FONT_BOLD, sz_sc)
+            c.drawRightString(rx - pad_x, by + 0.3 * mm, ship_car)
+        finally:
+            c.restoreState()
+
+
+# ================= ФОРМАТ A4 (205 × 36 мм, 8 этикеток на лист A4) =================
+# Минимальные верхнее/нижнее поля (4.5 мм): 8 × 36 + 4.5 + 4.5 = 297 мм (весь лист A4).
+# 4 зоны: [1: 75 мм текст + крупный № Заказа] [2: 50 мм профиль/длина/упл.] [3: 50 мм эскиз] [4: 30 мм QR]
+A4_LABEL_W_MM = 205.0
+A4_LABEL_H_MM = 36.0
+A4_MARGIN_TOP_MM = 4.5
+A4_MARGIN_BOTTOM_MM = 4.5
+A4_PART1_W_MM = 75.0
+A4_PART2_W_MM = 50.0
+A4_PART3_W_MM = 50.0
+A4_PART4_W_MM = 30.0
+A4_LABELS_PER_PAGE = 8  # (297 - 4.5 - 4.5) / 36 = 8
+
+
+def _fit_single_line(c, text, font, size, max_w):
+    s = str(text or '').strip()
+    if not s or c.stringWidth(s, font, size) <= max_w:
+        return s
+    while s and c.stringWidth(s + '…', font, size) > max_w:
+        s = s[:-1]
+    return (s + '…') if s else ''
+
+
+def _fit_font_size(c, text, font, max_size, min_size, max_w):
+    s = str(text or '').strip()
+    sz = float(max_size)
+    while sz > float(min_size) and c.stringWidth(s, font, sz) > max_w:
+        sz -= 0.5
+    return sz
+
+
+def _draw_text_over_sketch(c, x_pt, y_pt, text, font, size, sketch_start_x):
+    """Рисует текст; если он заходит на область эскиза (x > sketch_start_x), подкладывает аккуратную белую подложку под перекрывающуюся часть."""
+    if not text:
+        return
+    tw = c.stringWidth(text, font, size)
+    if x_pt + tw > sketch_start_x:
+        bg_x = max(x_pt - 0.6 * mm, sketch_start_x - 0.4 * mm)
+        bg_w = (x_pt + tw + 0.8 * mm) - bg_x
+        th = size * 0.82
+        c.saveState()
+        c.setFillColor(white)
+        c.setStrokeColor(white)
+        c.rect(bg_x, y_pt - 0.5 * mm, bg_w, th + 1.0 * mm, stroke=0, fill=1)
+        c.restoreState()
+    c.setFillColor(black)
+    c.setFont(font, size)
+    c.drawString(x_pt, y_pt, text)
+
+
+def draw_label_a4(c, x, y, rec, cfg=None, geom_cache=None):
+    """
+    Рисует одну этикетку формата A4 (205 × 36 мм) в точке (x, y) нижнего левого угла
+    без боковых рамок (разделительные линии между этикетками рисуются только горизонтально):
+      • Часть 1 (75 мм): Роль + дата отгр./машина одним крупным шрифтом, крупный № Заказа (до 30 pt, может заходить на 2-ю колонку), фурнитура, открывание.
+      • Часть 2 (50 мм): Крупное наименование профиля (12 pt), цвет (10.5 pt, может заходить на эскиз), по центру L:XXXX и углы AL° AR°, увеличенный уплотнитель и штапик (11 pt).
+      • Внизу частей 1+2 (125 мм): Примечание производства (PRIMPROIZV, до 2 строк).
+      • Часть 3 (50 мм): Векторный эскиз конструкции из CCALC.BASE7/BASE8/BASE3/BASE6.
+      • Часть 4 (30 мм): QR-код детали и подпись кода DETAL.
+    """
+    L = cfg or LAYOUT
+    lw = A4_LABEL_W_MM * mm
+    lh = A4_LABEL_H_MM * mm
+    p1_w = A4_PART1_W_MM * mm
+    p2_w = A4_PART2_W_MM * mm
+    p3_w = A4_PART3_W_MM * mm
+    p4_w = A4_PART4_W_MM * mm
+
+    p1_x = 0.0
+    p2_x = p1_w
+    p3_x = p1_w + p2_w
+    p4_x = p1_w + p2_w + p3_w
+    pad = 1.5 * mm
+
+    c.saveState()
+    c.translate(x, y)
+    try:
+        # ---------- Часть 3 (50 мм): Векторный эскиз рисуем ПЕРВЫМ, чтобы текст из 2-й колонки ложился поверх ----------
+        sketch_box = (p3_x + 1.0 * mm, 1.0 * mm, p3_w - 2.0 * mm, lh - 2.0 * mm)
+        a4_sketch_cfg = dict(L)
+        a4_sketch_cfg['vec_line_w'] = max(0.75, float(L.get('vec_line_w', 0.7)))
+        a4_sketch_cfg['vec_open_line_w'] = max(0.55, float(L.get('vec_open_line_w', 0.55)))
+        geom_data = (geom_cache or {}).get((clean_str(rec.get('ZAKNUM')), rec.get('KONID')))
+        if not (geom_data and draw_vector_sketch(c, geom_data, a4_sketch_cfg, current_rec=rec, box_rect=sketch_box)):
+            c.setStrokeColor(black)
+            c.setFillColor(black)
+            c.setLineWidth(0.4)
+            c.rect(p3_x + 3 * mm, 2 * mm, p3_w - 6 * mm, lh - 4 * mm, stroke=1, fill=0)
+            c.setFont(FONT_BOLD, 8)
+            c.drawCentredString(p3_x + p3_w / 2.0, lh / 2.0, 'нет геометрии')
+
+        c.setStrokeColor(black)
         c.setFillColor(black)
-        c.setFont(FONT_BOLD, sz_ship)
-        c.drawString(ship_x, ship_y, ship_line)
+
+        # ---------- Часть 1 (75 мм): Роль + Отгрузка/Машина, № Заказа (может заходить на 2-ю колонку), Фурнитура ----------
+        p1_txt_x = p1_x + pad
+        p1_max_w = p1_w - 2 * pad
+
+        gri = str(rec.get('GRI') or '').strip().lower()
+        letter = str((rec.get('ORIENT2') if gri == '3' else rec.get('ORIENT')) or '').strip()
+        role = (
+            f"K{rec.get('KONID') or ''}.{rec.get('OBJID') or ''}"
+            + (f" {letter}" if letter else "")
+            + ('Рчк' if _is_truthy_flag(rec.get('RUCHKA')) else '')
+        )
+        ship_car = clean_str(rec.get('SHIP_CAR'))
+        role_with_ship = f"{role}  {ship_car}".strip() if ship_car else role
+        sz_role = _fit_font_size(c, role_with_ship, FONT_BOLD, 16, 10, p1_max_w)
+        c.setFont(FONT_BOLD, sz_role)
+        c.drawString(p1_txt_x, lh - 5.2 * mm, _fit_single_line(c, role_with_ship, FONT_BOLD, sz_role, p1_max_w))
+
+        # Номер заказа: 30 pt, свободно может выходить во 2-ю колонку вплоть до поля L:XXXX (~88 мм)
+        zak = str(rec.get('ZAKNUM') or '').strip()
+        zak_max_w = 88.0 * mm
+        sz_zak = _fit_font_size(c, zak, FONT_BOLD, 30.0, 14.0, zak_max_w)
+        c.setFont(FONT_BOLD, sz_zak)
+        c.drawString(p1_txt_x, 19.5 * mm, zak)
+
+        frn_raw = clean_str(rec.get('FRN_NAME'))
+        y_cur = 15.6 * mm
+        if frn_raw:
+            c.setFont(FONT_BOLD, 8.8)
+            f_lines = wrap_text(c, frn_raw, FONT_BOLD, 8.8, p1_max_w, max_lines=2)
+            for idx_f, fln in enumerate(f_lines):
+                c.drawString(p1_txt_x, y_cur - idx_f * 3.3 * mm, fln)
+            y_cur -= len(f_lines) * 3.3 * mm
+
+        t_frn = clean_str(rec.get('FRN_TYPENAME'))
+        n_frn = clean_str(rec.get('FRN_NAPRNAME'))
+        orient = f"{t_frn} – {n_frn}" if (t_frn and n_frn) else (t_frn or n_frn)
+        if orient:
+            c.setFont(FONT_BOLD, 9.5)
+            c.drawString(p1_txt_x, max(y_cur - 0.5 * mm, 8.8 * mm), _fit_single_line(c, orient, FONT_BOLD, 9.5, p1_max_w))
+
+        # ---------- Часть 2 (50 мм): Профиль (крупно), Цвет (может наезжать на эскиз), Длина, Углы, Упл./Штапик ----------
+        p2_txt_x = p2_x + pad
+        p2_to_qr_w = p4_x - p2_txt_x - 2.0 * mm  # максимум до границы QR-кода (~96.5 мм)
+        cx2 = p2_x + p2_w / 2.0
+
+        # Увеличенное наименование профиля (12 pt; при длинном названии допускается заход в зону эскиза до QR)
+        matname_raw = clean_str(rec.get('MATNAME'))
+        sz_mat = _fit_font_size(c, matname_raw, FONT_BOLD, 12.0, 9.5, p2_to_qr_w)
+        mat_disp = _fit_single_line(c, matname_raw, FONT_BOLD, sz_mat, p2_to_qr_w)
+        _draw_text_over_sketch(c, p2_txt_x, 31.5 * mm, mat_disp, FONT_BOLD, sz_mat, p3_x)
+
+        # Цвет профиля (10.5 pt; может свободно находить на эскиз конструкции вплоть до QR)
+        color_txt = clean_color(rec.get('MATCOLOR'))
+        if color_txt:
+            col_full = f"Цвет: {color_txt}"
+            sz_col = _fit_font_size(c, col_full, FONT_BOLD, 10.5, 8.5, p2_to_qr_w)
+            col_disp = _fit_single_line(c, col_full, FONT_BOLD, sz_col, p2_to_qr_w)
+            _draw_text_over_sketch(c, p2_txt_x, 27.6 * mm, col_disp, FONT_BOLD, sz_col, p3_x)
+
+        l_str = f"L:{int(round(float(rec.get('LENGTH') or 0)))}"
+        c.setFont(FONT_BOLD, 15.0)
+        c.drawCentredString(cx2, 19.5 * mm, l_str)
+
+        al = int(round(float(rec.get('ANGLE_L') or 0)))
+        ar = int(round(float(rec.get('ANGLE_R') or 0)))
+        c.setFont(FONT_BOLD, 10.0)
+        c.drawCentredString(cx2, 14.8 * mm, f"{al}°  {ar}°")
+
+        # Увеличенные уплотнитель и штапик (11 pt; при необходимости заходят на нижний край зоны эскиза)
+        seal = clean_color(rec.get('SEAL_COLOR'))
+        raw_stap = clean_str(rec.get('STAP_NAME'))
+        seal_parts = []
+        if seal:
+            seal_parts.append(f"Упл. {seal}")
+        if raw_stap:
+            seal_parts.append(f"Ш: {shorten_text(raw_stap)}")
+        if seal_parts:
+            seal_full = "  ".join(seal_parts)
+            sz_seal = _fit_font_size(c, seal_full, FONT_BOLD, 11.0, 9.0, p2_to_qr_w)
+            seal_disp = _fit_single_line(c, seal_full, FONT_BOLD, sz_seal, p2_to_qr_w)
+            _draw_text_over_sketch(c, p2_txt_x, 9.2 * mm, seal_disp, FONT_BOLD, sz_seal, p3_x)
+
+        # ---------- Примечание PRIMPROIZV внизу частей 1 + 2 (125 мм) ----------
+        prim = clean_str(rec.get('PRIMPROIZV'))
+        if prim:
+            prim_max_w = (p1_w + p2_w) - 2 * pad
+            c.setFont(FONT_BOLD, 8.5)
+            p_lines = wrap_text(c, prim, FONT_BOLD, 8.5, prim_max_w, max_lines=2)
+            if len(p_lines) == 1:
+                c.drawString(p1_txt_x, 2.2 * mm, p_lines[0])
+            else:
+                c.drawString(p1_txt_x, 5.0 * mm, p_lines[0])
+                c.drawString(p1_txt_x, 1.5 * mm, p_lines[1])
+
+        # ---------- Часть 4 (30 мм): QR-код и номер детали DETAL ----------
+        c.setStrokeColor(black)
+        c.setFillColor(black)
+        c.setLineWidth(0.5)
+        bc_val = clean_str(rec.get('DETAL'))
+        qr_reader = get_qr_reader(bc_val)
+        qr_size = 24.5 * mm
+        cx4 = p4_x + p4_w / 2.0
+        qr_x = cx4 - qr_size / 2.0
+        qr_y = 8.2 * mm
+
+        if qr_reader is not None:
+            c.drawImage(qr_reader, qr_x, qr_y, width=qr_size, height=qr_size, preserveAspectRatio=True, mask='auto')
+        else:
+            c.rect(qr_x, qr_y, qr_size, qr_size, stroke=1, fill=0)
+
+        if bc_val:
+            sz_bc = _fit_font_size(c, bc_val, FONT_BOLD, 8.2, 6.0, p4_w - 2 * mm)
+            c.setFont(FONT_BOLD, sz_bc)
+            c.drawCentredString(cx4, 2.6 * mm, bc_val)
+    finally:
+        c.restoreState()
 
 
-def build_pdf_to(target, title_tag, parts, keep_raskroi_order=False, geom_cache=None):
+def build_pdf_a4_to(target, title_tag, parts, keep_raskroi_order=False, geom_cache=None):
+    """
+    Генерирует PDF формата A4 (книжная, 205 × 36 мм, 8 этикеток на лист):
+      - сплошной поток (в т.ч. в режиме «по группам», без разрывов между группами);
+      - без заголовков групп и номеров страниц;
+      - минимальные верхнее и нижнее поля (4.5 мм);
+      - только горизонтальные линии разграничения между этикетками.
+    """
+    register_fonts()
+    if geom_cache is None:
+        geom_cache = fetch_geometries_for_parts(parts)
+
+    pw, ph = A4
+    label_w = A4_LABEL_W_MM * mm
+    label_h = A4_LABEL_H_MM * mm
+    margin_top = A4_MARGIN_TOP_MM * mm
+    margin_x = (pw - label_w) / 2.0
+    per_page = A4_LABELS_PER_PAGE
+
+    c = Canvas(target, pagesize=A4)
+    c.setTitle(f'{VERSION} — Этикетки A4 {title_tag}')
+
+    groups = sort_for_print(parts, keep_raskroi_order=keep_raskroi_order)
+    flat_items = [rec for _group_name, grp_items in groups for rec in grp_items]
+
+    idx = 0
+    total_items = len(flat_items)
+    while idx < total_items:
+        for slot in range(per_page):
+            if idx >= total_items:
+                break
+            y = ph - margin_top - (slot + 1) * label_h
+            try:
+                draw_label_a4(c, margin_x, y, flat_items[idx], geom_cache=geom_cache)
+            except Exception as e:
+                print(f"⚠ Ошибка отрисовки A4 {flat_items[idx].get('DETAL')}: {e}")
+            if slot < per_page - 1:
+                c.saveState()
+                c.setStrokeColor(black)
+                c.setLineWidth(0.5)
+                c.line(margin_x, y, margin_x + label_w, y)
+                c.restoreState()
+            idx += 1
+        c.showPage()
+    c.save()
+
+
+def build_pdf_a4_bytes(title_tag, parts, keep_raskroi_order=False, geom_cache=None):
+    buf = io.BytesIO()
+    build_pdf_a4_to(buf, title_tag, parts, keep_raskroi_order=keep_raskroi_order, geom_cache=geom_cache)
+    buf.seek(0)
+    return buf
+
+
+def build_pdf_to(target, title_tag, parts, keep_raskroi_order=False, geom_cache=None, page_format='THERMO'):
+    if str(page_format or 'THERMO').upper() == 'A4':
+        build_pdf_a4_to(target, title_tag, parts, keep_raskroi_order=keep_raskroi_order, geom_cache=geom_cache)
+        return
+
     register_fonts()
     if geom_cache is None:
         geom_cache = fetch_geometries_for_parts(parts)
@@ -1859,9 +2018,14 @@ def build_pdf_to(target, title_tag, parts, keep_raskroi_order=False, geom_cache=
     c.save()
 
 
-def build_pdf_bytes(title_tag, parts, keep_raskroi_order=False, geom_cache=None):
+def build_pdf_bytes(title_tag, parts, keep_raskroi_order=False, geom_cache=None, page_format='THERMO'):
     buf = io.BytesIO()
-    build_pdf_to(buf, title_tag, parts, keep_raskroi_order=keep_raskroi_order, geom_cache=geom_cache)
+    build_pdf_to(
+        buf, title_tag, parts,
+        keep_raskroi_order=keep_raskroi_order,
+        geom_cache=geom_cache,
+        page_format=page_format,
+    )
     buf.seek(0)
     return buf
 
@@ -1881,6 +2045,25 @@ def list_printers():
         return sorted({line.split()[0] for line in out.splitlines() if line.strip()})
     except Exception:
         return []
+
+
+def get_default_printer():
+    """Возвращает имя принтера по умолчанию операционной системы (или пустую строку)."""
+    if sys.platform == 'win32':
+        try:
+            import win32print
+            return str(win32print.GetDefaultPrinter() or '').strip()
+        except Exception:
+            return ''
+    try:
+        import subprocess
+        out = subprocess.check_output(['lpstat', '-d'], text=True, stderr=subprocess.DEVNULL, timeout=3)
+        for line in out.splitlines():
+            if ':' in line:
+                return line.split(':', 1)[1].strip()
+    except Exception:
+        pass
+    return ''
 
 
 def print_pdf_gdi_windows(pdf_path, printer_name=None, page_indices=None,
@@ -2050,7 +2233,7 @@ class LayoutEditorWindow:
                 from_, to_, step = 0.2, 2.5, 0.05
             elif key in ('print_offset_x', 'print_offset_y'):
                 from_, to_, step = -10.0, 10.0, 0.5
-            elif key in ('vec_show_dims', 'vec_highlight_part', 'vec_show_infill', 'ship_show', 'ship_bg'):
+            elif key in ('vec_show_dims', 'vec_highlight_part', 'vec_show_infill'):
                 from_, to_, step = 0.0, 1.0, 1.0
             elif key in INT_KEYS:
                 from_, to_, step = 1.0, 100.0, 1.0
