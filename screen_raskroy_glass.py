@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 17: screen_raskroy_glass.py (Версия 6.3)
+Модуль 17: screen_raskroy_glass.py (Версия 6.5 — выбор Заявка № по умолчанию «Нет» и отдельного заказа)
 Экран ERP «Раскрой стекла»:
   - Привязка 1-к-1 к раскрою профиля (CCALC.RASKROI);
   - 2 арфы × 60 мест хранения стекла (адреса А1-01..А2-60 на картах, в таблице и БД);
@@ -509,22 +509,26 @@ class RaskroyGlassFrame(tk.Frame):
 
     def on_activate(self, selected_zaknums=None, select_raskroi_num=None) -> None:
         if not self._initialized:
-            self._ensure_init()
+            self._ensure_init(select_raskroi_num=select_raskroi_num)
         else:
-            self._reload_batches(preserve_selection=True)
+            self._reload_batches(
+                preserve_selection=(select_raskroi_num is None and not selected_zaknums),
+                select_raskroi_num=select_raskroi_num,
+            )
 
         if select_raskroi_num is not None:
-            target = str(select_raskroi_num).strip()
-            for idx, b in enumerate(self.batches):
-                if str(b.raskroi_num).strip() == target:
-                    self.cb_batch.current(idx)
-                    self._on_batch_selected()
-                    return
+            return
 
         if selected_zaknums:
             clean = [str(z).strip() for z in selected_zaknums if str(z).strip()]
             if clean:
+                self.v_batch.set("Нет")
+                self.active_raskroi_num = None
                 self.v_manual_zaks.set(", ".join(clean))
+                self.lbl_status.config(
+                    text=f"Выбраны заказы: {', '.join(clean[:6])}. Нажмите «▶ Раскроить».",
+                    foreground="#1e3a8a",
+                )
 
     def on_show(self) -> None:
         self.on_activate()
@@ -535,18 +539,25 @@ class RaskroyGlassFrame(tk.Frame):
         bar.pack(fill=tk.X)
 
         if self.on_back_to_vybor is not None:
-            ttk.Button(bar, text="← Выбор", command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 5))
+            ttk.Button(bar, text="← Заказы", command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 5))
 
-        ttk.Label(bar, text="Раскрой ПВХ:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 3))
-        self.v_batch = tk.StringVar()
-        self.cb_batch = ttk.Combobox(bar, textvariable=self.v_batch, width=26, state="readonly")
+        ttk.Label(bar, text="Заявка №:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 3))
+        self.v_batch = tk.StringVar(value="Нет")
+        self._batch_by_label: dict[str, ProfileBatch] = {}
+        self.cb_batch = ttk.Combobox(bar, textvariable=self.v_batch, width=28, state="readonly")
         self.cb_batch.pack(side=tk.LEFT, padx=2)
         self.cb_batch.bind("<<ComboboxSelected>>", self._on_batch_selected)
-        ttk.Button(bar, text="↻", width=3, command=self._reload_batches).pack(side=tk.LEFT, padx=2)
+        ttk.Button(bar, text="↻", width=3, command=lambda: self._reload_batches(preserve_selection=True)).pack(side=tk.LEFT, padx=2)
 
-        ttk.Label(bar, text="Заказы:").pack(side=tk.LEFT, padx=(6, 2))
+        ttk.Label(bar, text="Заказ(ы):", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(6, 2))
         self.v_manual_zaks = tk.StringVar()
-        ttk.Entry(bar, textvariable=self.v_manual_zaks, width=15).pack(side=tk.LEFT, padx=2)
+        self.ent_manual_zaks = ttk.Entry(bar, textvariable=self.v_manual_zaks, width=16)
+        self.ent_manual_zaks.pack(side=tk.LEFT, padx=2)
+        self.ent_manual_zaks.bind("<Return>", lambda _e: self._on_manual_order_submit())
+        self.ent_manual_zaks.bind("<Control-KeyPress>", self._on_manual_entry_ctrl)
+        ttk.Button(bar, text="🔍", width=3, command=self._on_manual_order_submit).pack(side=tk.LEFT, padx=1)
+        ttk.Button(bar, text="📋", width=3, command=self._paste_order_from_clipboard).pack(side=tk.LEFT, padx=1)
+        ttk.Button(bar, text="📂 Заказы БД", command=self._open_order_picker).pack(side=tk.LEFT, padx=2)
 
         self.v_method = tk.StringVar(value=self._method_options[0][1])
         self.cb_method = ttk.Combobox(
@@ -789,7 +800,7 @@ class RaskroyGlassFrame(tk.Frame):
             self.tv_skip.column(cid, width=w, anchor="w" if cid in ("sp", "reason") else "center")
         self.tv_skip.pack(fill=tk.BOTH, expand=True)
 
-    def _ensure_init(self) -> None:
+    def _ensure_init(self, select_raskroi_num=None) -> None:
         if self._initialized:
             return
         try:
@@ -802,51 +813,119 @@ class RaskroyGlassFrame(tk.Frame):
                 self.formulas = load_formulas()
                 self.lbl_status.config(text=f"Авто-импорт 'формулы SP.xlsx': {cnt} формул (исправлено: {fixed}).")
             self._initialized = True
-            self._reload_batches()
+            self._reload_batches(preserve_selection=False, select_raskroi_num=select_raskroi_num)
         except Exception as exc:
             self.lbl_status.config(text=f"Ошибка инициализации БД: {exc}")
 
-    def _reload_batches(self, preserve_selection: bool = False) -> None:
+    def _clear_cutting_views(self, status_msg: str = "Заявка №: Нет — выберите Заявку № или введите номер заказа.") -> None:
+        self.active_raskroi_num = None
+        self.current_batch = None
+        self.current_sheet_idx = 0
+        self.is_saved_state = False
+        self.saved_at_str = ""
+        self.active_result_by_batch.clear()
+        self.all_results_by_batch.clear()
+        self.base_code_by_batch.clear()
+        self.spacers_list = []
+        self.skipped_list = []
+        self.last_zaknums = []
+        self._canvas_item_map.clear()
+        for tv_name in ("tv_mats", "tv_cmp_cur", "tv_live", "tv_items", "tv_spacers", "tv_rems", "tv_skip"):
+            tv = getattr(self, tv_name, None)
+            if tv is not None:
+                try:
+                    tv.delete(*tv.get_children())
+                except Exception:
+                    pass
         try:
-            prev_rnum = self.active_raskroi_num if preserve_selection else None
-            self.batches = get_profile_raskroi_batches(limit=80)
-            labels = [
-                f"{'✓ ' if b.glass_saved else ''}№ {b.raskroi_num} ({b.order_count} зак.: {', '.join(b.zaknums[:3])}{'...' if b.order_count > 3 else ''})"
-                for b in self.batches
-            ]
+            self.canvas.delete("all")
+        except Exception:
+            pass
+        self.lbl_status.config(text=status_msg, foreground="#475569")
+
+    def _reload_batches(self, preserve_selection: bool = False, select_raskroi_num=None) -> None:
+        try:
+            prev_rnum = str(select_raskroi_num).strip() if select_raskroi_num is not None else (
+                str(self.active_raskroi_num).strip() if (preserve_selection and self.active_raskroi_num) else None
+            )
+            self.batches = get_profile_raskroi_batches(limit=150)
+            self._batch_by_label = {}
+            labels = ["Нет"]
+            target_label = "Нет"
+            for b in self.batches:
+                lbl = f"{'✓ ' if b.glass_saved else ''}№ {b.raskroi_num} ({b.order_count} зак.: {', '.join(b.zaknums[:3])}{'...' if b.order_count > 3 else ''})"
+                labels.append(lbl)
+                self._batch_by_label[lbl] = b
+                if prev_rnum and str(b.raskroi_num).strip() == prev_rnum:
+                    target_label = lbl
+
             self.cb_batch["values"] = labels
-            if labels:
-                target_idx = 0
-                if prev_rnum:
-                    for i, b in enumerate(self.batches):
-                        if b.raskroi_num == prev_rnum:
-                            target_idx = i
-                            break
-                self.cb_batch.current(target_idx)
+            self.v_batch.set(target_label)
+            if target_label != "Нет":
                 self._on_batch_selected()
-            else:
-                self.lbl_status.config(text="В таблице CCALC.RASKROI не найдено сохраненных раскроев профиля.")
+            elif not preserve_selection or not self.v_manual_zaks.get().strip():
+                self.v_manual_zaks.set("")
+                self._clear_cutting_views()
         except Exception as exc:
-            messagebox.showerror("Ошибка загрузки RASKROI", str(exc), parent=self)
+            messagebox.showerror("Ошибка загрузки заявок", str(exc), parent=self)
 
     def _on_batch_selected(self, _evt=None) -> None:
-        idx = self.cb_batch.current()
-        if not (0 <= idx < len(self.batches)):
+        chosen = self.v_batch.get()
+        b = self._batch_by_label.get(chosen)
+        if b is None:
+            self.v_manual_zaks.set("")
+            self._clear_cutting_views()
             return
-        b = self.batches[idx]
+
         self.active_raskroi_num = b.raskroi_num
         self.v_manual_zaks.set(", ".join(b.zaknums))
 
-        # Если для этого раскроя ПВХ уже сохранен раскрой СП — сразу подгружаем его из БД!
+        # Если для этой Заявки № уже сохранен раскрой СП — сразу подгружаем его из БД!
         if b.glass_saved:
             self._load_saved_plan(b.raskroi_num)
         else:
             self.is_saved_state = False
             self.saved_at_str = ""
             self.lbl_status.config(
-                text=f"Выбран Раскрой ПВХ № {b.raskroi_num} ({b.order_count} зак.). Нажмите «▶ Раскроить».",
+                text=f"Выбрана Заявка № {b.raskroi_num} ({b.order_count} зак.). Нажмите «▶ Раскроить».",
                 foreground="#1e3a8a",
             )
+
+    def _on_manual_entry_ctrl(self, event):
+        ks, kc = event.keysym.lower(), event.keycode
+        if ks in ("v", "cyrillic_em") or (ks == "??" and kc == 86):
+            self._paste_order_from_clipboard()
+            return "break"
+
+    def _paste_order_from_clipboard(self) -> None:
+        try:
+            text = self.clipboard_get().strip()
+        except tk.TclError:
+            return
+        if text:
+            self.v_batch.set("Нет")
+            self.active_raskroi_num = None
+            self.v_manual_zaks.set(text.splitlines()[0].strip())
+            self._on_manual_order_submit()
+
+    def _open_order_picker(self) -> None:
+        import nakl_raskroy as nr
+
+        def _on_pick(zak: str) -> None:
+            self.v_batch.set("Нет")
+            self.active_raskroi_num = None
+            self.v_manual_zaks.set(zak)
+            self._on_manual_order_submit()
+
+        nr.OrderPickerWindow(self, _on_pick)
+
+    def _on_manual_order_submit(self) -> None:
+        raw = self.v_manual_zaks.get().strip()
+        if not raw:
+            return
+        self.v_batch.set("Нет")
+        self.active_raskroi_num = None
+        self._run_cutting()
 
     def _load_saved_plan(self, raskroi_num: str) -> None:
         try:
@@ -930,9 +1009,9 @@ class RaskroyGlassFrame(tk.Frame):
             self.active_raskroi_num = resolved_rnum
         elif len(found_rnums) != 1:
             # Проверяем совпадение с текущим комбобоксом
-            idx = self.cb_batch.current()
-            if 0 <= idx < len(self.batches) and set(self.batches[idx].zaknums) == set(zaknums):
-                self.active_raskroi_num = self.batches[idx].raskroi_num
+            cur_b = self._batch_by_label.get(self.v_batch.get())
+            if cur_b is not None and set(cur_b.zaknums) == set(zaknums):
+                self.active_raskroi_num = cur_b.raskroi_num
             else:
                 self.active_raskroi_num = None
 
@@ -1010,7 +1089,7 @@ class RaskroyGlassFrame(tk.Frame):
 
         print("\n" + "=" * 112)
         print(
-            f"РАСКРОЙ СТЕКЛА И СЭНДВИЧА | Раскрой ПВХ №{self.active_raskroi_num or '-'} | "
+            f"РАСКРОЙ СТЕКЛА И СЭНДВИЧА | Заявка №{self.active_raskroi_num or '-'} | "
             f"Заказы: {', '.join(zaknums)} | СП: {self.igu_count} шт. ({self.igu_area_m2:.2f} м²)"
         )
         print(
@@ -1108,7 +1187,7 @@ class RaskroyGlassFrame(tk.Frame):
                 msg = (
                     "Не удалось однозначно сопоставить заказы с сохраненным раскроем ПВХ (CCALC.RASKROI).\n"
                     f"Найденные № раскроев ПВХ: {', '.join(found) if found else 'нет'}.\n\n"
-                    "Раскрой СП всегда соответствует раскрою ПВХ — выберите конкретный раскрой ПВХ в списке."
+                    "Укажите Заявку № в списке или убедитесь, что заказы привязаны к одной заявке в LIST1."
                 )
                 messagebox.showwarning("Нет привязки к раскрою ПВХ", msg, parent=self)
                 return
@@ -1119,7 +1198,7 @@ class RaskroyGlassFrame(tk.Frame):
         )
         if not messagebox.askyesno(
             "Сохранение раскроя стекла",
-            f"Сохранить раскрой СП для Раскроя ПВХ № {rnum}?\n"
+            f"Сохранить раскрой СП для Заявки № {rnum}?\n"
             f"СП: {self.igu_count} шт. ({self.igu_area_m2:.2f} м²) | "
             f"Дистанций: {len(self.spacers_list)} рамок | Арфы: {self.used_harp_slots} мест\n\n"
             f"Зафиксированные способы раскроя:\n{methods_summary}",
@@ -1148,21 +1227,23 @@ class RaskroyGlassFrame(tk.Frame):
             self.saved_at_str = datetime.now().strftime("%d.%m.%Y %H:%M")
 
             # Обновляем метку '✓' в выпадающем списке без сброса текущего экрана
-            self.batches = get_profile_raskroi_batches(limit=80)
-            labels = [
-                f"{'✓ ' if b.glass_saved else ''}№ {b.raskroi_num} ({b.order_count} зак.: {', '.join(b.zaknums[:3])}{'...' if b.order_count > 3 else ''})"
-                for b in self.batches
-            ]
-            self.cb_batch["values"] = labels
-            for i, b in enumerate(self.batches):
+            self.batches = get_profile_raskroi_batches(limit=150)
+            self._batch_by_label = {}
+            labels = ["Нет"]
+            sel_lbl = "Нет"
+            for b in self.batches:
+                lbl = f"{'✓ ' if b.glass_saved else ''}№ {b.raskroi_num} ({b.order_count} зак.: {', '.join(b.zaknums[:3])}{'...' if b.order_count > 3 else ''})"
+                labels.append(lbl)
+                self._batch_by_label[lbl] = b
                 if b.raskroi_num == rnum:
-                    self.cb_batch.current(i)
-                    break
+                    sel_lbl = lbl
+            self.cb_batch["values"] = labels
+            self.v_batch.set(sel_lbl)
 
             self._update_status_bar()
             messagebox.showinfo(
                 "Сохранено",
-                f"Раскрой стекла для Раскроя ПВХ № {rnum} успешно сохранен!\n"
+                f"Раскрой стекла для Заявки № {rnum} успешно сохранен!\n"
                 f"• Зафиксированы способы раскроя в CCALC.RASKROI;\n"
                 f"• Выгружены карты листов, адреса арф и {len(self.spacers_list)} дистанционных рамок "
                 f"для печати в разделе «Задания в цех».",
@@ -1565,7 +1646,7 @@ th {{ background: #e2e8f0; }}
 @media print {{ .no-print {{ display: none; }} }}
 </style></head><body>
 <button class="no-print" onclick="window.print()" style="padding:6px 14px;font-size:14px;cursor:pointer;">🖨 Печать</button>
-<h2>Отчет по раскрою стекла и сэндвича — Раскрой № {self.active_raskroi_num or '-'} ({now_str})</h2>
+<h2>Отчет по раскрою стекла и сэндвича — Заявка № {self.active_raskroi_num or '-'} ({now_str})</h2>
 <p><b>Заказы ({len(self.last_zaknums)}):</b> {', '.join(self.last_zaknums)}<br>
 <b>Стеклопакеты:</b> {self.igu_count} шт. ({self.igu_area_m2:.2f} м²) |
 <b>Сэндвич:</b> {self.sandwich_count} шт. ({self.sandwich_area_m2:.2f} м²) |

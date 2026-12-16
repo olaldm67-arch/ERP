@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 3: screen_raskroy.py (v5.9 — Автопривязка RASKROI_NUM = № сводной + GET_LOCK + sync_bus)
+Модуль 3: screen_raskroy.py (v6.0 — выбор Заявка № и отдельного заказа, привязка к заявке, GET_LOCK + sync_bus)
 Экран «Раскрой» (RaskroyFrame):
   - Автоматический сбор профилей из CCALC.BASE7 в CCALC.PROFILE_PARAMS.
   - Оптимизирована работа с MySQL:
@@ -13,7 +13,14 @@
 """
 
 import os
+import re
 import json
+try:
+    from sync_bus import bump_sync_state, acquire_named_lock, release_named_lock
+except Exception:
+    bump_sync_state = None
+    acquire_named_lock = None
+    release_named_lock = None
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -32,7 +39,6 @@ from cutting_engine import (
     get_scrap_threshold,
     run_cutting_with_mode
 )
-from sync_bus import bump_sync_state
 from cnc_engine import (
     TEMPLATE_PROFILES,
     TEMP_PROFILE_TABLE,
@@ -925,10 +931,47 @@ class RaskroyFrame(ttk.Frame):
         self.existing_raskroi_info = []
         self.iid_to_gkey = {}
 
+        self.zayavki_meta = []
+        self.zayavka_label_to_num = {"Нет": None}
+        self._zayavki_loaded_once = False
+
         self._build_ui()
 
     def _build_ui(self):
-        top_bar = ttk.Frame(self, padding=(8, 6))
+        # Верхняя панель выбора источника: Заявка № (по умолчанию «Нет») и отдельный заказ
+        src_bar = ttk.Frame(self, padding=(8, 6, 8, 2))
+        src_bar.pack(side=tk.TOP, fill=tk.X)
+
+        if self.on_back_to_vybor:
+            ttk.Button(src_bar, text="← К Заказам", command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 8))
+
+        ttk.Label(src_bar, text="Заявка №:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        self.var_zayavka = tk.StringVar(value="Нет")
+        self.cmb_zayavka = ttk.Combobox(
+            src_bar, textvariable=self.var_zayavka, state="readonly", width=36, font=("Segoe UI", 9)
+        )
+        self.cmb_zayavka.pack(side=tk.LEFT, padx=(4, 2))
+        self.cmb_zayavka.bind("<<ComboboxSelected>>", self.on_zayavka_combo_selected)
+
+        ttk.Button(
+            src_bar, text="🔄", width=3,
+            command=lambda: self.reload_zayavki_list(select_zay_num=self.saved_raskroi_num or self.forced_raskroi_num)
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        ttk.Separator(src_bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=4)
+
+        ttk.Label(src_bar, text="Заказ(ы):", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(4, 2))
+        self.var_order_input = tk.StringVar(value="")
+        self.ent_order_input = ttk.Entry(src_bar, textvariable=self.var_order_input, width=22, font=("Segoe UI", 9, "bold"))
+        self.ent_order_input.pack(side=tk.LEFT, padx=2)
+        self.ent_order_input.bind("<Return>", lambda _e: self.load_from_order_entry())
+        self.ent_order_input.bind("<Control-KeyPress>", self._on_order_entry_ctrl)
+
+        ttk.Button(src_bar, text="🔍", width=3, command=self.load_from_order_entry).pack(side=tk.LEFT, padx=1)
+        ttk.Button(src_bar, text="📋 Вставить", command=self._paste_order_from_clipboard).pack(side=tk.LEFT, padx=2)
+        ttk.Button(src_bar, text="📂 Заказы БД", command=self._open_order_picker).pack(side=tk.LEFT, padx=2)
+
+        top_bar = ttk.Frame(self, padding=(8, 4, 8, 6))
         top_bar.pack(side=tk.TOP, fill=tk.X)
 
         ttk.Label(top_bar, text="Способ:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 4))
@@ -1025,11 +1068,138 @@ class RaskroyFrame(ttk.Frame):
 
         self.lbl_summary = ttk.Label(
             self,
-            text="Выберите заказы в разделе «Выбор» для расчета раскроя.",
+            text="Выберите Заявку № или введите номер заказа для расчёта раскроя.",
             font=("Segoe UI", 9, "bold"),
             padding=(8, 4)
         )
         self.lbl_summary.pack(side=tk.BOTTOM, fill=tk.X)
+
+    def on_activate(self, selected_zaknums=None, open_saved_raskroi_num=None, forced_raskroi_num=None):
+        """Единая точка активации раздела «Раскрой» из main_erp.py."""
+        target_znum = open_saved_raskroi_num if open_saved_raskroi_num is not None else forced_raskroi_num
+        self.reload_zayavki_list(select_zay_num=target_znum, trigger_load=False)
+
+        if open_saved_raskroi_num is not None:
+            self.load_saved_raskroi_by_num(open_saved_raskroi_num)
+            return
+
+        if selected_zaknums:
+            clean_z = [str(z).strip() for z in selected_zaknums if str(z).strip()]
+            if clean_z:
+                self.load_and_calculate_for_orders(clean_z, forced_raskroi_num=forced_raskroi_num)
+                return
+
+        if forced_raskroi_num is not None:
+            meta = next((r for r in self.zayavki_meta if int(r["zayavka_num"]) == int(forced_raskroi_num)), None)
+            if meta and meta.get("zaknums"):
+                self.load_and_calculate_for_orders(meta["zaknums"], forced_raskroi_num=int(forced_raskroi_num))
+                return
+
+        # По умолчанию: Заявка № = Нет, очищенный экран готов к выбору заявки или заказа
+        self.var_zayavka.set("Нет")
+        self._clear_raskroy_view()
+
+    def _clear_raskroy_view(self):
+        self.current_zaknums = []
+        self.loaded_parts = []
+        self.saved_raskroi_num = None
+        self.forced_raskroi_num = None
+        self.existing_raskroi_info = []
+        self.solutions_by_method.clear()
+        self.var_order_input.set("")
+        self.tree.delete(*self.tree.get_children())
+        self._update_order_status_label()
+        self.lbl_summary.configure(text="Заявка №: Нет — выберите Заявку № в списке или введите номер заказа.")
+
+    def reload_zayavki_list(self, select_zay_num=None, trigger_load=False):
+        import nakl_raskroy as nr
+        self.zayavki_meta = []
+        self.zayavka_label_to_num = {"Нет": None}
+        try:
+            self.zayavki_meta = nr.fetch_zayavki_summary()
+            self._zayavki_loaded_once = True
+        except Exception as e:
+            self.lbl_summary.configure(text=f"Ошибка чтения списка заявок: {e}")
+            return
+
+        labels = ["Нет"]
+        target_label = "Нет"
+        sel_str = str(select_zay_num).strip() if select_zay_num is not None else ""
+        for r in self.zayavki_meta:
+            znum = int(r["zayavka_num"])
+            zaks = str(r.get("zaks") or "")
+            if len(zaks) > 22:
+                zaks = zaks[:21] + "…"
+            mark = "✓ " if r.get("has_raskroi") else ""
+            lbl = f"№ {znum} | {mark}{r.get('orders_cnt', 0)} зак. | {zaks}"
+            labels.append(lbl)
+            self.zayavka_label_to_num[lbl] = znum
+            if sel_str and sel_str == str(znum):
+                target_label = lbl
+
+        self.cmb_zayavka.configure(values=labels)
+        self.var_zayavka.set(target_label)
+        if trigger_load:
+            self.on_zayavka_combo_selected()
+
+    def _sync_zayavka_combo_value(self, znum):
+        if znum is None:
+            self.var_zayavka.set("Нет")
+            return
+        z_int = int(znum)
+        for lbl, num in self.zayavka_label_to_num.items():
+            if num == z_int:
+                self.var_zayavka.set(lbl)
+                return
+        self.var_zayavka.set("Нет")
+
+    def on_zayavka_combo_selected(self, _event=None):
+        znum = self.zayavka_label_to_num.get(self.var_zayavka.get())
+        if znum is None:
+            self._clear_raskroy_view()
+            return
+        meta = next((r for r in self.zayavki_meta if int(r["zayavka_num"]) == int(znum)), None)
+        if meta and meta.get("has_raskroi"):
+            self.load_saved_raskroi_by_num(znum)
+        elif meta and meta.get("zaknums"):
+            self.load_and_calculate_for_orders(meta["zaknums"], forced_raskroi_num=znum)
+        else:
+            messagebox.showinfo("Заявка пуста", f"По Заявке № {znum} не найдено заказов.", parent=self)
+
+    def _on_order_entry_ctrl(self, event):
+        ks, kc = event.keysym.lower(), event.keycode
+        if ks in ("v", "cyrillic_em") or (ks == "??" and kc == 86):
+            self._paste_order_from_clipboard()
+            return "break"
+
+    def _paste_order_from_clipboard(self):
+        try:
+            text = self.clipboard_get().strip()
+        except tk.TclError:
+            return
+        if text:
+            first_line = text.splitlines()[0].strip()
+            self.var_order_input.set(first_line)
+            self.load_from_order_entry()
+
+    def _open_order_picker(self):
+        import nakl_raskroy as nr
+
+        def _on_pick(zak):
+            self.var_order_input.set(zak)
+            self.load_from_order_entry()
+
+        nr.OrderPickerWindow(self, _on_pick)
+
+    def load_from_order_entry(self):
+        raw = self.var_order_input.get().strip()
+        if not raw:
+            return
+        z_list = [z.strip() for z in re.split(r"[,;\s]+", raw) if z.strip()]
+        if not z_list:
+            return
+        self.var_zayavka.set("Нет")
+        self.load_and_calculate_for_orders(z_list, forced_raskroi_num=None)
 
     @staticmethod
     def _fmt_meters(mm_val):
@@ -1087,7 +1257,7 @@ class RaskroyFrame(ttk.Frame):
 
         if self.saved_raskroi_num is not None:
             self.lbl_raskroi_state.configure(
-                text=f"✅ По заказу ({zaks_short}) раскрой ВЫПОЛНЕН (Раскрой № {self.saved_raskroi_num})",
+                text=f"✅ По заказу ({zaks_short}) раскрой ВЫПОЛНЕН (Заявка № {self.saved_raskroi_num})",
                 bg="#dcfce7", fg="#15803d"
             )
             return
@@ -1106,9 +1276,8 @@ class RaskroyFrame(ttk.Frame):
                     bg="#fef3c7", fg="#b45309"
                 )
         else:
-            svod_tag = f" (будет присвоен № сводной {self.forced_raskroi_num})" if self.forced_raskroi_num is not None else ""
             self.lbl_raskroi_state.configure(
-                text=f"❌ По заказу ({zaks_short}) раскрой НЕ выполнен{svod_tag}",
+                text=f"❌ По заказу ({zaks_short}) раскрой НЕ выполнен",
                 bg="#fee2e2", fg="#b91c1c"
             )
 
@@ -1404,25 +1573,27 @@ class RaskroyFrame(ttk.Frame):
         }
         self.var_method.set(saved_method_id)
         self.saved_raskroi_num = r_num
-        self.forced_raskroi_num = None
+        self.forced_raskroi_num = r_num
+        self.var_order_input.set(", ".join(self.current_zaknums))
+        self._sync_zayavka_combo_value(r_num)
         self.existing_raskroi_info = [{'ZAKNUM': z, 'RASKROI_NUM': r_num} for z in self.current_zaknums]
         self._update_order_status_label()
         self.on_method_switched()
 
     # ================== ЗАГРУЗКА И РАСЧЕТ РАСКРОЯ ДЛЯ ВЫБРАННЫХ ЗАКАЗОВ ==================
     def load_and_calculate_for_orders(self, zaknums, forced_raskroi_num=None):
-        self.current_zaknums = list(zaknums)
+        self.current_zaknums = list(zaknums or [])
         self.saved_raskroi_num = None
         self.forced_raskroi_num = int(forced_raskroi_num) if forced_raskroi_num is not None else None
         self.existing_raskroi_info = []
 
         if not self.current_zaknums:
-            self.tree.delete(*self.tree.get_children())
-            self._update_order_status_label()
-            self.lbl_summary.configure(
-                text="⚠ На экране «Выбор» не выделено ни одного заказа. Вернитесь в «Выбор» и отметьте заказы."
-            )
+            self._clear_raskroy_view()
             return
+
+        self.var_order_input.set(", ".join(self.current_zaknums))
+        if self.forced_raskroi_num is not None:
+            self._sync_zayavka_combo_value(self.forced_raskroi_num)
 
         # Одно общее подключение к MySQL на все 4 выборки (PROFILE_PARAMS, RASKROI, BASE7, BASE4)
         try:
@@ -1764,44 +1935,6 @@ class RaskroyFrame(ttk.Frame):
                 )
             )
 
-    def _resolve_svod_num_for_orders(self, cur, zaknums):
-        """Возвращает номер сводной для группы заказов (если задан forced_raskroi_num или все заказы в одной сводной)."""
-        if self.forced_raskroi_num is not None:
-            return int(self.forced_raskroi_num)
-        clean_z = sorted({str(z).strip() for z in (zaknums or []) if str(z).strip()})
-        if not clean_z:
-            return None
-        try:
-            cur.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`LIST1`")
-            cols = [r['Field'] for r in cur.fetchall()]
-            cmap = {c.strip().lower(): c for c in cols}
-            zak_col = cmap.get('заказчи') or cmap.get('заказчик') or cmap.get('zaknum') or cols[0]
-            zay_col = cmap.get('заявка')
-            if not zay_col:
-                return None
-            ph = ", ".join(["%s"] * len(clean_z))
-            cur.execute(
-                f"SELECT DISTINCT `{zay_col}` AS zay FROM `{SRC_DB}`.`LIST1` "
-                f"WHERE `{zak_col}` IN ({ph})",
-                tuple(clean_z),
-            )
-            nums = set()
-            for r in cur.fetchall():
-                s = str(r.get('zay') or '').strip()
-                if s.endswith('.0'):
-                    s = s[:-2]
-                if s.isdigit():
-                    n = int(s)
-                    if n > 0 and n != 999:
-                        nums.add(n)
-                    else:
-                        return None
-                else:
-                    return None
-            return next(iter(nums)) if len(nums) == 1 else None
-        except Exception:
-            return None
-
     def save_current_raskroi_to_db(self):
         if not self.current_zaknums:
             messagebox.showwarning("Сохранение раскроя", "Нет выбранных заказов для сохранения раскроя.")
@@ -1817,25 +1950,10 @@ class RaskroyFrame(ttk.Frame):
         m_title = CUTTING_METHODS[m_id][0]
         current_zaks_set = {str(z).strip() for z in self.current_zaknums if str(z).strip()}
 
-        conn = None
-        got_lock = False
         try:
             conn = connect_db(SRC_DB)
             with conn.cursor(dictionary=True) as cur:
-                cur.execute("SELECT GET_LOCK('erp_raskroi_save_lock', 10) AS got_lock")
-                lock_row = cur.fetchone()
-                got_lock = bool(lock_row and int(lock_row.get('got_lock') or 0) == 1)
-                if not got_lock:
-                    messagebox.showwarning(
-                        "База занята",
-                        "Другой пользователь сейчас сохраняет раскрой. Повторите попытку через пару секунд.",
-                        parent=self,
-                    )
-                    return
-
                 ensure_raskroi_table(cur)
-
-                target_svod_num = self._resolve_svod_num_for_orders(cur, current_zaks_set)
 
                 ph_zaks = ", ".join(["%s"] * len(current_zaks_set))
                 cur.execute(
@@ -1847,14 +1965,6 @@ class RaskroyFrame(ttk.Frame):
 
                 old_raskroi_nums = sorted({int(r['RASKROI_NUM']) for r in existing_raskroi_rows if r.get('RASKROI_NUM')})
                 already_cut_zaks = sorted({str(r['ZAKNUM']).strip() for r in existing_raskroi_rows if r.get('ZAKNUM')})
-
-                if target_svod_num is not None and target_svod_num not in old_raskroi_nums:
-                    cur.execute(
-                        f"SELECT 1 FROM `{SRC_DB}`.`RASKROI` WHERE `RASKROI_NUM` = %s LIMIT 1",
-                        (target_svod_num,)
-                    )
-                    if cur.fetchone():
-                        old_raskroi_nums = sorted(set(old_raskroi_nums) | {target_svod_num})
 
                 orphaned_by_raskroi = {}
                 all_orphaned_zaks = set()
@@ -1874,7 +1984,6 @@ class RaskroyFrame(ttk.Frame):
                             all_orphaned_zaks.add(zk)
 
                 if old_raskroi_nums:
-                    zaks_lbl = ", ".join(already_cut_zaks) if already_cut_zaks else f"сводная № {target_svod_num}"
                     if orphaned_by_raskroi:
                         details_lines = []
                         for rnum, ozaks in sorted(orphaned_by_raskroi.items()):
@@ -1882,7 +1991,7 @@ class RaskroyFrame(ttk.Frame):
                                 f"  • Раскрой № {rnum} — нужно будет раскроить заново заказы: {', '.join(sorted(ozaks))}"
                             )
                         warn_msg = (
-                            f"⚠ ВНИМАНИЕ! Заказ(ы) ({zaks_lbl}) уже участвуют в групповом раскрое!\n\n"
+                            f"⚠ ВНИМАНИЕ! Заказ(ы) {', '.join(already_cut_zaks)} уже участвуют в групповом раскрое!\n\n"
                             f"Старый раскрой № {', '.join(map(str, old_raskroi_nums))} будет УДАЛЕН и записан новый.\n\n"
                             f"Следующие заказы из удаляемого группового раскроя нужно будет раскроить заново "
                             f"(их статус раскроя вернется в КРАСНЫЙ):\n"
@@ -1891,7 +2000,7 @@ class RaskroyFrame(ttk.Frame):
                         )
                     else:
                         warn_msg = (
-                            f"⚠ ВНИМАНИЕ! Заказ(ы) ({zaks_lbl}) уже были раскроены "
+                            f"⚠ ВНИМАНИЕ! Заказ(ы) {', '.join(already_cut_zaks)} уже были раскроены "
                             f"(Раскрой № {', '.join(map(str, old_raskroi_nums))}).\n\n"
                             f"Старый раскрой № {', '.join(map(str, old_raskroi_nums))} будет УДАЛЕН из базы RASKROI "
                             f"и вместо него будет записан новый раскрой.\n\n"
@@ -1900,6 +2009,7 @@ class RaskroyFrame(ttk.Frame):
 
                     confirm = messagebox.askyesno("Подтверждение перезаписи раскроя", warn_msg, parent=self)
                     if not confirm:
+                        conn.close()
                         return
 
                     ph_rnums = ", ".join(["%s"] * len(old_raskroi_nums))
@@ -1913,16 +2023,41 @@ class RaskroyFrame(ttk.Frame):
                         tuple(current_zaks_set)
                     )
 
-                if target_svod_num is not None:
-                    raskroi_num = int(target_svod_num)
+                # Привязываем номер раскроя к Заявке № (если указана явно или едина в LIST1)
+                raskroi_num = None
+                if self.forced_raskroi_num is not None and int(self.forced_raskroi_num) not in (0, 999):
+                    raskroi_num = int(self.forced_raskroi_num)
                 else:
-                    cur.execute(
-                        f"SELECT COALESCE(MAX(`RASKROI_NUM`), 0) + 1 AS next_num "
-                        f"FROM `{SRC_DB}`.`RASKROI` WHERE `RASKROI_NUM` != 999"
-                    )
+                    try:
+                        cur.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`LIST1`")
+                        l1_cols = [r['Field'] for r in cur.fetchall()]
+                        l1_map = {c.strip().lower(): c for c in l1_cols}
+                        c_zak = l1_map.get('заказчи') or l1_map.get('заказчик')
+                        c_zay = l1_map.get('заявка')
+                        if c_zak and c_zay:
+                            cur.execute(
+                                f"SELECT DISTINCT `{c_zay}` AS ZAY FROM `{SRC_DB}`.`LIST1` "
+                                f"WHERE `{c_zak}` IN ({ph_zaks}) AND `{c_zay}` IS NOT NULL",
+                                tuple(current_zaks_set),
+                            )
+                            z_nums = []
+                            for r_z in cur.fetchall():
+                                zs = clean_str(r_z.get('ZAY'))
+                                if zs.endswith('.0'):
+                                    zs = zs[:-2]
+                                if zs.isdigit() and int(zs) not in (0, 999):
+                                    z_nums.append(int(zs))
+                            z_nums = sorted(set(z_nums))
+                            if len(z_nums) == 1:
+                                raskroi_num = z_nums[0]
+                    except Exception:
+                        pass
+
+                if raskroi_num is None:
+                    cur.execute(f"SELECT COALESCE(MAX(`RASKROI_NUM`), 0) + 1 AS next_num FROM `{SRC_DB}`.`RASKROI`")
                     raskroi_num = int(cur.fetchone()['next_num'])
-                    if raskroi_num == 999:
-                        raskroi_num = 1000
+                else:
+                    cur.execute(f"DELETE FROM `{SRC_DB}`.`RASKROI` WHERE `RASKROI_NUM` = %s", (raskroi_num,))
 
                 insert_sql = f"""
                     INSERT INTO `{SRC_DB}`.`RASKROI` (
@@ -2005,21 +2140,21 @@ class RaskroyFrame(ttk.Frame):
                 if rows_to_insert:
                     cur.executemany(insert_sql, rows_to_insert)
 
-                bump_sync_state(
-                    ["RASKROI", "ORDERS"],
-                    note=f"Раскрой № {raskroi_num} ({len(self.current_zaknums)} зак.)",
-                    conn=conn,
-                )
+                if bump_sync_state is not None:
+                    bump_sync_state(["RASKROI", "ORDERS", "SVOD"], note=f"Сохранён раскрой по Заявке № {raskroi_num}", conn=conn)
+
                 conn.commit()
+            conn.close()
 
             self.saved_raskroi_num = raskroi_num
+            self.forced_raskroi_num = raskroi_num
+            self.reload_zayavki_list(select_zay_num=raskroi_num, trigger_load=False)
             self._check_orders_cut_status_in_db(self.current_zaknums)
             self._update_order_status_label()
 
             if self.on_raskroi_saved:
                 self.on_raskroi_saved(self.current_zaknums, raskroi_num, sorted(all_orphaned_zaks))
 
-            svod_note = " (совпадает с № сводной)" if target_svod_num is not None else ""
             orphan_info = (
                 f"\n⚠ Сброшен статус раскроя (требуется перераскрой) для заказов: {', '.join(sorted(all_orphaned_zaks))}"
                 if all_orphaned_zaks else ""
@@ -2027,27 +2162,10 @@ class RaskroyFrame(ttk.Frame):
             messagebox.showinfo(
                 "Раскрой сохранен",
                 f"✅ Раскрой успешно сохранен в базу {SRC_DB}.RASKROI!\n\n"
-                f"Присвоен единый номер раскроя: № {raskroi_num}{svod_note}\n"
+                f"Присвоен единый номер раскроя: № {raskroi_num}\n"
                 f"Заказов в раскрое: {len(self.current_zaknums)} шт. ({', '.join(self.current_zaknums[:6])})\n"
                 f"Записано деталей в RASKROI: {len(rows_to_insert)} шт.\n"
                 f"Статус «Создан раскрой» переведен в ЗЕЛЕНЫЙ.{orphan_info}"
             )
         except Exception as e:
-            if conn:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
             messagebox.showerror("Ошибка сохранения раскроя", f"Не удалось сохранить раскрой в {SRC_DB}.RASKROI:\n{e}")
-        finally:
-            if conn:
-                if got_lock:
-                    try:
-                        with conn.cursor() as cur_u:
-                            cur_u.execute("SELECT RELEASE_LOCK('erp_raskroi_save_lock')")
-                    except Exception:
-                        pass
-                try:
-                    conn.close()
-                except Exception:
-                    pass

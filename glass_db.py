@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 15: glass_db.py (Версия 6.3)
+Модуль 15: glass_db.py (Версия 6.4 — выбор по Заявка № из LIST1 + RASKROI по убыванию)
 Слой БД для раскроя стекла, сэндвича и дистанционных рамок:
 - Справочники CCALC.GLASS_MATERIALS и CCALC.GLASS_FORMULAS (CRUD + импорт Excel)
 - Дополнение таблицы раскроя ПВХ CCALC.RASKROI (GLASS_SAVED, GLASS_METHODS_JSON, GLASS_SAVED_AT)
@@ -692,38 +692,84 @@ def delete_formula_rule(spname: str) -> None:
         conn.close()
 
 
-def get_profile_raskroi_batches(limit: int = 80) -> list[ProfileBatch]:
+def get_profile_raskroi_batches(limit: int = 150) -> list[ProfileBatch]:
+    """
+    Возвращает список производственных заявок по убыванию номера (объединение
+    CCALC.LIST1.заявка NOT IN (0, 999), CCALC.RASKROI.RASKROI_NUM и GLASS_RASKROI_JOBS).
+    """
     conn = connect_db(SRC_DB)
     cur = conn.cursor(buffered=True)
     try:
-        tbl = _resolve_table(cur, SRC_DB, "RASKROI")
-        if not tbl:
-            return []
-        cols = _get_columns(cur, tbl)
-        r_col = cols.get("raskroi_num") or cols.get("raskroy_num") or cols.get("num")
-        z_col = cols.get("zaknum") or cols.get("zakaz") or cols.get("order_num")
-        if not r_col or not z_col:
-            return []
+        saved_nums: set[str] = set()
+        if _resolve_table(cur, SRC_DB, "GLASS_RASKROI_JOBS"):
+            cur.execute("SELECT raskroi_num FROM GLASS_RASKROI_JOBS")
+            saved_nums = {clean_str(r[0]) for r in cur.fetchall() if clean_str(r[0])}
 
-        cur.execute("SELECT raskroi_num FROM GLASS_RASKROI_JOBS")
-        saved_nums = {clean_str(r[0]) for r in cur.fetchall()}
+        by_num: dict[int, set[str]] = {}
 
-        cur.execute(
-            f"""
-            SELECT `{r_col}`, GROUP_CONCAT(DISTINCT `{z_col}` ORDER BY `{z_col}` SEPARATOR ',')
-            FROM `{tbl}`
-            WHERE `{r_col}` IS NOT NULL AND TRIM(CAST(`{r_col}` AS CHAR)) <> ''
-              AND `{z_col}` IS NOT NULL AND TRIM(CAST(`{z_col}` AS CHAR)) <> ''
-            GROUP BY `{r_col}`
-            ORDER BY CAST(`{r_col}` AS UNSIGNED) DESC, `{r_col}` DESC
-            LIMIT %s
-            """,
-            (limit,),
-        )
+        # 1. Все производственные заявки из CCALC.LIST1 (кроме 0 и 999, без алюминия)
+        l1_tbl = _resolve_table(cur, SRC_DB, "LIST1")
+        if l1_tbl:
+            l1_cols = _get_columns(cur, l1_tbl)
+            z_col = l1_cols.get("заказчи") or l1_cols.get("заказчик") or l1_cols.get("zaknum")
+            zay_col = l1_cols.get("заявка")
+            prof_col = l1_cols.get("проф")
+            if z_col and zay_col:
+                p_expr = f"COALESCE(`{prof_col}`, '')" if prof_col else "''"
+                cur.execute(
+                    f"SELECT `{zay_col}`, `{z_col}`, {p_expr} FROM `{l1_tbl}` "
+                    f"WHERE `{zay_col}` IS NOT NULL AND `{z_col}` IS NOT NULL AND TRIM(`{z_col}`) <> ''"
+                )
+                for raw_zay, raw_zk, raw_prof in cur.fetchall():
+                    if clean_str(raw_prof).lower() in ("ав", "алюминий"):
+                        continue
+                    s_zay = clean_str(raw_zay)
+                    if s_zay.endswith(".0"):
+                        s_zay = s_zay[:-2]
+                    if not s_zay.isdigit():
+                        continue
+                    znum = int(s_zay)
+                    if znum in (0, 999):
+                        continue
+                    zk = clean_str(raw_zk)
+                    if zk:
+                        by_num.setdefault(znum, set()).add(zk)
+
+        # 2. Сохранённые раскрои профиля CCALC.RASKROI
+        rtbl = _resolve_table(cur, SRC_DB, "RASKROI")
+        if rtbl:
+            rcols = _get_columns(cur, rtbl)
+            r_col = rcols.get("raskroi_num") or rcols.get("raskroy_num") or rcols.get("num")
+            z_col = rcols.get("zaknum") or rcols.get("zakaz") or rcols.get("order_num")
+            if r_col and z_col:
+                cur.execute(
+                    f"""
+                    SELECT `{r_col}`, GROUP_CONCAT(DISTINCT `{z_col}` ORDER BY `{z_col}` SEPARATOR ',')
+                    FROM `{rtbl}`
+                    WHERE `{r_col}` IS NOT NULL AND TRIM(CAST(`{r_col}` AS CHAR)) <> ''
+                      AND `{z_col}` IS NOT NULL AND TRIM(CAST(`{z_col}` AS CHAR)) <> ''
+                    GROUP BY `{r_col}`
+                    """
+                )
+                for rnum, z_str in cur.fetchall():
+                    rn = clean_str(rnum)
+                    if rn.endswith(".0"):
+                        rn = rn[:-2]
+                    if not rn.isdigit():
+                        continue
+                    znum = int(rn)
+                    if znum in (0, 999):
+                        continue
+                    z_set = by_num.setdefault(znum, set())
+                    for z in str(z_str or "").split(","):
+                        zc = clean_str(z)
+                        if zc:
+                            z_set.add(zc)
+
         batches: list[ProfileBatch] = []
-        for rnum, z_str in cur.fetchall():
-            rn = clean_str(rnum)
-            z_list = [clean_str(z) for z in str(z_str or "").split(",") if clean_str(z)]
+        for znum in sorted(by_num.keys(), reverse=True)[:int(limit)]:
+            rn = str(znum)
+            z_list = sorted(by_num[znum])
             batches.append(
                 ProfileBatch(
                     raskroi_num=rn,
@@ -740,8 +786,10 @@ def get_profile_raskroi_batches(limit: int = 80) -> list[ProfileBatch]:
 
 def resolve_raskroi_num_for_orders(zaknums: list[str]) -> tuple[str | None, list[str]]:
     """
-    Проверяет, к какому раскрою ПВХ (CCALC.RASKROI.RASKROI_NUM) относятся переданные заказы.
-    Возвращает: (единый_raskroi_num_или_None, список_найденных_raskroi_nums).
+    Определяет номер Заявки № (RASKROI_NUM) для переданных заказов:
+      1) Сначала проверяет CCALC.RASKROI;
+      2) Если там ещё нет — проверяет CCALC.LIST1.заявка (исключая 0 и 999).
+    Возвращает: (единый_номер_или_None, список_найденных_номеров).
     """
     clean_z = sorted({clean_str(z) for z in zaknums if clean_str(z)})
     if not clean_z:
@@ -749,21 +797,46 @@ def resolve_raskroi_num_for_orders(zaknums: list[str]) -> tuple[str | None, list
     conn = connect_db(SRC_DB)
     cur = conn.cursor(buffered=True)
     try:
-        tbl = _resolve_table(cur, SRC_DB, "RASKROI")
-        if not tbl:
-            return None, []
-        cols = _get_columns(cur, tbl)
-        r_col = cols.get("raskroi_num") or cols.get("raskroy_num") or cols.get("num")
-        z_col = cols.get("zaknum") or cols.get("zakaz") or cols.get("order_num")
-        if not r_col or not z_col:
-            return None, []
         ph = ", ".join(["%s"] * len(clean_z))
-        cur.execute(
-            f"SELECT DISTINCT `{r_col}` FROM `{tbl}` WHERE `{z_col}` IN ({ph}) AND `{r_col}` IS NOT NULL",
-            tuple(clean_z),
-        )
-        found = [clean_str(r[0]) for r in cur.fetchall() if clean_str(r[0])]
-        return (found[0] if len(found) == 1 else None), found
+
+        # 1. Проверка в CCALC.RASKROI
+        tbl = _resolve_table(cur, SRC_DB, "RASKROI")
+        if tbl:
+            cols = _get_columns(cur, tbl)
+            r_col = cols.get("raskroi_num") or cols.get("raskroy_num") or cols.get("num")
+            z_col = cols.get("zaknum") or cols.get("zakaz") or cols.get("order_num")
+            if r_col and z_col:
+                cur.execute(
+                    f"SELECT DISTINCT `{r_col}` FROM `{tbl}` WHERE `{z_col}` IN ({ph}) AND `{r_col}` IS NOT NULL",
+                    tuple(clean_z),
+                )
+                found = [clean_str(r[0]) for r in cur.fetchall() if clean_str(r[0])]
+                if found:
+                    return (found[0] if len(found) == 1 else None), found
+
+        # 2. Резерв: проверка номера заявки в CCALC.LIST1
+        l1_tbl = _resolve_table(cur, SRC_DB, "LIST1")
+        if l1_tbl:
+            l1_cols = _get_columns(cur, l1_tbl)
+            z_col = l1_cols.get("заказчи") or l1_cols.get("заказчик") or l1_cols.get("zaknum")
+            zay_col = l1_cols.get("заявка")
+            if z_col and zay_col:
+                cur.execute(
+                    f"SELECT DISTINCT `{zay_col}` FROM `{l1_tbl}` WHERE `{z_col}` IN ({ph}) AND `{zay_col}` IS NOT NULL",
+                    tuple(clean_z),
+                )
+                found_zay = []
+                for (raw_z,) in cur.fetchall():
+                    s = clean_str(raw_z)
+                    if s.endswith(".0"):
+                        s = s[:-2]
+                    if s.isdigit() and int(s) not in (0, 999):
+                        found_zay.append(s)
+                found_zay = sorted(set(found_zay))
+                if found_zay:
+                    return (found_zay[0] if len(found_zay) == 1 else None), found_zay
+
+        return None, []
     finally:
         cur.close()
         conn.close()

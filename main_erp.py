@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 4 (Точка входа): main_erp.py (Версия 8.3 — синхронизация ЗП со списком «Заказы»)
+Модуль 4 (Точка входа): main_erp.py (Версия 8.5 — временная кнопка «Миграц. СВОДНЫХ» из СПИСАНИЕ 2007.mdb)
 Главное окно приложения с авторизацией пользователей, разграничением прав доступа
 (CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
 разделов с меню «Настройки» и информационным экраном «Заказы» (точечная коррекция
@@ -18,6 +18,7 @@ import os
 import re
 import threading
 from datetime import date, datetime
+from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -56,6 +57,8 @@ from sync_bus import (
     set_current_user_name,
     bump_sync_state,
     fetch_sync_state,
+    acquire_named_lock,
+    release_named_lock,
 )
 
 step("04. Importing migration_engine")
@@ -709,6 +712,8 @@ class WindowProductionERP(tk.Tk):
         ro = self._is_read_only()
         if hasattr(self, "btn_refresh_access"):
             self.btn_refresh_access.configure(state=tk.DISABLED if ro else tk.NORMAL)
+        if hasattr(self, "btn_migrate_svods"):
+            self.btn_migrate_svods.configure(state=tk.DISABLED if ro else tk.NORMAL)
         if hasattr(self, "btn_add_data"):
             can_add = self._can_access_section("Добавление данных")
             self.btn_add_data.pack_forget()
@@ -817,16 +822,16 @@ class WindowProductionERP(tk.Tk):
         elif section_name == "Учет":
             self.uchet_screen.on_activate()
         elif section_name == "Раскрой":
-            if open_saved_raskroi_num is not None:
+            if hasattr(self.raskroy_screen, "on_activate"):
+                self.raskroy_screen.on_activate(
+                    selected_zaknums=self.selected_zaknums_for_cut,
+                    open_saved_raskroi_num=open_saved_raskroi_num,
+                    forced_raskroi_num=forced_raskroi_num,
+                )
+            elif open_saved_raskroi_num is not None:
                 self.raskroy_screen.load_saved_raskroi_by_num(open_saved_raskroi_num)
             else:
-                try:
-                    self.raskroy_screen.load_and_calculate_for_orders(
-                        self.selected_zaknums_for_cut,
-                        forced_raskroi_num=forced_raskroi_num,
-                    )
-                except TypeError:
-                    self.raskroy_screen.load_and_calculate_for_orders(self.selected_zaknums_for_cut)
+                self.raskroy_screen.load_and_calculate_for_orders(self.selected_zaknums_for_cut)
         elif section_name == "Раскрой стекла":
             sel_rnum = open_saved_raskroi_num if open_saved_raskroi_num is not None else self._get_selected_raskroi_num()
             self.glass_raskroy_screen.on_activate(
@@ -1155,6 +1160,11 @@ class WindowProductionERP(tk.Tk):
                 toolbar, text="📥 Обновить из ACCESS", command=self._on_refresh_from_access
             )
             self.btn_refresh_access.pack(side=tk.RIGHT, padx=4)
+
+            self.btn_migrate_svods = ttk.Button(
+                toolbar, text="📥 Миграц. СВОДНЫХ", command=self._on_migrate_svods_from_access
+            )
+            self.btn_migrate_svods.pack(side=tk.RIGHT, padx=4)
 
         self.btn_add_data = ttk.Button(
             toolbar, text="➕ Добавление данных", command=self.open_migration_dialog
@@ -2514,6 +2524,248 @@ class WindowProductionERP(tk.Tk):
             f"Отгрузки обновлены из 2010.mdb [Лист1]:\n"
             f"• Строк загружено в LIST11: {rows_l11}\n"
             f"• Обновлено отгрузок в LIST1: {upd_l1}",
+            parent=self,
+        )
+
+    # ================== ВРЕМЕННАЯ МИГРАЦИЯ СВОДНЫХ (СПИСАНИЕ 2007.mdb [Лист1] -> LIST1.заявка) ==================
+    @staticmethod
+    def _normalize_zayavka_val(raw_val):
+        """Приводит значение «заявка» из Access к int / None (если пусто) или чистой строке."""
+        s = clean_str(raw_val)
+        if not s:
+            return None, ""
+        if s.endswith(".0"):
+            try:
+                f = float(s)
+                if f.is_integer():
+                    iv = int(f)
+                    return iv, str(iv)
+            except ValueError:
+                pass
+        if s.isdigit():
+            iv = int(s)
+            return iv, str(iv)
+        return s, s
+
+    @classmethod
+    def _sync_zayavka_from_access_2007(cls):
+        """
+        Читает `СПИСАНИЕ 2007.mdb` (таблица `Лист1` / `LIST1`, ReadOnly) и переписывает
+        номера заявок (`заявка`) в `CCALC.LIST1` (а также обновляет `stage_1`: 1 для реальной
+        сводной, 0 для 0 / 999 / пусто). Остальные статусы (`списан`, `stage_2..5`, `RASKROI_NUM`)
+        и таблица `LIST11` не изменяются.
+        """
+        import pyodbc
+
+        mdb_2007 = Path(config_db.ACCESS_DIR) / "СПИСАНИЕ 2007.mdb"
+        if not mdb_2007.exists():
+            raise FileNotFoundError(f"Файл СПИСАНИЕ 2007.mdb не найден: {mdb_2007}")
+
+        acc_conn = None
+        last_err = None
+        for drv in (
+            r"DRIVER={Microsoft Access Driver (*.mdb, *.accdb)};",
+            r"DRIVER={Microsoft Access Driver (*.mdb)};",
+        ):
+            try:
+                acc_conn = pyodbc.connect(f"{drv}DBQ={mdb_2007};ReadOnly=1;", autocommit=True)
+                break
+            except Exception as exc:
+                last_err = exc
+        if acc_conn is None:
+            raise RuntimeError(f"Не удалось открыть {mdb_2007.name} через ODBC Access: {last_err}")
+
+        zayavka_map = {}  # zak_upper -> (zak_orig, db_val, disp_str)
+        try:
+            ac = acc_conn.cursor()
+            tables = [row.table_name for row in ac.tables(tableType="TABLE")]
+            tmap = {str(t).strip().lower(): str(t) for t in tables}
+            tbl_name = tmap.get("лист1") or tmap.get("list1")
+            if not tbl_name:
+                raise RuntimeError(f"В {mdb_2007.name} не найдена таблица [Лист1] / [LIST1].")
+
+            ac.execute(f"SELECT TOP 1 * FROM [{tbl_name}]")
+            cols = [c[0] for c in ac.description]
+            c_zak = next((c for c in cols if c.strip().lower() in ("заказчи", "заказчик", "заказ", "zaknum")), None)
+            c_zay = next((c for c in cols if c.strip().lower() in ("заявка",)), None)
+            if not c_zak or not c_zay:
+                raise RuntimeError(
+                    f"В {mdb_2007.name} [{tbl_name}] не найдены столбцы Заказчи/заявка (найдены: {cols})."
+                )
+
+            ac.execute(f"SELECT [{c_zak}], [{c_zay}] FROM [{tbl_name}] WHERE [{c_zak}] IS NOT NULL")
+            for raw_zk, raw_zay in ac.fetchall():
+                zk = clean_str(raw_zk)
+                if not zk:
+                    continue
+                db_v, disp_s = cls._normalize_zayavka_val(raw_zay)
+                zk_key = zk.upper()
+                if zk_key not in zayavka_map:
+                    zayavka_map[zk_key] = (zk, db_v, disp_s)
+                else:
+                    _prev_zk, prev_v, prev_s = zayavka_map[zk_key]
+                    prev_is_real = isinstance(prev_v, int) and prev_v not in (0, 999)
+                    new_is_real = isinstance(db_v, int) and db_v not in (0, 999)
+                    if new_is_real or (not prev_is_real and disp_s and not prev_s):
+                        zayavka_map[zk_key] = (zk, db_v, disp_s)
+            ac.close()
+        finally:
+            try:
+                acc_conn.close()
+            except Exception:
+                pass
+
+        conn = connect_db(SRC_DB)
+        got_lock = False
+        lock_name = "erp_migrate_svods_lock"
+        try:
+            with conn.cursor(buffered=True) as cur_l:
+                got_lock = acquire_named_lock(cur_l, lock_name, 10)
+            if not got_lock:
+                raise RuntimeError("Другой пользователь сейчас обновляет заявки. Повторите через несколько секунд.")
+
+            updated_cnt = 0
+            unchanged_cnt = 0
+            inserted_cnt = 0
+
+            with conn.cursor(buffered=True) as cur:
+                cur.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`LIST1`")
+                l1_cols = [r[0] for r in cur.fetchall()]
+                l1_map = {c.strip().lower(): c for c in l1_cols}
+                k_col = l1_map.get("заказчи") or l1_map.get("заказчик") or l1_map.get("заказ") or l1_map.get("zaknum")
+                z_col = l1_map.get("заявка")
+                has_stage1 = "stage_1" in l1_map
+                if not k_col or not z_col:
+                    raise RuntimeError(f"В {SRC_DB}.LIST1 не найдены обязательные столбцы Заказчи / заявка.")
+
+                sel_st1 = ", `stage_1`" if has_stage1 else ", 0"
+                cur.execute(
+                    f"SELECT `{k_col}`, `{z_col}`{sel_st1} FROM `{SRC_DB}`.`LIST1` "
+                    f"WHERE `{k_col}` IS NOT NULL AND TRIM(`{k_col}`) <> ''"
+                )
+                existing_l1 = {}
+                for row_zk, row_zay, row_st1 in cur.fetchall():
+                    rzk = clean_str(row_zk)
+                    if not rzk:
+                        continue
+                    _, cur_disp = cls._normalize_zayavka_val(row_zay)
+                    existing_l1[rzk.upper()] = (rzk, cur_disp, 1 if is_non_zero_flag(row_st1) else 0)
+
+                upd_batch = []
+                ins_batch = []
+                for zk_key, (acc_zk, db_v, disp_s) in zayavka_map.items():
+                    new_st1 = 1 if (isinstance(db_v, int) and db_v not in (0, 999)) else 0
+                    if zk_key in existing_l1:
+                        orig_zk, cur_disp, cur_st1 = existing_l1[zk_key]
+                        if cur_disp != disp_s or (has_stage1 and cur_st1 != new_st1):
+                            if has_stage1:
+                                upd_batch.append((db_v, new_st1, orig_zk))
+                            else:
+                                upd_batch.append((db_v, orig_zk))
+                            updated_cnt += 1
+                        else:
+                            unchanged_cnt += 1
+                    elif disp_s:
+                        if has_stage1:
+                            ins_batch.append((acc_zk, db_v, new_st1))
+                        else:
+                            ins_batch.append((acc_zk, db_v))
+                        inserted_cnt += 1
+
+                if upd_batch:
+                    if has_stage1:
+                        sql_u = f"UPDATE `{SRC_DB}`.`LIST1` SET `{z_col}` = %s, `stage_1` = %s WHERE TRIM(`{k_col}`) = %s"
+                    else:
+                        sql_u = f"UPDATE `{SRC_DB}`.`LIST1` SET `{z_col}` = %s WHERE TRIM(`{k_col}`) = %s"
+                    for i in range(0, len(upd_batch), 300):
+                        cur.executemany(sql_u, upd_batch[i:i + 300])
+
+                if ins_batch:
+                    if has_stage1:
+                        sql_i = f"INSERT INTO `{SRC_DB}`.`LIST1` (`{k_col}`, `{z_col}`, `stage_1`) VALUES (%s, %s, %s)"
+                    else:
+                        sql_i = f"INSERT INTO `{SRC_DB}`.`LIST1` (`{k_col}`, `{z_col}`) VALUES (%s, %s)"
+                    for i in range(0, len(ins_batch), 300):
+                        cur.executemany(sql_i, ins_batch[i:i + 300])
+
+            if updated_cnt > 0 or inserted_cnt > 0:
+                bump_sync_state(
+                    ["ORDERS", "SVOD"],
+                    note=f"Миграц. СВОДНЫХ из СПИСАНИЕ 2007.mdb (обн: {updated_cnt}, доб: {inserted_cnt})",
+                    conn=conn,
+                )
+            conn.commit()
+            return {
+                "total_access": len(zayavka_map),
+                "updated": updated_cnt,
+                "inserted": inserted_cnt,
+                "unchanged": unchanged_cnt,
+            }
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            if got_lock:
+                release_named_lock(conn, lock_name)
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _on_migrate_svods_from_access(self):
+        if self._is_read_only():
+            return
+        if not messagebox.askyesno(
+            "Миграция сводных из ACCESS",
+            "Переписать номера заявок (`заявка`) в CCALC.LIST1 из базы Access\n"
+            "«СПИСАНИЕ 2007.mdb» [Лист1]?\n\n"
+            "• Обновятся номера заявок (сводных) и этап [2] Сводная.\n"
+            "• Остальные статусы, номера раскроев и даты отгрузки (LIST11) не затрагиваются.",
+            parent=self,
+        ):
+            return
+
+        self.btn_migrate_svods.configure(state=tk.DISABLED, text="⏳ Миграц. СВОДНЫХ...")
+        self.lbl_vybor_status.configure(text="Чтение СПИСАНИЕ 2007.mdb [Лист1] → CCALC.LIST1.заявка...")
+
+        def _worker():
+            try:
+                stats = self._sync_zayavka_from_access_2007()
+                self.after(0, lambda s=stats: self._on_migrate_svods_done(s, None))
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._on_migrate_svods_done(None, e))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_migrate_svods_done(self, stats, error):
+        if not self.winfo_exists():
+            return
+        if hasattr(self, "btn_migrate_svods"):
+            self.btn_migrate_svods.configure(
+                state=tk.DISABLED if self._is_read_only() else tk.NORMAL,
+                text="📥 Миграц. СВОДНЫХ",
+            )
+        if error:
+            self.lbl_vybor_status.configure(text="Ошибка миграции сводных из СПИСАНИЕ 2007.mdb")
+            messagebox.showerror("Ошибка миграции сводных", str(error), parent=self)
+            return
+
+        self.load_orders_data(preserve_view=True)
+        if self._active_section == "Сводная":
+            try:
+                self.svodnaya_screen.refresh_all()
+            except Exception:
+                pass
+        messagebox.showinfo(
+            "Миграция сводных завершена",
+            f"Номера заявок переписаны из СПИСАНИЕ 2007.mdb [Лист1] → CCALC.LIST1:\n"
+            f"• Прочитано заказов в Access: {stats['total_access']:,}\n"
+            f"• Обновлено заявок в LIST1: {stats['updated']:,}\n"
+            f"• Добавлено новых строк в LIST1: {stats['inserted']:,}\n"
+            f"• Без изменений: {stats['unchanged']:,}",
             parent=self,
         )
 

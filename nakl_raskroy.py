@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 12: nakl_raskroy.py (v6.6 / NAKL6.6-ERP — Термо 100×35 + A4: кол.1=75мм, крупный профиль/упл./штапик)
+Модуль 12: nakl_raskroy.py (v6.8 / NAKL6.8-ERP — сортировка «По группам»: длина макс→мин, № констр., пары Л-П / В-Н)
 Движок термоэтикеток (100x35 мм, HPRT LPG4) с чистой векторной генерацией эскизов
 из MySQL (`CCALC`.`BASE7`, `BASE8`, `BASE3`, `BASE6`) и прямой GDI-печатью:
   - контуры рам, порогов, импостов, штульпов, створок и арок (GEOMETRY);
@@ -67,11 +67,11 @@ except ImportError:
     MISSING_DEPS.append("pypdfium2")
 
 
-VERSION = 'NAKL6.6-ERP'
+VERSION = 'NAKL6.8-ERP'
 DEFAULT_PRINTER = 'HPRT LPG4'
 LAYOUT_FILE = Path(__file__).with_name('label_layout.json')
 
-ORIENT_ORDER = {'В': 0, 'Н': 1, 'Л': 2, 'П': 3}
+ORIENT_ORDER = {'Л': 0, 'П': 1, 'В': 2, 'Н': 3}
 
 DOOR_SASH_TOKENS = ('двер', 'т118', 't118', 'т94', 't94')
 DOOR_HINGE_INCLUDE = (
@@ -1318,6 +1318,132 @@ def fetch_saved_raskrois_summary():
                 pass
 
 
+def fetch_zayavki_summary(limit=200):
+    """
+    Возвращает список производственных заявок по убыванию номера (исключая 0 и 999):
+      [{'zayavka_num': int, 'RASKROI_NUM': int, 'zaknums': [...], 'zaks': '...',
+        'orders_cnt': int, 'parts_cnt': int, 'has_raskroi': bool,
+        'has_glass': bool, 'created_at': str}]
+    Источники: CCALC.LIST1 (заявка) + CCALC.RASKROI (RASKROI_NUM) + CCALC.GLASS_RASKROI_JOBS.
+    """
+    conn = None
+    try:
+        conn = connect_db(SRC_DB)
+        by_num = {}
+
+        with conn.cursor(dictionary=True, buffered=True) as cur:
+            # 1. Заявки из CCALC.LIST1
+            cur.execute(f"SHOW TABLES FROM `{SRC_DB}` LIKE 'LIST1'")
+            if cur.fetchone():
+                cur.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`LIST1`")
+                cols = [r['Field'] for r in cur.fetchall()]
+                cmap = {c.strip().lower(): c for c in cols}
+                c_zak = cmap.get('заказчи') or cmap.get('заказчик') or cols[0]
+                c_zay = cmap.get('заявка')
+                c_prof = cmap.get('проф')
+                if c_zay:
+                    sel_prof = f"COALESCE(`{c_prof}`, '')" if c_prof else "''"
+                    cur.execute(f"""
+                        SELECT `{c_zay}` AS ZAY, `{c_zak}` AS ZK, {sel_prof} AS PROF
+                        FROM `{SRC_DB}`.`LIST1`
+                        WHERE `{c_zay}` IS NOT NULL
+                          AND `{c_zak}` IS NOT NULL AND TRIM(`{c_zak}`) <> ''
+                    """)
+                    for r in cur.fetchall():
+                        if clean_str(r.get('PROF')).lower() in ('ав', 'алюминий'):
+                            continue
+                        z_raw = clean_str(r.get('ZAY'))
+                        if z_raw.endswith('.0'):
+                            z_raw = z_raw[:-2]
+                        if not z_raw.isdigit():
+                            continue
+                        z_num = int(z_raw)
+                        if z_num in (0, 999):
+                            continue
+                        zk = clean_str(r.get('ZK'))
+                        if not zk:
+                            continue
+                        rec = by_num.setdefault(z_num, {
+                            'zayavka_num': z_num,
+                            'zak_set': set(),
+                            'parts_cnt': 0,
+                            'has_raskroi': False,
+                            'has_glass': False,
+                            'created_at': '',
+                        })
+                        rec['zak_set'].add(zk)
+
+            # 2. Сохранённые раскрои профиля CCALC.RASKROI
+            cur.execute(f"SHOW TABLES FROM `{SRC_DB}` LIKE 'RASKROI'")
+            if cur.fetchone():
+                cur.execute(f"""
+                    SELECT RASKROI_NUM, MAX(CREATED_AT) AS created_at,
+                           GROUP_CONCAT(DISTINCT ZAKNUM ORDER BY ZAKNUM SEPARATOR ',') AS zaks,
+                           COUNT(*) AS parts_cnt
+                    FROM `{SRC_DB}`.`RASKROI`
+                    WHERE RASKROI_NUM IS NOT NULL
+                    GROUP BY RASKROI_NUM
+                """)
+                for r in cur.fetchall():
+                    s_rn = clean_str(r.get('RASKROI_NUM'))
+                    if s_rn.endswith('.0'):
+                        s_rn = s_rn[:-2]
+                    if not s_rn.isdigit():
+                        continue
+                    z_num = int(s_rn)
+                    if z_num in (0, 999):
+                        continue
+                    rec = by_num.setdefault(z_num, {
+                        'zayavka_num': z_num,
+                        'zak_set': set(),
+                        'parts_cnt': 0,
+                        'has_raskroi': False,
+                        'has_glass': False,
+                        'created_at': '',
+                    })
+                    rec['has_raskroi'] = True
+                    rec['parts_cnt'] = int(r.get('parts_cnt') or 0)
+                    rec['created_at'] = str(r.get('created_at') or '')[:10]
+                    for zk in str(r.get('zaks') or '').split(','):
+                        zk_c = clean_str(zk)
+                        if zk_c:
+                            rec['zak_set'].add(zk_c)
+
+            # 3. Сохранённые раскрои стекла CCALC.GLASS_RASKROI_JOBS
+            cur.execute(f"SHOW TABLES FROM `{SRC_DB}` LIKE 'GLASS_RASKROI_JOBS'")
+            if cur.fetchone():
+                cur.execute(f"SELECT raskroi_num FROM `{SRC_DB}`.`GLASS_RASKROI_JOBS`")
+                for r in cur.fetchall():
+                    s_gn = clean_str(r.get('raskroi_num'))
+                    if s_gn.isdigit():
+                        z_num = int(s_gn)
+                        if z_num in by_num:
+                            by_num[z_num]['has_glass'] = True
+
+        result = []
+        for z_num in sorted(by_num.keys(), reverse=True)[:int(limit)]:
+            rec = by_num[z_num]
+            z_list = sorted(rec['zak_set'])
+            result.append({
+                'zayavka_num': z_num,
+                'RASKROI_NUM': z_num,
+                'zaknums': z_list,
+                'zaks': ', '.join(z_list),
+                'orders_cnt': len(z_list),
+                'parts_cnt': rec['parts_cnt'],
+                'has_raskroi': rec['has_raskroi'],
+                'has_glass': rec['has_glass'],
+                'created_at': rec['created_at'],
+            })
+        return result
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def fetch_parts(zaknums):
     z_list = [zaknums.strip()] if isinstance(zaknums, str) and zaknums.strip() else (
         [str(z).strip() for z in (zaknums or []) if str(z).strip()] if not isinstance(zaknums, str) else []
@@ -1441,7 +1567,7 @@ def fetch_parts_by_raskroi(raskroi_num):
 
             if zaknums:
                 cur_src.execute(
-                    f"SELECT ZAKNUM, KONID, ELEMID, OBJID, RAMAID, BARCODE, "
+                    f"SELECT ZAKNUM, KONID, KONNUM, NUMIZDELIE, ELEMID, OBJID, RAMAID, BARCODE, "
                     f"ORIENT, ORIENT2, RUCHKA, ZAMOK, DUGA, PROFILTYPE, MATNAME, MATCOLOR, "
                     f"LENGTH, ANGLE_L, ANGLE_R FROM `{SRC_DB}`.`BASE7` "
                     f"WHERE ZAKNUM IN ({ph}) AND PROFILTYPE IN (1, 2, 3)",
@@ -1494,7 +1620,9 @@ def fetch_parts_by_raskroi(raskroi_num):
                     rec = dict(ws)
                 else:
                     rec = {
-                        'ZAKNUM': zk, 'KONID': kid, 'OBJID': r.get('OBJID') or b7.get('OBJID'),
+                        'ZAKNUM': zk, 'KONID': kid, 'KONNUM': r.get('KONNUM') or b7.get('KONNUM'),
+                        'NUMIZDELIE': b7.get('NUMIZDELIE') or 1,
+                        'OBJID': r.get('OBJID') or b7.get('OBJID'),
                         'ELEMID': el, 'RAMAID': r.get('RAMAID') or b7.get('RAMAID'), 'DETAL': bc,
                         'PROFILTYPE': r.get('PROFILTYPE') or b7.get('PROFILTYPE'),
                         'GRI': _infer_gri(r.get('PROFILTYPE'), r.get('MATNAME')),
@@ -1525,29 +1653,150 @@ def fetch_parts_by_raskroi(raskroi_num):
 
 # ================= СОРТИРОВКА, QR И СБОРКА PDF =================
 def sort_for_print(parts, keep_raskroi_order=False):
+    """
+    Очередность печати этикеток в «Задания в цех»:
+      - По раскрою (keep_raskroi_order=True): сохраняет порядок раскроя из RASKROI.
+      - По группам (keep_raskroi_order=False):
+          РАМЫ -> СТВОРКИ -> ИМПОСТА -> ШТУЛЬПЫ -> ПОРОГИ.
+          Внутри каждой группы:
+            1) длина детали (LENGTH) от максимальной к минимальной;
+            2) далее по номеру конструкции (KONID / KONNUM);
+            3) для РАМЫ и СТВОРКИ — парование противоположных сторон:
+               лево-право (Л, П), верх-низ (В, Н). При равной длине сначала Л-П, затем В-Н.
+    """
     allowed = {'r', 's', '3', 'п', 'ш', 'w', 't', 'т'}
-    gri_of = lambda p: str(p.get('GRI') or '').strip().lower()
-    to_int = lambda v: int(v) if str(v).isdigit() else 10**9
+    gri_of = lambda p: clean_str(p.get('GRI')).lower()
+
+    def _to_int(v, default=10**9):
+        s = clean_str(v)
+        if s.endswith('.0'):
+            s = s[:-2]
+        return int(s) if s.isdigit() else default
+
+    def _kon_int(p):
+        for k in ('KONID', 'KONNUM'):
+            val = _to_int(p.get(k), default=None)
+            if val is not None:
+                return val
+        return 10**9
+
+    def _len_val(p):
+        try:
+            return round(float(str(p.get('LENGTH') or 0).replace(',', '.').strip()), 1)
+        except (TypeError, ValueError):
+            return 0.0
 
     filtered = [
         p for p in parts
         if gri_of(p) in allowed
-        or 'штульп' in str(p.get('MATNAME') or '').lower()
-        or 'порог' in str(p.get('MATNAME') or '').lower()
+        or 'штульп' in clean_str(p.get('MATNAME')).lower()
+        or 'порог' in clean_str(p.get('MATNAME')).lower()
     ]
     if keep_raskroi_order:
         return [('РАСКРОЙ', filtered)] if filtered else []
 
-    key_rs = lambda p: (
-        str(p.get('ZAKNUM') or ''), to_int(p.get('KONID')), to_int(p.get('NUMIZDELIE')), to_int(p.get('OBJID')),
-        ORIENT_ORDER.get(str(p.get('ORIENT') or '').strip(), 99), str(p.get('DETAL') or ''),
-    )
+    def _group_of(p):
+        g = gri_of(p)
+        m = clean_str(p.get('MATNAME')).lower()
+        if g == 'п' or 'порог' in m:
+            return 'ПОРОГИ'
+        if g in ('ш', 'w', 't', 'т') or 'штульп' in m:
+            return 'ШТУЛЬПЫ'
+        if g == 'r':
+            return 'РАМЫ'
+        if g == 's':
+            return 'СТВОРКИ'
+        if g == '3':
+            return 'ИМПОСТА'
+        return 'ШТУЛЬПЫ'
+
+    def _sort_paired_group(items):
+        lr_buckets = {}  # (zak, kon, izd, rama, obj) -> {'first': [Л...], 'second': [П...]}
+        vn_buckets = {}  # (zak, kon, izd, rama, obj) -> {'first': [В...], 'second': [Н...]}
+        other_items = []
+
+        for p in items:
+            bkey = (
+                clean_str(p.get('ZAKNUM')),
+                _kon_int(p),
+                _to_int(p.get('NUMIZDELIE'), default=1),
+                _to_int(p.get('RAMAID'), default=0),
+                _to_int(p.get('OBJID'), default=0),
+            )
+            orr = clean_str(p.get('ORIENT')).upper()
+            if orr in ('Л', 'П'):
+                bk = lr_buckets.setdefault(bkey, {'first': [], 'second': []})
+                bk['first' if orr == 'Л' else 'second'].append(p)
+            elif orr in ('В', 'Н'):
+                bk = vn_buckets.setdefault(bkey, {'first': [], 'second': []})
+                bk['first' if orr == 'В' else 'second'].append(p)
+            else:
+                other_items.append(p)
+
+        units = []
+
+        def _emit_pairs(buckets, axis_order):
+            for bkey, sides in buckets.items():
+                zak, kon, izd, rama, obj = bkey
+                s1 = sorted(sides['first'],  key=lambda p: (-_len_val(p), clean_str(p.get('DETAL'))))
+                s2 = sorted(sides['second'], key=lambda p: (-_len_val(p), clean_str(p.get('DETAL'))))
+                n_pairs = max(len(s1), len(s2))
+                for i in range(n_pairs):
+                    pair = []
+                    if i < len(s1):
+                        pair.append(s1[i])
+                    if i < len(s2):
+                        pair.append(s2[i])
+                    lens = [_len_val(x) for x in pair]
+                    skey = (-max(lens), kon, zak, izd, rama, obj, axis_order, -min(lens), i)
+                    units.append((skey, pair))
+
+        _emit_pairs(lr_buckets, axis_order=0)  # 0: лево-право (Л, П)
+        _emit_pairs(vn_buckets, axis_order=1)  # 1: верх-низ   (В, Н)
+
+        for idx_o, p in enumerate(other_items):
+            l_v = _len_val(p)
+            skey = (
+                -l_v,
+                _kon_int(p),
+                clean_str(p.get('ZAKNUM')),
+                _to_int(p.get('NUMIZDELIE'), default=1),
+                _to_int(p.get('RAMAID'), default=0),
+                _to_int(p.get('OBJID'), default=0),
+                2,
+                -l_v,
+                idx_o,
+            )
+            units.append((skey, [p]))
+
+        units.sort(key=lambda u: u[0])
+        return [p for _, pair in units for p in pair]
+
+    def _sort_simple_group(items):
+        return sorted(
+            items,
+            key=lambda p: (
+                -_len_val(p),
+                _kon_int(p),
+                clean_str(p.get('ZAKNUM')),
+                _to_int(p.get('NUMIZDELIE'), default=1),
+                _to_int(p.get('RAMAID'), default=0),
+                _to_int(p.get('OBJID'), default=0),
+                ORIENT_ORDER.get(clean_str(p.get('ORIENT')).upper(), 99),
+                clean_str(p.get('DETAL')),
+            ),
+        )
+
+    by_grp = {'РАМЫ': [], 'СТВОРКИ': [], 'ИМПОСТА': [], 'ШТУЛЬПЫ': [], 'ПОРОГИ': []}
+    for p in filtered:
+        by_grp[_group_of(p)].append(p)
+
     groups = [
-        ('РАМЫ',    sorted([p for p in filtered if gri_of(p) == 'r'], key=key_rs)),
-        ('СТВОРКИ', sorted([p for p in filtered if gri_of(p) == 's'], key=key_rs)),
-        ('ИМПОСТА', [p for p in filtered if gri_of(p) == '3']),
-        ('ШТУЛЬПЫ', [p for p in filtered if gri_of(p) not in ('r', 's', '3', 'п')]),
-        ('ПОРОГИ',  [p for p in filtered if gri_of(p) == 'п']),
+        ('РАМЫ',    _sort_paired_group(by_grp['РАМЫ'])),
+        ('СТВОРКИ', _sort_paired_group(by_grp['СТВОРКИ'])),
+        ('ИМПОСТА', _sort_simple_group(by_grp['ИМПОСТА'])),
+        ('ШТУЛЬПЫ', _sort_simple_group(by_grp['ШТУЛЬПЫ'])),
+        ('ПОРОГИ',  _sort_simple_group(by_grp['ПОРОГИ'])),
     ]
     return [(n, lst) for n, lst in groups if lst]
 

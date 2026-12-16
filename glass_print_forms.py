@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 18: glass_print_forms.py (Версия 6.7)
+Модуль 18: glass_print_forms.py (Версия 6.8 — поддержка Заявка № из LIST1)
 Векторные печатные формы A4 для ч/б лазерного принтера (раздел «Задания в цех»):
   1. Дистанция (книжная A4: все СП раскроя ПВХ, чистый ч/б без подложек,
      SHPROSS -> Ш, солар->S, энерго->i, L/H 9.5pt Bold, столбец Арфа, сортировка)
@@ -521,6 +521,20 @@ def fetch_all_sp_packets(
                     )
                     z_list = [clean_str(r[0]) for r in cur.fetchall() if clean_str(r[0])]
 
+        if not z_list and rnum_str:
+            l1_tbl = _resolve_table(cur, SRC_DB, "LIST1")
+            if l1_tbl:
+                l1_cols = _get_columns(cur, l1_tbl)
+                lz_col = l1_cols.get("заказчи") or l1_cols.get("заказчик") or l1_cols.get("zaknum")
+                lzay_col = l1_cols.get("заявка")
+                if lz_col and lzay_col:
+                    cur.execute(
+                        f"SELECT DISTINCT `{lz_col}` FROM `{l1_tbl}` "
+                        f"WHERE TRIM(CAST(`{lzay_col}` AS CHAR)) = %s ORDER BY `{lz_col}`",
+                        (rnum_str,),
+                    )
+                    z_list = [clean_str(r[0]) for r in cur.fetchall() if clean_str(r[0])]
+
         if not z_list:
             return [], []
 
@@ -1027,7 +1041,7 @@ def generate_glass_cutting_pdf(
         c.setFillColor(colors.black)
         c.setStrokeColor(colors.black)
         c.setFont(FONT_BOLD, 9.5)
-        c.drawString(margin_l, y_top - 4.2 * mm, f"Раскрой №{rnum} [{b_code}]")
+        c.drawString(margin_l, y_top - 4.2 * mm, f"Заявка №{rnum} [{b_code}]")
         c.setFont(FONT_BOLD, 13.0)
         c.drawCentredString(page_w / 2.0, y_top - 4.4 * mm, f"{sw}.0 x {sh_h}.0 x 1")
         c.setFont(FONT_BOLD, 11.5)

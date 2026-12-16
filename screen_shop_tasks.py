@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 13: screen_shop_tasks.py (Версия 6.8 — выбор формата «Этикетки раскрой»: Термо 100×35 / Бумага A4)
+Модуль 13: screen_shop_tasks.py (Версия 6.9 — переход с «Раскрой №» на «Заявка №», по умолчанию «Нет»)
 Экран раздела «Задания в цех» (ShopTasksFrame).
 Подключены 4 печатные формы в едином левом реестре:
   1. Этикетки раскрой       — термоэтикетки 100×35 (по умолчанию) или бумага A4 (205×36, 8/лист, принтер ПК по умолчанию)
@@ -106,8 +106,8 @@ class ShopTasksFrame(ttk.Frame):
         if self.on_back_to_vybor:
             ttk.Button(src_bar, text="← К Заказам", command=self.on_back_to_vybor).pack(side=tk.LEFT, padx=(0, 8))
 
-        ttk.Label(src_bar, text="Раскрой №:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
-        self.var_raskroi = tk.StringVar(value="")
+        ttk.Label(src_bar, text="Заявка №:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        self.var_raskroi = tk.StringVar(value="Нет")
         self.cmb_raskroi = ttk.Combobox(
             src_bar, textvariable=self.var_raskroi, state="readonly", width=36, font=("Segoe UI", 9)
         )
@@ -116,7 +116,7 @@ class ShopTasksFrame(ttk.Frame):
 
         ttk.Button(
             src_bar, text="🔄", width=3,
-            command=lambda: self.load_saved_raskrois_list(auto_select=False)
+            command=lambda: self.load_saved_raskrois_list(select_raskroi_num=self.current_raskroi_num, auto_select=False)
         ).pack(side=tk.LEFT, padx=(0, 8))
 
         ttk.Separator(src_bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=4)
@@ -378,7 +378,7 @@ class ShopTasksFrame(ttk.Frame):
 
         self.image_label = tk.Label(
             self.preview_wrap, bg="#e2e8f0", fg="#334155", font=("Segoe UI", 10, "bold"),
-            text=self._init_error or "Выберите сохранённый раскрой или заказ для предпросмотра печатной формы",
+            text=self._init_error or "Выберите Заявку № или заказ для предпросмотра печатной формы",
             justify=tk.CENTER,
         )
         self.image_label.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
@@ -492,7 +492,7 @@ class ShopTasksFrame(ttk.Frame):
         if self.current_raskroi_num is None:
             messagebox.showwarning(
                 "Нет раскроя",
-                "Выберите сохранённый Раскрой № в верхнем списке.",
+                "Выберите Заявку № в верхнем списке.",
                 parent=self,
             )
             return
@@ -506,7 +506,7 @@ class ShopTasksFrame(ttk.Frame):
         if loaded is None or not loaded.active_result_by_batch:
             messagebox.showwarning(
                 "Нет сохраненного раскроя стекла",
-                f"Для Раскроя ПВХ № {self.current_raskroi_num} раскрой стекла еще не сохранен.\n"
+                f"Для Заявки № {self.current_raskroi_num} раскрой стекла еще не сохранен.\n"
                 "Выполните и нажмите «💾 Сохранить раскрой» в разделе «Раскрой стекла».",
                 parent=self,
             )
@@ -529,10 +529,10 @@ class ShopTasksFrame(ttk.Frame):
             return
         self.load_saved_raskrois_list(
             select_raskroi_num=select_raskroi_num,
-            auto_select=(select_raskroi_num is not None or not selected_zaknums)
+            auto_select=False,
         )
         if select_raskroi_num is None and selected_zaknums:
-            self.var_raskroi.set("")
+            self.var_raskroi.set("Нет")
             self.current_raskroi_num = None
             self.zak_entry.delete(0, tk.END)
             self.zak_entry.insert(0, ", ".join(selected_zaknums))
@@ -552,47 +552,61 @@ class ShopTasksFrame(ttk.Frame):
         self._sync_toolbar_for_form()
         self.rebuild_preview(reset_page=True)
 
-    def load_saved_raskrois_list(self, select_raskroi_num=None, auto_select=True):
-        self.raskroi_rows_meta, self.raskroi_label_to_num = [], {}
+    def load_saved_raskrois_list(self, select_raskroi_num=None, auto_select=False):
+        self.raskroi_rows_meta, self.raskroi_label_to_num = [], {"Нет": None}
         try:
-            self.raskroi_rows_meta = nr.fetch_saved_raskrois_summary()
+            self.raskroi_rows_meta = nr.fetch_zayavki_summary()
         except Exception as e:
-            self.lbl_status.configure(text=f"Ошибка чтения {SRC_DB}.RASKROI: {e}", foreground="#b91c1c")
+            self.lbl_status.configure(text=f"Ошибка чтения заявок из {SRC_DB}: {e}", foreground="#b91c1c")
             return
 
-        labels, target_label = [], None
+        labels = ["Нет"]
+        target_label = "Нет"
+        sel_str = str(select_raskroi_num).strip() if select_raskroi_num is not None else ""
         for r in self.raskroi_rows_meta:
-            rnum = int(r["RASKROI_NUM"])
-            dt_str = str(r.get("created_at") or "")[:10]
+            znum = int(r["zayavka_num"])
             zaks = str(r.get("zaks") or "")
-            if len(zaks) > 26:
-                zaks = zaks[:25] + "…"
-            lbl = f"№ {rnum} | {dt_str} | {zaks} ({r.get('parts_cnt', 0)} дет.)"
+            if len(zaks) > 22:
+                zaks = zaks[:21] + "…"
+            marks = ("✓П " if r.get("has_raskroi") else "") + ("✓С " if r.get("has_glass") else "")
+            lbl = f"№ {znum} | {marks}{r.get('orders_cnt', 0)} зак. | {zaks}"
             labels.append(lbl)
-            self.raskroi_label_to_num[lbl] = rnum
-            if select_raskroi_num is not None and int(select_raskroi_num) == rnum:
+            self.raskroi_label_to_num[lbl] = znum
+            if sel_str and sel_str == str(znum):
                 target_label = lbl
 
         self.cmb_raskroi.configure(values=labels)
-        if target_label is None and auto_select and labels:
-            target_label = labels[0]
-        if target_label:
-            self.var_raskroi.set(target_label)
-            self.on_raskroi_combo_selected()
+        if target_label == "Нет" and auto_select and len(labels) > 1:
+            target_label = labels[1]
+        self.var_raskroi.set(target_label)
+        self.on_raskroi_combo_selected()
 
     def on_raskroi_combo_selected(self, _event=None):
-        rnum = self.raskroi_label_to_num.get(self.var_raskroi.get())
-        if rnum is None:
+        znum = self.raskroi_label_to_num.get(self.var_raskroi.get())
+        if znum is None:
+            self.current_raskroi_num = None
+            self.current_zaknums = []
+            self.recs = []
+            self.geom_cache = {}
+            self.is_raskroi_source = False
+            self.current_title_tag = "DEMO"
+            self.zak_entry.delete(0, tk.END)
+            if self.active_form_id == "sp_cutting":
+                self._refresh_cut_materials_combo()
+            self._clear_preview("Выберите Заявку № в списке выше или введите номер заказа.")
+            self.lbl_status.configure(text="Заявка №: Нет — выберите заявку или заказ", foreground="#475569")
             return
-        meta = next((r for r in self.raskroi_rows_meta if int(r["RASKROI_NUM"]) == rnum), {})
-        zaks_str = str(meta.get("zaks") or "")
+
+        meta = next((r for r in self.raskroi_rows_meta if int(r["zayavka_num"]) == znum), {})
+        zaks_list = list(meta.get("zaknums") or [])
+        zaks_str = ", ".join(zaks_list)
         self.zak_entry.delete(0, tk.END)
         self.zak_entry.insert(0, zaks_str)
-        self.current_raskroi_num = rnum
-        self.current_zaknums = [z.strip() for z in re.split(r"[,;\s]+", zaks_str) if z.strip()]
+        self.current_raskroi_num = znum
+        self.current_zaknums = zaks_list
         if self.active_form_id == "sp_cutting":
             self._refresh_cut_materials_combo()
-        self.load_raskroi(rnum)
+        self.load_raskroi(znum)
 
     def _on_entry_ctrl_key(self, event):
         ks, kc = event.keysym.lower(), event.keycode
@@ -619,7 +633,7 @@ class ShopTasksFrame(ttk.Frame):
             self.lbl_status.configure(text=f"Скопировано в буфер: {zak}", foreground="#15803d")
 
     def select_zak(self, zak):
-        self.var_raskroi.set("")
+        self.var_raskroi.set("Нет")
         self.current_raskroi_num = None
         self.zak_entry.delete(0, tk.END)
         self.zak_entry.insert(0, zak)
@@ -630,7 +644,7 @@ class ShopTasksFrame(ttk.Frame):
         raw = self.zak_entry.get().strip()
         if not raw:
             return
-        self.var_raskroi.set("")
+        self.var_raskroi.set("Нет")
         self.current_raskroi_num = None
         z_list = [z.strip() for z in re.split(r"[,;\s]+", raw) if z.strip()]
         self.current_zaknums = z_list
@@ -641,18 +655,21 @@ class ShopTasksFrame(ttk.Frame):
             return
         self.current_raskroi_num = int(raskroi_num)
         self.is_raskroi_source = True
-        self.current_title_tag = f"RASKROI_{int(raskroi_num):04d}"
+        self.current_title_tag = f"ZAYAVKA_{int(raskroi_num):04d}"
 
         if self.active_form_id == "labels_raskroy":
             try:
                 self.recs = nr.fetch_parts_by_raskroi(raskroi_num)
+                if not self.recs and self.current_zaknums:
+                    self.is_raskroi_source = False
+                    self.recs = nr.fetch_parts(self.current_zaknums)
             except Exception as e:
-                messagebox.showerror("Ошибка БД", f"Не удалось загрузить раскрой № {raskroi_num}:\n{e}")
+                messagebox.showerror("Ошибка БД", f"Не удалось загрузить заявку № {raskroi_num}:\n{e}")
                 return
             if not self.recs:
                 self.geom_cache = {}
-                self.lbl_status.configure(text=f"В раскрое № {raskroi_num} нет деталей для этикеток", foreground="#b45309")
-                self._clear_preview("Нет деталей в выбранном раскрое")
+                self.lbl_status.configure(text=f"По заявке № {raskroi_num} нет деталей для этикеток", foreground="#b45309")
+                self._clear_preview("Нет деталей по выбранной заявке")
                 return
             self.geom_cache = nr.fetch_geometries_for_parts(self.recs)
         else:
@@ -731,10 +748,13 @@ class ShopTasksFrame(ttk.Frame):
             if self.current_raskroi_num is not None:
                 try:
                     self.recs = nr.fetch_parts_by_raskroi(self.current_raskroi_num)
+                    if not self.recs and self.current_zaknums:
+                        self.is_raskroi_source = False
+                        self.recs = nr.fetch_parts(self.current_zaknums)
                     if self.recs:
                         self.geom_cache = nr.fetch_geometries_for_parts(self.recs)
                 except Exception as e:
-                    self._clear_preview(f"Ошибка загрузки раскроя № {self.current_raskroi_num}:\n{e}")
+                    self._clear_preview(f"Ошибка загрузки заявки № {self.current_raskroi_num}:\n{e}")
                     return
             elif self.current_zaknums:
                 try:
@@ -790,14 +810,14 @@ class ShopTasksFrame(ttk.Frame):
 
         if self.active_form_id == "sp_cutting" and rnum is None:
             self._clear_preview(
-                "Для печати карт раскроя стекла выберите сохранённый Раскрой № в верхнем списке."
+                "Для печати карт раскроя стекла выберите Заявку № в верхнем списке."
             )
-            self.lbl_status.configure(text="Раскрой стекла: выберите Раскрой №", foreground="#b45309")
+            self.lbl_status.configure(text="Раскрой стекла: выберите Заявку №", foreground="#b45309")
             return
 
         if rnum is None and not zaks:
-            self._clear_preview("Выберите сохранённый Раскрой № или введите номер заказа.")
-            self.lbl_status.configure(text="Нет выбранного раскроя или заказа", foreground="#b45309")
+            self._clear_preview("Выберите Заявку № в списке выше или введите номер заказа.")
+            self.lbl_status.configure(text="Заявка №: Нет — выберите заявку или заказ", foreground="#475569")
             return
 
         safe_tag = re.sub(r"[^A-Za-zА-Яа-я0-9_-]", "_", self.current_title_tag)[:30]
@@ -807,10 +827,10 @@ class ShopTasksFrame(ttk.Frame):
             if self.active_form_id == "sp_distance":
                 s_key = "harp" if "Арфе" in self.var_dist_sort.get() else "order"
                 pages, rows_cnt, tot_qty, tot_area = gpf.generate_distance_pdf(
-                    tmp, raskroi_num=rnum, zaknums=None if rnum is not None else zaks, sort_by=s_key
+                    tmp, raskroi_num=rnum, zaknums=zaks if zaks else None, sort_by=s_key
                 )
                 status_txt = (
-                    f"Дистанция — Раскрой №{rnum or '—'} ({self.var_dist_sort.get()}) | "
+                    f"Дистанция — Заявка №{rnum or '—'} ({self.var_dist_sort.get()}) | "
                     f"Строк СП: {rows_cnt} | Всего СП: {tot_qty} шт. ({tot_area:.2f} м²) | Стр. A4: {pages}"
                 )
             elif self.active_form_id == "sp_labels":
@@ -820,13 +840,13 @@ class ShopTasksFrame(ttk.Frame):
                 pages, lbl_cnt = gpf.generate_sp_labels_pdf(
                     tmp,
                     raskroi_num=rnum,
-                    zaknums=None if rnum is not None else zaks,
+                    zaknums=zaks if zaks else None,
                     right_badge=b_key,
                     expand_by_kolvo=self.var_sp_expand.get(),
                     sort_by=s_key,
                 )
                 status_txt = (
-                    f"Наклейки на СП (12/А4, 23.5 мм) — Раскрой №{rnum or '—'} ({self.var_lbl_sort.get()}) | "
+                    f"Наклейки на СП (12/А4, 23.5 мм) — Заявка №{rnum or '—'} ({self.var_lbl_sort.get()}) | "
                     f"Наклеек: {lbl_cnt} шт. | Стр. A4: {pages}"
                 )
             else:  # sp_cutting
@@ -835,7 +855,7 @@ class ShopTasksFrame(ttk.Frame):
                     tmp, raskroi_num=rnum, material_filter=mat_f
                 )
                 status_txt = (
-                    f"Раскрой стекла (А4) — Раскрой №{rnum} | "
+                    f"Раскрой стекла (А4) — Заявка №{rnum} | "
                     f"Листов A4: {pages} | Стекол: {panes_cnt} шт. ({mat_f})"
                 )
         except Exception as e:
