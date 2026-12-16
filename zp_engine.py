@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 24: zp_engine.py (Версия 1.8 — столбец «Дата заявки» DATE_ZAY, синхронизация дат без затрагивания ЗП №)
+Модуль 24: zp_engine.py (Версия 1.9 — вкладка «ЗП сейчас», справочник расценок CCALC.ZP_NOW_RATES и экспорт в Excel)
 Движок расчёта показателей заработной платы (таблицы CCALC.ZP и CCALC.ZP_RULES).
 Изменения v1.6:
   - Москитные сетки из BASE10 разделены на оконные (`MS_SHT`, «М/С окн шт») и дверные
@@ -2299,3 +2299,519 @@ def export_zp_num_to_excel(zp_num, filepath):
         return 0
     export_zp_to_excel(rows, filepath, zp_num=zp_num)
     return len(rows)
+
+
+# ==============================================================================
+# ВКЛАДКА «ЗП СЕЙЧАС»: РАСЦЕНКИ (CCALC.ZP_NOW_RATES), РАСЧЁТ И ЭКСПОРТ EXCEL
+# ==============================================================================
+# (rate_code, title, unit, default_rate_rub, qty_fmt, group_tag, col_w, rule_desc)
+ZP_NOW_OPTIONS = [
+    ("OKNO_WHITE",     "Окно белое",     "кв.м.",  522.100, "f3",  "PVH", 90, "Квадратура белого изделия (Окна + Двери + Глухари м²) при Цвет = #белый"),
+    ("OKNO_COLOR",     "Окно цветное",   "кв.м.",  548.205, "f3",  "PVH", 92, "Квадратура цветного изделия (Окна + Двери + Глухари м²) при Цвет ≠ #белый"),
+    ("METALL_2MM",     "Металл 2мм",     "дверь",  200.000, "int", "PVH", 82, "Количество дверей (изделий DVERI_SHT)"),
+    ("PETLI_DVER",     "Петля дверная",  "шт.",    100.000, "int", "PVH", 86, "Количество дверных петель (PETLI_DVER_SHT)"),
+    ("ZAMOK_DVER",     "Замок дверной",  "шт.",    100.000, "int", "PVH", 86, "Количество дверных замков (ZAMKI_DVER_SHT)"),
+    ("ARKA",           "Арка",           "шт.",    300.000, "int", "PVH", 72, "Количество арок (ARKI_SHT)"),
+    ("NEPRYAMOY",      "Непрямой",       "шт.",    300.000, "int", "PVH", 78, "Количество непрямоугольных изделий (NEPRYAMYE_SHT)"),
+    ("NESTANDART_PVH", "Нестандарт ПВХ", "шт.",    580.000, "int", "PVH", 96, "Нестандарт ПВХ в штуках (NESTANDART_PVH, ручная правка)"),
+    ("PEREDELKA_PVH",  "Переделка ПВХ",  "шт.",    800.000, "int", "PVH", 96, "Переделка ПВХ в штуках (PEREDELKA_PVH, ручная правка)"),
+    ("OTLIV",          "Отлив",          "м.п.",    47.900, "f3",  "DOP", 74, "Метраж отливов (OTLIV_M)"),
+    ("OTLIV_SPEC",     "Отл.спец",       "м.п.",    71.900, "f3",  "DOP", 78, "Метраж спецотливов (OTLIV_SPEC_M)"),
+    ("DOBORKI",        "Доборки",        "м.п.",     8.600, "f3",  "DOP", 76, "Метраж доборных профилей (DOBORKI_M)"),
+    ("PODOKONNIK",     "Подоконники",    "м.п.",    23.600, "f3",  "DOP", 88, "Метраж подоконников (PODOKONNIK_M)"),
+    ("MS_OKN",         "М/С окон",       "шт.",     82.600, "int", "DOP", 78, "Количество оконных москитных сеток (MS_SHT)"),
+    ("MS_DVER",        "М/С двер",       "шт.",    162.500, "int", "DOP", 78, "Количество дверных москитных сеток (MS_DVER_SHT)"),
+    ("SP_1K",          "СП 1К",          "кв.м.",  171.430, "f3",  "SP",  78, "Площадь 1-камерных стеклопакетов (SP_1KAM)"),
+    ("SP_2K",          "СП 2К",          "кв.м.",  260.880, "f3",  "SP",  78, "Площадь 2-камерных стеклопакетов (SP_2KAM)"),
+    ("SP_FAKT",        "СП Факт",        "кв.м.",  260.880, "f3",  "SP",  78, "Площадь стеклопакетов Факт (SF_MKV)"),
+    ("ST_GLASS",       "СТ",             "кв.м.",   17.890, "f3",  "SP",  70, "Площадь одиночного стекла СТ (ST_MKV)"),
+    ("SHPR",           "ШПР",            "шт.",     46.210, "int", "SP",  72, "Количество шпросов (SHPR_SHT)"),
+    ("SN_GLASS",       "Стекло нестанд", "кв.м.",   71.740, "f3",  "SP",  96, "Площадь нестандартных стёкол SN (SN_MKV)"),
+    ("NESTANDART_SP",  "Нестандарт СП",  "шт.",    380.000, "int", "SP",  94, "Нестандарт СП в штуках (NESTANDART_SP, ручная правка)"),
+    ("PEREDELKA_SP",   "Переделка СП",   "шт.",    400.000, "int", "SP",  94, "Переделка СП в штуках (PEREDELKA_SP, ручная правка)"),
+]
+
+DEFAULT_ZP_NOW_RATES = [
+    (code, title, unit, rate, idx * 10, desc)
+    for idx, (code, title, unit, rate, _qf, _grp, _w, desc) in enumerate(ZP_NOW_OPTIONS, start=1)
+]
+
+ZP_NOW_BASE_COLUMNS = [
+    ("ZP_NUM",    "ЗП №",        74, "zpnum"),
+    ("ZAKNUM",    "Заказ",      110, "str"),
+    ("KONNUM",    "Констр.",     62, "int"),
+    ("KOLVO_KON", "Кол-во к.",   68, "int"),
+    ("DATE_ZAY",  "Дата заявки", 88, "date"),
+    ("DATE_SHIP", "Отгрузка",    86, "date"),
+    ("COLOR",     "Цвет",       115, "str"),
+]
+
+ZP_NOW_DISPLAY_COLUMNS = (
+    ZP_NOW_BASE_COLUMNS
+    + [(code, title, col_w, "f2") for code, title, _u, _r, _qf, _g, col_w, _d in ZP_NOW_OPTIONS]
+    + [("TOTAL_RUB", "ИТОГО", 104, "f2")]
+)
+
+ZP_NOW_QTY_FMT_MAP = {code: qf for code, _t, _u, _r, qf, _g, _w, _d in ZP_NOW_OPTIONS}
+ZP_NOW_GROUP_MAP = {code: grp for code, _t, _u, _r, _qf, grp, _w, _d in ZP_NOW_OPTIONS}
+ZP_NOW_OPT_CODES = [code for code, *_ in ZP_NOW_OPTIONS]
+ZP_NOW_OPT_SET = set(ZP_NOW_OPT_CODES)
+ZP_NOW_MANUAL_TO_ZP_COL = {
+    "NESTANDART_PVH": "NESTANDART_PVH",
+    "PEREDELKA_PVH":  "PEREDELKA_PVH",
+    "NESTANDART_SP":  "NESTANDART_SP",
+    "PEREDELKA_SP":   "PEREDELKA_SP",
+}
+
+
+def format_rate_3dec(val):
+    """Форматирует расценку с сохранением 3-го знака после запятой (например, 548.205, а 522.10)."""
+    f = round(_to_float(val, 0.0), 3)
+    s3 = f"{f:.3f}"
+    return s3[:-1] if s3.endswith("0") else s3
+
+
+def ensure_zp_now_rates_table(conn=None):
+    own_conn = conn is None
+    if own_conn:
+        conn = connect_db(SRC_DB)
+    try:
+        with conn.cursor(buffered=True) as cur:
+            cur.execute(f"""
+                CREATE TABLE IF NOT EXISTS `{SRC_DB}`.`ZP_NOW_RATES` (
+                    `id` INT AUTO_INCREMENT PRIMARY KEY,
+                    `rate_code` VARCHAR(48) NOT NULL,
+                    `title` VARCHAR(120) NOT NULL,
+                    `unit` VARCHAR(24) NOT NULL DEFAULT 'шт.',
+                    `rate_rub` DECIMAL(12,3) NOT NULL DEFAULT 0.000,
+                    `sort_order` INT NOT NULL DEFAULT 100,
+                    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+                    `comment_text` VARCHAR(255) NOT NULL DEFAULT '',
+                    UNIQUE KEY `uq_zpnow_code` (`rate_code`),
+                    KEY `idx_zpnow_sort` (`sort_order`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+            cur.executemany(
+                f"""
+                INSERT IGNORE INTO `{SRC_DB}`.`ZP_NOW_RATES`
+                (`rate_code`, `title`, `unit`, `rate_rub`, `sort_order`, `is_active`, `comment_text`)
+                VALUES (%s, %s, %s, %s, %s, 1, %s)
+                """,
+                DEFAULT_ZP_NOW_RATES,
+            )
+            conn.commit()
+    finally:
+        if own_conn and conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def load_zp_now_rates(conn=None):
+    own_conn = conn is None
+    if own_conn:
+        conn = connect_db(SRC_DB)
+    try:
+        ensure_zp_now_rates_table(conn)
+        with conn.cursor(dictionary=True, buffered=True) as cur:
+            cur.execute(f"SELECT * FROM `{SRC_DB}`.`ZP_NOW_RATES` ORDER BY `sort_order` ASC, `id` ASC")
+            return {r['rate_code']: r for r in cur.fetchall()}
+    finally:
+        if own_conn and conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def save_zp_now_rates_batch(rate_updates):
+    if not rate_updates:
+        return 0
+    conn = None
+    try:
+        conn = connect_db(SRC_DB)
+        ensure_zp_now_rates_table(conn)
+        params = [
+            (
+                round(_to_float(item.get('rate_rub'), 0.0), 3),
+                1 if int(bool(item.get('is_active', 1))) else 0,
+                clean_str(item.get('comment_text'))[:255],
+                clean_str(item.get('rate_code')),
+            )
+            for item in rate_updates
+            if clean_str(item.get('rate_code'))
+        ]
+        if not params:
+            return 0
+        with conn.cursor() as cur:
+            cur.executemany(
+                f"""
+                UPDATE `{SRC_DB}`.`ZP_NOW_RATES`
+                SET `rate_rub` = %s, `is_active` = %s, `comment_text` = %s
+                WHERE `rate_code` = %s
+                """,
+                params,
+            )
+            conn.commit()
+            return len(params)
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def reset_zp_now_rates_to_defaults():
+    conn = None
+    try:
+        conn = connect_db(SRC_DB)
+        ensure_zp_now_rates_table(conn)
+        with conn.cursor() as cur:
+            cur.executemany(
+                f"""
+                INSERT INTO `{SRC_DB}`.`ZP_NOW_RATES`
+                (`rate_code`, `title`, `unit`, `rate_rub`, `sort_order`, `is_active`, `comment_text`)
+                VALUES (%s, %s, %s, %s, %s, 1, %s)
+                ON DUPLICATE KEY UPDATE
+                    `title` = VALUES(`title`),
+                    `unit` = VALUES(`unit`),
+                    `rate_rub` = VALUES(`rate_rub`),
+                    `sort_order` = VALUES(`sort_order`),
+                    `is_active` = 1,
+                    `comment_text` = VALUES(`comment_text`)
+                """,
+                DEFAULT_ZP_NOW_RATES,
+            )
+            conn.commit()
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _zp_now_rate_val(rates_map, code):
+    r = (rates_map or {}).get(code)
+    if not r or not int(r.get('is_active', 1)):
+        return 0.0
+    return _to_float(r.get('rate_rub'), 0.0)
+
+
+def compute_zp_now_row(zp_row, rates_map):
+    """
+    Рассчитывает строку вкладки «ЗП сейчас» из записи CCALC.ZP и расценок CCALC.ZP_NOW_RATES.
+    Возвращает словарь с базовыми полями, рублёвыми суммами по 23 опциям, исходными кол-вами
+    (`QTY_<CODE>`) и итогами (`TOTAL_PVH`, `TOTAL_DOP`, `TOTAL_SP`, `TOTAL_RUB`).
+    """
+    is_white = is_exact_white_color(zp_row.get('COLOR'))
+    total_area_m2 = round(
+        _to_float(zp_row.get('OKNA_MKV'), 0.0)
+        + _to_float(zp_row.get('DVERI_MKV'), 0.0)
+        + _to_float(zp_row.get('GLUHAR_MKV'), 0.0),
+        3,
+    )
+
+    qtys = {
+        'OKNO_WHITE':     total_area_m2 if is_white else 0.0,
+        'OKNO_COLOR':     0.0 if is_white else total_area_m2,
+        'METALL_2MM':     int(round(_to_float(zp_row.get('DVERI_SHT'), 0.0))),
+        'PETLI_DVER':     int(round(_to_float(zp_row.get('PETLI_DVER_SHT'), 0.0))),
+        'ZAMOK_DVER':     int(round(_to_float(zp_row.get('ZAMKI_DVER_SHT'), 0.0))),
+        'ARKA':           int(round(_to_float(zp_row.get('ARKI_SHT'), 0.0))),
+        'NEPRYAMOY':      int(round(_to_float(zp_row.get('NEPRYAMYE_SHT'), 0.0))),
+        'NESTANDART_PVH': int(round(_to_float(zp_row.get('NESTANDART_PVH'), 0.0))),
+        'PEREDELKA_PVH':  int(round(_to_float(zp_row.get('PEREDELKA_PVH'), 0.0))),
+        'OTLIV':          round(_to_float(zp_row.get('OTLIV_M'), 0.0), 3),
+        'OTLIV_SPEC':     round(_to_float(zp_row.get('OTLIV_SPEC_M'), 0.0), 3),
+        'DOBORKI':        round(_to_float(zp_row.get('DOBORKI_M'), 0.0), 3),
+        'PODOKONNIK':     round(_to_float(zp_row.get('PODOKONNIK_M'), 0.0), 3),
+        'MS_OKN':         int(round(_to_float(zp_row.get('MS_SHT'), 0.0))),
+        'MS_DVER':        int(round(_to_float(zp_row.get('MS_DVER_SHT'), 0.0))),
+        'SP_1K':          round(_to_float(zp_row.get('SP_1KAM'), 0.0), 3),
+        'SP_2K':          round(_to_float(zp_row.get('SP_2KAM'), 0.0), 3),
+        'SP_FAKT':        round(_to_float(zp_row.get('SF_MKV'), 0.0), 3),
+        'ST_GLASS':       round(_to_float(zp_row.get('ST_MKV'), 0.0), 3),
+        'SHPR':           int(round(_to_float(zp_row.get('SHPR_SHT'), 0.0))),
+        'SN_GLASS':       round(_to_float(zp_row.get('SN_MKV'), 0.0), 3),
+        'NESTANDART_SP':  int(round(_to_float(zp_row.get('NESTANDART_SP'), 0.0))),
+        'PEREDELKA_SP':   int(round(_to_float(zp_row.get('PEREDELKA_SP'), 0.0))),
+    }
+
+    out = {
+        'id':        zp_row.get('id'),
+        'ZP_NUM':    clean_str(zp_row.get('ZP_NUM')),
+        'ZAKNUM':    clean_str(zp_row.get('ZAKNUM')),
+        'KONNUM':    int(round(_to_float(zp_row.get('KONNUM'), 0.0))),
+        'KONID':     int(round(_to_float(zp_row.get('KONID'), 0.0))),
+        'KOLVO_KON': int(round(_to_float(zp_row.get('KOLVO_KON'), 1.0))),
+        'DATE_ZAY':  zp_row.get('DATE_ZAY'),
+        'DATE_SHIP': zp_row.get('DATE_SHIP'),
+        'COLOR':     clean_str(zp_row.get('COLOR')),
+        'IS_WHITE':  1 if is_white else 0,
+    }
+
+    tot_pvh = tot_dop = tot_sp = 0.0
+    for code in ZP_NOW_OPT_CODES:
+        q = qtys[code]
+        rub = round(float(q) * _zp_now_rate_val(rates_map, code), 2)
+        out[f"QTY_{code}"] = q
+        out[code] = rub
+        grp = ZP_NOW_GROUP_MAP[code]
+        if grp == 'PVH':
+            tot_pvh += rub
+        elif grp == 'DOP':
+            tot_dop += rub
+        else:
+            tot_sp += rub
+
+    out['TOTAL_PVH'] = round(tot_pvh, 2)
+    out['TOTAL_DOP'] = round(tot_dop, 2)
+    out['TOTAL_SP'] = round(tot_sp, 2)
+    out['TOTAL_RUB'] = round(tot_pvh + tot_dop + tot_sp, 2)
+    return out
+
+
+def export_zp_now_to_excel(computed_rows, filepath, rates_map, zp_num=None):
+    """
+    Экспортирует расчёт «ЗП сейчас» в Excel (.xlsx) с 3 связанными листами:
+      1) «ЗП сейчас (₽)» — таблица по конструкциям (все 23 опции в ₽ + ИТОГО с формулами SUM);
+      2) «Сводка и Расценки» — сводная таблица (Кол-во × Расценка = Сумма ₽ с разбивкой ПВХ / Допы / СП);
+      3) «Исходные кол-ва» — исходные количества (м², м, шт) по каждой конструкции для аудита.
+    """
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+
+    title_fill = PatternFill("solid", fgColor="0F172A")
+    title_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    hdr_fill = PatternFill("solid", fgColor="1E293B")
+    hdr_tot_fill = PatternFill("solid", fgColor="1E3A8A")
+    hdr_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    zebra_fill = PatternFill("solid", fgColor="F8FAFC")
+    body_font = Font(name="Calibri", size=10, color="0F172A")
+    bold_font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    tot_fill = PatternFill("solid", fgColor="DBEAFE")
+    tot_font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    rate_fill = PatternFill("solid", fgColor="FEF9C3")
+    rate_font = Font(name="Calibri", size=10, bold=True, color="92400E")
+    sec_fill = PatternFill("solid", fgColor="E2E8F0")
+    thin = Side(style="thin", color="CBD5E1")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    uniq_orders = len({clean_str(r.get("ZAKNUM")) for r in computed_rows if clean_str(r.get("ZAKNUM"))})
+    zp_tag = f"ЗП № {clean_str(zp_num)}" if clean_str(zp_num) else "Текущая выборка"
+    caption = (
+        f"ЗП сейчас — {zp_tag} | Заказов: {uniq_orders} | Конструкций: {len(computed_rows)} | "
+        f"Дата: {date.today().strftime('%d.%m.%Y')}"
+    )
+
+    # --- Лист 1: ЗП сейчас (₽) ---
+    ws1 = wb.active
+    ws1.title = "ЗП сейчас (₽)"
+    ws1.merge_cells(start_row=1, start_column=1, end_row=1, end_column=12)
+    c_t1 = ws1.cell(row=1, column=1, value=caption)
+    c_t1.fill, c_t1.font = title_fill, title_font
+    c_t1.alignment = Alignment(horizontal="left", vertical="center")
+    ws1.row_dimensions[1].height = 24
+
+    first_opt_idx = len(ZP_NOW_BASE_COLUMNS) + 1
+    last_opt_idx = first_opt_idx + len(ZP_NOW_OPT_CODES) - 1
+    tot_col_idx = last_opt_idx + 1
+    first_opt_let = get_column_letter(first_opt_idx)
+    last_opt_let = get_column_letter(last_opt_idx)
+
+    for ci, (ckey, title, w_px, _fmt) in enumerate(ZP_NOW_DISPLAY_COLUMNS, start=1):
+        c = ws1.cell(row=2, column=ci, value=title)
+        c.fill = hdr_tot_fill if ckey == "TOTAL_RUB" else hdr_fill
+        c.font = hdr_font
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border
+        ws1.column_dimensions[get_column_letter(ci)].width = max(10, round(w_px / 7.2, 1))
+    ws1.row_dimensions[2].height = 28
+
+    data_start = 3
+    for off, r in enumerate(computed_rows):
+        rn = data_start + off
+        for ci, (ckey, _t, _w, fmt) in enumerate(ZP_NOW_DISPLAY_COLUMNS, start=1):
+            if ckey == "TOTAL_RUB":
+                val = f"=SUM({first_opt_let}{rn}:{last_opt_let}{rn})"
+            elif fmt == "date":
+                val = format_date_obj(parse_db_date(r.get(ckey))) if r.get(ckey) else ""
+            elif fmt == "int":
+                val = int(round(_to_float(r.get(ckey), 0.0)))
+            elif fmt == "f2":
+                val = round(_to_float(r.get(ckey), 0.0), 2)
+            else:
+                val = clean_str(r.get(ckey))
+            cell = ws1.cell(row=rn, column=ci, value=val)
+            cell.font = bold_font if ckey == "TOTAL_RUB" else body_font
+            cell.border = border
+            if off % 2 == 1:
+                cell.fill = zebra_fill
+            if fmt == "int":
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="right")
+            elif fmt == "f2":
+                cell.number_format = "#,##0.00"
+                cell.alignment = Alignment(horizontal="right")
+            elif fmt in ("date", "zpnum"):
+                cell.alignment = Alignment(horizontal="center")
+
+    data_end = data_start + len(computed_rows) - 1
+    row_tot = data_end + 1 if computed_rows else data_start
+    ws1.cell(row=row_tot, column=2, value=f"ИТОГО ({len(computed_rows)} констр.)")
+    for ci, (ckey, _t, _w, fmt) in enumerate(ZP_NOW_DISPLAY_COLUMNS, start=1):
+        cell = ws1.cell(row=row_tot, column=ci)
+        cell.fill, cell.font, cell.border = tot_fill, tot_font, border
+        if ci >= first_opt_idx:
+            col_l = get_column_letter(ci)
+            cell.value = f"=SUM({col_l}{data_start}:{col_l}{data_end})" if computed_rows else 0
+            cell.number_format = "#,##0.00"
+            cell.alignment = Alignment(horizontal="right")
+        elif ckey == "KOLVO_KON":
+            col_l = get_column_letter(ci)
+            cell.value = f"=SUM({col_l}{data_start}:{col_l}{data_end})" if computed_rows else 0
+            cell.number_format = "#,##0"
+            cell.alignment = Alignment(horizontal="right")
+
+    ws1.freeze_panes = "H3"
+    if computed_rows:
+        ws1.auto_filter.ref = f"A2:{get_column_letter(tot_col_idx)}{data_end}"
+
+    # --- Лист 3 (создадим данные, но в книге поставим 3-м): Исходные кол-ва ---
+    ws_qty = wb.create_sheet(title="Исходные кол-ва")
+    ws_qty.merge_cells(start_row=1, start_column=1, end_row=1, end_column=12)
+    c_tq = ws_qty.cell(row=1, column=1, value=f"Исходные количества (м², м.п., шт.) — {zp_tag}")
+    c_tq.fill, c_tq.font = title_fill, title_font
+    ws_qty.row_dimensions[1].height = 24
+
+    qty_cols = ZP_NOW_BASE_COLUMNS + [
+        (code, f"{title}\n({unit})", col_w, qf)
+        for code, title, unit, _r, qf, _g, col_w, _d in ZP_NOW_OPTIONS
+    ]
+    for ci, (_ck, title, w_px, _fmt) in enumerate(qty_cols, start=1):
+        c = ws_qty.cell(row=2, column=ci, value=title)
+        c.fill, c.font, c.border = hdr_fill, hdr_font, border
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        ws_qty.column_dimensions[get_column_letter(ci)].width = max(10, round(w_px / 7.2, 1))
+    ws_qty.row_dimensions[2].height = 30
+
+    for off, r in enumerate(computed_rows):
+        rn = data_start + off
+        for ci, (ckey, _t, _w, fmt) in enumerate(qty_cols, start=1):
+            raw = r.get(f"QTY_{ckey}") if ckey in ZP_NOW_OPT_SET else r.get(ckey)
+            if fmt == "date":
+                val = format_date_obj(parse_db_date(raw)) if raw else ""
+            elif fmt == "int":
+                val = int(round(_to_float(raw, 0.0)))
+            elif fmt == "f3":
+                val = round(_to_float(raw, 0.0), 3)
+            else:
+                val = clean_str(raw)
+            cell = ws_qty.cell(row=rn, column=ci, value=val)
+            cell.font, cell.border = body_font, border
+            if off % 2 == 1:
+                cell.fill = zebra_fill
+            if fmt == "int":
+                cell.number_format = "#,##0"
+                cell.alignment = Alignment(horizontal="right")
+            elif fmt == "f3":
+                cell.number_format = "#,##0.000"
+                cell.alignment = Alignment(horizontal="right")
+            elif fmt in ("date", "zpnum"):
+                cell.alignment = Alignment(horizontal="center")
+
+    ws_qty.cell(row=row_tot, column=2, value=f"ИТОГО ({len(computed_rows)} констр.)")
+    qty_col_letter = {}
+    for ci, (ckey, _t, _w, fmt) in enumerate(qty_cols, start=1):
+        cell = ws_qty.cell(row=row_tot, column=ci)
+        cell.fill, cell.font, cell.border = tot_fill, tot_font, border
+        if ci >= first_opt_idx or ckey == "KOLVO_KON":
+            col_l = get_column_letter(ci)
+            qty_col_letter[ckey] = col_l
+            cell.value = f"=SUM({col_l}{data_start}:{col_l}{data_end})" if computed_rows else 0
+            cell.number_format = "#,##0" if fmt == "int" else "#,##0.000"
+            cell.alignment = Alignment(horizontal="right")
+    ws_qty.freeze_panes = "H3"
+
+    # --- Лист 2: Сводка и Расценки (ставим 2-й вкладкой книги) ---
+    ws2 = wb.create_sheet(title="Сводка и Расценки", index=1)
+    ws2.merge_cells("A1:F1")
+    c_t2 = ws2.cell(row=1, column=1, value=f"Сводка «ЗП сейчас» и действующие расценки — {zp_tag}")
+    c_t2.fill, c_t2.font = title_fill, title_font
+    ws2.row_dimensions[1].height = 24
+
+    for ci, htxt in enumerate(("№", "Наименование опции", "Ед. изм.", "Кол-во", "Расценка, ₽", "Сумма, ₽"), start=1):
+        c = ws2.cell(row=3, column=ci, value=htxt)
+        c.fill = hdr_tot_fill if ci == 6 else hdr_fill
+        c.font, c.border = hdr_font, border
+        c.alignment = Alignment(horizontal="center", vertical="center")
+    ws2.row_dimensions[3].height = 24
+
+    q_ref = "'Исходные кол-ва'"
+    r_p = 4
+    grp_rows = {"PVH": [], "DOP": [], "SP": []}
+    for idx_o, (code, title, unit, _def_r, qf, grp, _w, _desc) in enumerate(ZP_NOW_OPTIONS, start=1):
+        q_let = qty_col_letter.get(code, "H")
+        rate_v = _zp_now_rate_val(rates_map, code)
+
+        c1 = ws2.cell(row=r_p, column=1, value=idx_o)
+        c2 = ws2.cell(row=r_p, column=2, value=title)
+        c3 = ws2.cell(row=r_p, column=3, value=unit)
+        c4 = ws2.cell(row=r_p, column=4, value=f"={q_ref}!{q_let}{row_tot}")
+        c5 = ws2.cell(row=r_p, column=5, value=round(rate_v, 3))
+        c6 = ws2.cell(row=r_p, column=6, value=f"=ROUND(D{r_p}*E{r_p},2)")
+
+        for c in (c1, c2, c3, c4, c5, c6):
+            c.font, c.border = body_font, border
+        c1.alignment = Alignment(horizontal="center")
+        c3.alignment = Alignment(horizontal="center")
+        c4.number_format = "#,##0" if qf == "int" else "#,##0.000"
+        c4.alignment = Alignment(horizontal="right")
+        c5.fill, c5.font = rate_fill, rate_font
+        c5.number_format = "#,##0.000"
+        c5.alignment = Alignment(horizontal="right")
+        c6.font = bold_font
+        c6.number_format = "#,##0.00"
+        c6.alignment = Alignment(horizontal="right")
+        grp_rows[grp].append(r_p)
+        r_p += 1
+
+    # Итого по группам + Общий ИТОГО
+    for glbl, gkey in (("Итого ПВХ (изделия и работы)", "PVH"), ("Итого Доп. комплектующие и М/С", "DOP"), ("Итого Стеклопакеты и ШПР", "SP")):
+        rows_g = grp_rows[gkey]
+        ws2.cell(row=r_p, column=2, value=glbl)
+        ws2.cell(row=r_p, column=6, value=f"=SUM(F{rows_g[0]}:F{rows_g[-1]})")
+        for ci in range(1, 7):
+            c = ws2.cell(row=r_p, column=ci)
+            c.fill, c.font, c.border = sec_fill, bold_font, border
+        ws2.cell(row=r_p, column=6).number_format = "#,##0.00"
+        ws2.cell(row=r_p, column=6).alignment = Alignment(horizontal="right")
+        r_p += 1
+
+    ws2.cell(row=r_p, column=2, value="ВСЕГО ИТОГО К ОПЛАТЕ, ₽")
+    ws2.cell(row=r_p, column=6, value=f"=SUM(F4:F{4 + len(ZP_NOW_OPTIONS) - 1})")
+    for ci in range(1, 7):
+        c = ws2.cell(row=r_p, column=ci)
+        c.fill, c.font, c.border = tot_fill, tot_font, border
+    ws2.cell(row=r_p, column=6).number_format = "#,##0.00"
+    ws2.cell(row=r_p, column=6).alignment = Alignment(horizontal="right")
+
+    for col_l, w in (("A", 6), ("B", 30), ("C", 10), ("D", 14), ("E", 14), ("F", 16)):
+        ws2.column_dimensions[col_l].width = w
+    ws2.freeze_panes = "A4"
+
+    wb.save(filepath)
+
+
+def export_zp_now_num_to_excel(zp_num, filepath):
+    rows = fetch_zp_rows_by_zp_num(zp_num)
+    rates_map = load_zp_now_rates()
+    computed = [compute_zp_now_row(r, rates_map) for r in rows]
+    export_zp_now_to_excel(computed, filepath, rates_map, zp_num=zp_num)
+    return len(computed)
