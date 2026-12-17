@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 25: screen_zp.py (Версия 3.5 — «Показать материал конструкции» из BASE3 в «ЗП Конструкции» и «ЗП сейчас»)
+Модуль 25: screen_zp.py (Версия 3.6 — сортировка по умолчанию по «Дата заявки» на всех 3 вкладках ЗП)
 Экран раздела «ЗП» (ZPFrame) для ERP управления производством ПВХ.
 Изменения v1.5:
   - Строка автосуммы «СУММА» вынесена в отдельный закреплённый внизу таблицы виджет
@@ -459,7 +459,7 @@ class ZPConstructionsTab(ttk.Frame):
         self.column_filters = {}    # {col_id: {"op": ..., "value": ..., "raw": ..., "label": ...}}
         self._filter_popup = None
 
-        self.sort_col = "DATE_SHIP"
+        self.sort_col = "DATE_ZAY"
         self.sort_desc = True
         self._busy = False
         self._inline_entry = None
@@ -2559,7 +2559,7 @@ class ZPIzdelTab(ttk.Frame):
         self.column_filters = {}
         self._filter_popup = None
 
-        self.sort_col = "DATE_SHIP"
+        self.sort_col = "DATE_ZAY"
         self.sort_desc = True
         self._busy = False
         self._loaded_once = False
@@ -2800,7 +2800,7 @@ class ZPIzdelTab(ttk.Frame):
             self.tree_totals.column(cid, width=w, minwidth=42, anchor=anc, stretch=False)
 
         if self.sort_col not in col_ids:
-            self.sort_col = "DATE_SHIP" if "DATE_SHIP" in col_ids else col_ids[0]
+            self.sort_col = "DATE_ZAY" if "DATE_ZAY" in col_ids else ("DATE_SHIP" if "DATE_SHIP" in col_ids else col_ids[0])
             self.sort_desc = True
 
     def _switch_workshop_view(self, view_code):
@@ -4253,7 +4253,7 @@ class ZPNowTab(ttk.Frame):
         self.column_filters = {}
         self._filter_popup = None
 
-        self.sort_col = "DATE_SHIP"
+        self.sort_col = "DATE_ZAY"
         self.sort_desc = True
         self._busy = False
         self._loaded_once = False

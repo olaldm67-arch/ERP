@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 4 (Точка входа): main_erp.py (Версия 8.8 — «Показать материал заказа» из BASE3 в меню ячейки)
+Модуль 4 (Точка входа): main_erp.py (Версия 8.9 — сортировка по умолчанию по столбцу «Дата»)
 Главное окно приложения с авторизацией пользователей, разграничением прав доступа
 (CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
 разделов с меню «Настройки» и информационным экраном «Заказы» (точечная коррекция
@@ -482,7 +482,7 @@ class WindowProductionERP(tk.Tk):
         self.list1_zak_col = "Заказчи"
         self.list1_zay_col = "заявка"
 
-        self.sort_col = "date_ship"
+        self.sort_col = "date_zay"
         self.sort_desc = True
         self.column_filters = {}  # {col_id: {"op": str, "value": any, "raw": str, "label": str}}
         self._filter_popup = None

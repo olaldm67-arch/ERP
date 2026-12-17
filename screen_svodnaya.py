@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 22: screen_svodnaya.py (v1.5 — «Показать материал заказа/конструкции» из BASE3 в меню MS Access)
+Модуль 22: screen_svodnaya.py (v1.6 — сортировка по умолчанию по столбцу «Дата» в Очереди и Составе сводной)
 Экран раздела «Сводная»:
   - Вкладки «Очередь (999)» и «Состав сводной» используют единую таблицу `SvodOrdersTable`
     с колонками, сортировками (ЛКМ по шапке), меню MS Access (ПКМ по ячейке: эскизы, фильтры, сортировка) и
@@ -414,7 +414,7 @@ class SvodOrdersTable(ttk.Frame):
         self.order_by_zaknum = {}
         self.filtered_orders = []
 
-        self.sort_col = "date_ship"
+        self.sort_col = "date_zay"
         self.sort_desc = True
         self.column_filters = {}
         self._filter_popup = None
