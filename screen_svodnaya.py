@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 22: screen_svodnaya.py (v1.3 — интеграция с Учетом: проверка наличия и списание в цех)
+Модуль 22: screen_svodnaya.py (v1.5 — «Показать материал заказа/конструкции» из BASE3 в меню MS Access)
 Экран раздела «Сводная»:
   - Вкладки «Очередь (999)» и «Состав сводной» используют единую таблицу `SvodOrdersTable`
-    с колонками, сортировками (ЛКМ по шапке), каскадными фильтрами (ПКМ по шапке) и
+    с колонками, сортировками (ЛКМ по шапке), меню MS Access (ПКМ по ячейке: эскизы, фильтры, сортировка) и
     закреплённой строкой итогов, как в окне «Заказы» (без столбцов «Статус», «Заявка», «Производитель»).
   - Учитывает настройки точности вывода чисел из `erp_settings.json` (`Площадь`, `Вес`, `Пл. пак.`).
   - В окне «Настройка пакетиков (NOM.PACET)» снято ограничение в 1500 строк и добавлен
@@ -23,6 +23,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
+from access_table_menu import eval_column_filter, show_access_cell_menu, show_base3_materials_dialog
 import config_db
 from config_db import (
     clean_str,
@@ -76,6 +77,16 @@ def _natural_key(text):
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", str(text or ""))]
 
 
+def _num_sort_key(val):
+    s = str(val or "").replace("\u00a0", "").replace(" ", "").replace(",", ".").strip()
+    if not s:
+        return (1, 0.0)
+    try:
+        return (0, float(s))
+    except ValueError:
+        return (2, 0.0)
+
+
 # ================= ДИАЛОГ НАСТРОЙКИ СПРАВОЧНИКА ПАКЕТИКОВ (NOM.PACET) =================
 class PacetNomEditorDialog(tk.Toplevel):
     COLS = [
@@ -101,6 +112,7 @@ class PacetNomEditorDialog(tk.Toplevel):
         self.changed = False
         self.sort_col = "pacet"
         self.sort_desc = True
+        self.column_filters = {}
 
         self._build_ui()
         self.bind("<Escape>", lambda _e: self._on_close())
@@ -130,7 +142,7 @@ class PacetNomEditorDialog(tk.Toplevel):
             self,
             foreground="#334155",
             text="💡 Показываются все позиции CCALC.NOM, у которых наименование начинается с «*» (без лимита строк). "
-                 "Двойной клик или Пробел — переключить «Пакетик (Да/Нет)».",
+                 "Двойной клик/Пробел — переключить  |  ЛКМ по шапке — сортировка  |  ПКМ по ячейке — меню Access.",
             font=("Segoe UI", 8, "italic"), padding=(10, 2)
         )
         hint.pack(side=tk.TOP, fill=tk.X)
@@ -153,6 +165,7 @@ class PacetNomEditorDialog(tk.Toplevel):
         self.tree.tag_configure("off", background="#ffffff", foreground="#0f172a")
         self.tree.bind("<Double-1>", lambda _e: self._toggle_selected())
         self.tree.bind("<space>",    lambda _e: self._toggle_selected())
+        self.tree.bind("<Button-3>", self._on_right_click)
 
         bot = ttk.Frame(self, padding=(10, 6))
         bot.pack(side=tk.BOTTOM, fill=tk.X)
@@ -164,7 +177,64 @@ class PacetNomEditorDialog(tk.Toplevel):
     def _reset_search(self):
         self.var_search.set("")
         self.var_only_on.set(False)
+        self.column_filters.clear()
         self._reload()
+
+    def _sort_by_dir(self, col_id, descending=False):
+        self.sort_col = col_id
+        self.sort_desc = bool(descending)
+        self._render_tree()
+
+    def _apply_access_filter(self, col_id, flt_dict):
+        self.column_filters[col_id] = flt_dict
+        self._render_tree()
+
+    def _clear_col_filter(self, col_id):
+        self.column_filters.pop(col_id, None)
+        self._render_tree()
+
+    def _clear_all_col_filters(self):
+        self.column_filters.clear()
+        self._render_tree()
+
+    def _on_right_click(self, event):
+        region = self.tree.identify("region", event.x, event.y)
+        if region == "heading":
+            return "break"
+        if region not in ("cell", "tree"):
+            return
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+        col_ident = self.tree.identify_column(event.x)
+        try:
+            c_idx = int(col_ident.lstrip("#")) - 1
+        except Exception:
+            c_idx = 0
+        if not (0 <= c_idx < len(self.COLS)):
+            c_idx = 0
+        col_id, col_title = self.COLS[c_idx][0], self.COLS[c_idx][1]
+        vals = self.tree.item(iid, "values") or ()
+        cell_disp = clean_str(vals[c_idx] if c_idx < len(vals) else "")
+
+        show_access_cell_menu(
+            self, event.x_root, event.y_root,
+            col_id=col_id,
+            col_title=col_title,
+            col_type="text",
+            cell_display=cell_disp,
+            has_col_filter=(col_id in self.column_filters),
+            has_any_filter=bool(self.column_filters),
+            on_sort=self._sort_by_dir,
+            on_apply_filter=self._apply_access_filter,
+            on_clear_col_filter=self._clear_col_filter,
+            on_clear_all_filters=self._clear_all_col_filters,
+            extra_actions=[("✓ Переключить «Пакетик» (Да/Нет)", self._toggle_selected)],
+        )
+        return "break"
 
     def _sort_by(self, col_id):
         if self.sort_col == col_id:
@@ -210,29 +280,40 @@ class PacetNomEditorDialog(tk.Toplevel):
 
     def _render_tree(self):
         for cid, base_title, _, _, _ in self.COLS:
+            mark = " ⧩" if cid in self.column_filters else ""
             arrow = (" ▼" if self.sort_desc else " ▲") if cid == self.sort_col else ""
-            self.tree.heading(cid, text=base_title + arrow)
+            self.tree.heading(cid, text=base_title + mark + arrow)
+
+        filtered = []
+        for r in self.all_rows:
+            art = r["matart"]
+            is_on = self.rows_by_art.get(art, False)
+            ok = True
+            for fcol, flt in self.column_filters.items():
+                val = ("✓ Да" if is_on else "— Нет") if fcol == "pacet" else r.get(fcol, "")
+                if not eval_column_filter(val, flt, col_type="text"):
+                    ok = False
+                    break
+            if ok:
+                filtered.append(r)
 
         if self.sort_col == "pacet":
             ordered = sorted(
-                self.all_rows,
+                filtered,
                 key=lambda x: (1 if self.rows_by_art.get(x["matart"], False) else 0, _natural_key(x["matname"])),
                 reverse=self.sort_desc,
             )
         else:
             ordered = sorted(
-                self.all_rows,
+                filtered,
                 key=lambda x: _natural_key(x.get(self.sort_col)),
                 reverse=self.sort_desc,
             )
 
         self.tree.delete(*self.tree.get_children())
-        on_cnt = 0
         for r in ordered:
             art = r["matart"]
             is_on = self.rows_by_art.get(art, False)
-            if is_on:
-                on_cnt += 1
             self.tree.insert(
                 "", tk.END, iid=art,
                 values=(
@@ -245,8 +326,10 @@ class PacetNomEditorDialog(tk.Toplevel):
                 ),
                 tags=("on" if is_on else "off",),
             )
+        on_cnt = sum(1 for v in self.rows_by_art.values() if v)
+        flt_info = f" из {len(self.all_rows)}" if self.column_filters else ""
         self.lbl_info.configure(
-            text=f"Показано позиций (MATNAME на «*»): {len(ordered)}  |  Отмечено для пакетиков: {on_cnt}"
+            text=f"Показано позиций (MATNAME на «*»): {len(ordered)}{flt_info}  |  Отмечено для пакетиков: {on_cnt}"
         )
 
     def _toggle_selected(self):
@@ -282,7 +365,7 @@ class PacetNomEditorDialog(tk.Toplevel):
 # ================= ТАБЛИЦА ЗАКАЗОВ КАК В «ЗАКАЗЫ» (БЕЗ СТАТУС, ЗАЯВКА, ПРОИЗВОДИТЕЛЬ) =================
 class SvodOrdersTable(ttk.Frame):
     """
-    Таблица заказов с колонками, сортировками (ЛКМ по шапке), каскадными фильтрами (ПКМ по шапке)
+    Таблица заказов с колонками, сортировками (ЛКМ по шапке), меню MS Access (ПКМ по ячейке: эскизы, фильтры, сортировка)
     и закреплённой строкой итогов, как в окне «Заказы», без столбцов «Статус», «Заявка», «Производитель».
     """
     DATE_FILTER_COLS = {"date_zay", "date_ship"}
@@ -379,7 +462,7 @@ class SvodOrdersTable(ttk.Frame):
         self.col_tooltips = {}
         for idx, (c_id, c_title, c_width, c_anchor, c_tip) in enumerate(self.COLUMNS, start=1):
             self.col_titles[c_id] = c_title
-            self.col_tooltips[f"#{idx}"] = c_tip + "\n(ЛКМ — сортировка | ПКМ — фильтр столбца)"
+            self.col_tooltips[f"#{idx}"] = c_tip + "\n(ЛКМ — сортировка | ПКМ по ячейке — меню Access)"
             self.tree.heading(c_id, text=c_title, command=lambda col=c_id: self.sort_by_column(col))
             is_narrow_flag = c_id in self.FLAG_FILTER_COLS
             min_w = 24 if is_narrow_flag else 40
@@ -565,27 +648,77 @@ class SvodOrdersTable(ttk.Frame):
             self.sort_desc = False
         self.refresh(restore_selection=list(self.tree.selection()))
 
-    # ---------- ПКМ ПО ШАПКЕ (ФИЛЬТР) И ПО СТРОКЕ (ЭСКИЗЫ) ----------
+    def sort_by_column_dir(self, col_id, descending=False):
+        self.sort_col = col_id
+        self.sort_desc = bool(descending)
+        self.refresh(restore_selection=list(self.tree.selection()))
+
+    def _apply_access_filter(self, col_id, flt_dict):
+        self.column_filters[col_id] = flt_dict
+        self.refresh()
+
+    # ---------- ПКМ ПО ЯЧЕЙКЕ (МЕНЮ MS ACCESS: ЭСКИЗЫ, ФИЛЬТРЫ, СОРТИРОВКА) ----------
     def _on_right_click(self, event):
         region = self.tree.identify("region", event.x, event.y)
         if region == "heading":
-            col_ident = self.tree.identify_column(event.x)
-            if not col_ident:
-                return "break"
-            try:
-                idx = int(col_ident.lstrip("#")) - 1
-            except ValueError:
-                return "break"
-            if 0 <= idx < len(self.COLUMNS):
-                c_id, c_title = self.COLUMNS[idx][0], self.COLUMNS[idx][1]
-                self._open_column_filter_popup(c_id, c_title, event.x_root, event.y_root)
             return "break"
+        if region not in ("cell", "tree"):
+            return
+        iid = self.tree.identify_row(event.y)
+        if not iid or iid not in self.order_by_zaknum:
+            return
 
-        if region in ("cell", "tree"):
-            iid = self.tree.identify_row(event.y)
-            if iid and iid in self.order_by_zaknum and self.on_row_right_click:
-                self.on_row_right_click(iid, self.order_by_zaknum[iid])
-                return "break"
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+
+        item = self.order_by_zaknum[iid]
+        zaknum = clean_str(item.get("zaknum"))
+
+        col_ident = self.tree.identify_column(event.x)
+        try:
+            c_idx = int(col_ident.lstrip("#")) - 1
+        except Exception:
+            c_idx = 0
+        if not (0 <= c_idx < len(self.COLUMNS)):
+            c_idx = 0
+
+        col_id, col_title = self.COLUMNS[c_idx][0], self.COLUMNS[c_idx][1]
+        cell_disp = self._disp_value(item, col_id)
+        cell_d = None
+        if col_id in self.DATE_FILTER_COLS:
+            col_type = "date"
+            cell_d = item.get(f"{col_id}_obj")
+        elif col_id in self.NUM_FILTER_COLS:
+            col_type = "number"
+        elif col_id in self.FLAG_FILTER_COLS:
+            col_type = "flag"
+        else:
+            col_type = "text"
+
+        show_access_cell_menu(
+            self,
+            event.x_root,
+            event.y_root,
+            col_id=col_id,
+            col_title=col_title,
+            col_type=col_type,
+            cell_display=cell_disp,
+            cell_date_obj=cell_d,
+            has_col_filter=(col_id in self.column_filters),
+            has_any_filter=bool(self.column_filters),
+            on_sort=self.sort_by_column_dir,
+            on_apply_filter=self._apply_access_filter,
+            on_clear_col_filter=self._clear_column_filter,
+            on_clear_all_filters=self._clear_all_column_filters,
+            on_open_list_filter=self._open_column_filter_popup,
+            preview_label=f"🖼 Показать эскизы заказа ({zaknum})",
+            on_preview=(lambda z=zaknum, info=item: self.on_row_right_click(z, info)) if self.on_row_right_click else None,
+            materials_label=(f"🧾 Показать материал заказа ({zaknum})" if zaknum else None),
+            on_show_materials=((lambda z=zaknum: show_base3_materials_dialog(self, z)) if zaknum else None),
+            copy_order_value=zaknum,
+        )
+        return "break"
 
     def _get_orders_for_filter_choices(self, exclude_col_id):
         res = []
@@ -1002,59 +1135,18 @@ class SvodOrdersTable(ttk.Frame):
         for col_id, flt in self.column_filters.items():
             if col_id == exclude_col:
                 continue
-            op = flt["op"]
-            target = flt["value"]
-
             if col_id in self.DATE_FILTER_COLS:
-                if op == "in":
-                    if str(item.get(col_id) or "").strip() not in target:
-                        return False
-                    continue
-                d_val = item.get(f"{col_id}_obj")
-                if d_val is None:
-                    if op != "ne":
-                        return False
-                    continue
-                if op == "eq" and d_val != target:
+                if not eval_column_filter(item.get(col_id), flt, col_type="date", date_obj=item.get(f"{col_id}_obj")):
                     return False
-                elif op == "ne" and d_val == target:
-                    return False
-                elif op == "lt" and not (d_val < target):
-                    return False
-                elif op == "gt" and not (d_val > target):
-                    return False
-                elif op == "between" and not (target[0] <= d_val <= target[1]):
-                    return False
-
             elif col_id in self.NUM_FILTER_COLS:
-                num_v = self._numeric_value(item, col_id)
-                if op == "eq" and abs(num_v - target) > 1e-6:
+                if not eval_column_filter(self._disp_value(item, col_id), flt, col_type="number"):
                     return False
-                elif op == "ne" and abs(num_v - target) <= 1e-6:
-                    return False
-                elif op == "ge" and num_v < target - 1e-6:
-                    return False
-                elif op == "le" and num_v > target + 1e-6:
-                    return False
-                elif op == "between" and not (target[0] - 1e-6 <= num_v <= target[1] + 1e-6):
-                    return False
-
             elif col_id in self.FLAG_FILTER_COLS:
-                has_flag = bool(item.get(col_id))
-                if op == "flag_yes" and not has_flag:
+                if not eval_column_filter(item.get(col_id), flt, col_type="flag"):
                     return False
-                elif op == "flag_no" and has_flag:
-                    return False
-
             else:
-                text_v = str(item.get(col_id) or "").strip()
-                if op == "in":
-                    if text_v not in target:
-                        return False
-                elif op == "contains":
-                    if target not in text_v.lower():
-                        return False
-
+                if not eval_column_filter(item.get(col_id), flt, col_type="text"):
+                    return False
         return True
 
     @staticmethod
@@ -1177,6 +1269,7 @@ class SvodnayaFrame(ttk.Frame):
         self._preview_popup = None
         self._pacet_dlg = None
         self._busy_sync = False
+        self._report_tables = {}
 
         self._build_ui()
 
@@ -1256,14 +1349,16 @@ class SvodnayaFrame(ttk.Frame):
         )
         self.lbl_status.pack(side=tk.BOTTOM, fill=tk.X)
 
-    @staticmethod
-    def _make_tree(parent, cols_spec, selectmode="extended"):
+    def _make_tree(self, parent, cols_spec, selectmode="extended", table_key=None, num_cols=(), zak_col_id=None):
         frame = ttk.Frame(parent)
         frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         col_ids = [c[0] for c in cols_spec]
         tree = ttk.Treeview(frame, columns=col_ids, show="headings", selectmode=selectmode)
         for cid, title, w, anchor, stretch in cols_spec:
-            tree.heading(cid, text=title)
+            if table_key:
+                tree.heading(cid, text=title, command=lambda tk_k=table_key, c=cid: self._sort_report_table(tk_k, c))
+            else:
+                tree.heading(cid, text=title)
             tree.column(cid, width=w, minwidth=min(w, 40), anchor=anchor, stretch=stretch)
         sb_y = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=tree.yview)
         sb_x = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=tree.xview)
@@ -1275,7 +1370,194 @@ class SvodnayaFrame(ttk.Frame):
         tree.tag_configure("odd",  background="#f8fafc")
         tree.tag_configure("warn", background="#fef3c7")
         tree.tag_configure("deficit", background="#fee2e2", foreground="#991b1b")
+        if table_key:
+            self._report_tables[table_key] = {
+                "tree": tree,
+                "cols_spec": list(cols_spec),
+                "col_ids": col_ids,
+                "num_cols": set(num_cols),
+                "zak_col_id": zak_col_id,
+                "footer_lbl": None,
+                "rows": [],
+                "filters": {},
+                "sort_col": None,
+                "sort_desc": False,
+                "base_footer": "",
+            }
+            tree.bind("<Button-3>", lambda e, tk_k=table_key: self._on_report_right_click(tk_k, e))
         return tree
+
+    def _register_report_footer(self, table_key, lbl):
+        if table_key in self._report_tables:
+            self._report_tables[table_key]["footer_lbl"] = lbl
+
+    def _set_report_rows(self, table_key, rows_list, base_footer_text):
+        st = self._report_tables.get(table_key)
+        if not st:
+            return
+        st["rows"] = rows_list
+        st["base_footer"] = base_footer_text
+        self._render_report_table(table_key)
+
+    def _sort_report_table(self, table_key, col_id):
+        st = self._report_tables.get(table_key)
+        if not st:
+            return
+        if st["sort_col"] == col_id:
+            st["sort_desc"] = not st["sort_desc"]
+        else:
+            st["sort_col"] = col_id
+            st["sort_desc"] = False
+        self._render_report_table(table_key)
+
+    def _sort_report_table_dir(self, table_key, col_id, descending=False):
+        st = self._report_tables.get(table_key)
+        if not st:
+            return
+        st["sort_col"] = col_id
+        st["sort_desc"] = bool(descending)
+        self._render_report_table(table_key)
+
+    def _render_report_table(self, table_key):
+        st = self._report_tables.get(table_key)
+        if not st:
+            return
+        tree = st["tree"]
+        cols_spec = st["cols_spec"]
+        col_ids = st["col_ids"]
+        num_cols = st["num_cols"]
+        filters = st["filters"]
+
+        for cid, base_title, _w, _anc, _str in cols_spec:
+            mark = " ⧩" if cid in filters else ""
+            arrow = (" ▼" if st["sort_desc"] else " ▲") if cid == st["sort_col"] else ""
+            tree.heading(cid, text=base_title + mark + arrow)
+
+        col_idx_map = {cid: i for i, cid in enumerate(col_ids)}
+        filtered = []
+        for r in st["rows"]:
+            vals = r["vals"]
+            ok = True
+            for fcol, flt in filters.items():
+                ci = col_idx_map.get(fcol)
+                if ci is None or ci >= len(vals):
+                    continue
+                ctype = "number" if fcol in num_cols else "text"
+                if not eval_column_filter(vals[ci], flt, col_type=ctype):
+                    ok = False
+                    break
+            if ok:
+                filtered.append(r)
+
+        if st["sort_col"] in col_idx_map:
+            si = col_idx_map[st["sort_col"]]
+            if st["sort_col"] in num_cols:
+                filtered.sort(key=lambda r: _num_sort_key(r["vals"][si]), reverse=st["sort_desc"])
+            else:
+                filtered.sort(key=lambda r: _natural_key(r["vals"][si]), reverse=st["sort_desc"])
+
+        tree.delete(*tree.get_children())
+        for idx, r in enumerate(filtered):
+            r_tag = r["tag"] if r.get("tag") == "deficit" else ("even" if idx % 2 == 0 else "odd")
+            tree.insert("", tk.END, values=r["vals"], tags=(r_tag,))
+
+        lbl = st.get("footer_lbl")
+        if lbl is not None:
+            txt = st.get("base_footer", "")
+            if filters:
+                title_map = {c[0]: c[1] for c in cols_spec}
+                f_parts = [f"{title_map.get(c, c)}: {f.get('raw') or f.get('label', '')}" for c, f in filters.items()]
+                txt = f"{txt}  |  Показано: {len(filtered)} из {len(st['rows'])}  |  Фильтры: {', '.join(f_parts)}"
+            lbl.configure(text=txt)
+
+    def _on_report_right_click(self, table_key, event):
+        st = self._report_tables.get(table_key)
+        if not st:
+            return
+        tree = st["tree"]
+        region = tree.identify("region", event.x, event.y)
+        if region == "heading":
+            return "break"
+        if region not in ("cell", "tree"):
+            return
+        iid = tree.identify_row(event.y)
+        if not iid:
+            return
+        if iid not in tree.selection():
+            tree.selection_set(iid)
+            tree.focus(iid)
+
+        col_ident = tree.identify_column(event.x)
+        try:
+            c_idx = int(col_ident.lstrip("#")) - 1
+        except Exception:
+            c_idx = 0
+        cols_spec = st["cols_spec"]
+        if not (0 <= c_idx < len(cols_spec)):
+            c_idx = 0
+
+        col_id, col_title = cols_spec[c_idx][0], cols_spec[c_idx][1]
+        vals = tree.item(iid, "values") or ()
+        cell_disp = clean_str(vals[c_idx] if c_idx < len(vals) else "")
+        col_type = "number" if col_id in st["num_cols"] else "text"
+
+        zaknum = ""
+        if st["zak_col_id"] and st["zak_col_id"] in st["col_ids"]:
+            zi = st["col_ids"].index(st["zak_col_id"])
+            if zi < len(vals):
+                zaknum = clean_str(vals[zi])
+
+        def _apply_f(cid, flt):
+            st["filters"][cid] = flt
+            self._render_report_table(table_key)
+
+        def _clear_f(cid):
+            st["filters"].pop(cid, None)
+            self._render_report_table(table_key)
+
+        def _clear_all():
+            st["filters"].clear()
+            self._render_report_table(table_key)
+
+        kon_num = 0
+        if table_key == "moskitki" and "konid" in st["col_ids"]:
+            ki = st["col_ids"].index("konid")
+            if ki < len(vals):
+                ks = clean_str(vals[ki])
+                if ks.isdigit() and int(ks) > 0:
+                    kon_num = int(ks)
+
+        mat_lbl = None
+        mat_cb = None
+        if zaknum:
+            if kon_num > 0:
+                mat_lbl = f"🧾 Показать материал конструкции ({zaknum} К{kon_num})"
+                mat_cb = lambda z=zaknum, kn=kon_num: show_base3_materials_dialog(self, z, konnum=kn)
+            else:
+                mat_lbl = f"🧾 Показать материал заказа ({zaknum})"
+                mat_cb = lambda z=zaknum: show_base3_materials_dialog(self, z)
+
+        order_info = self.tbl_svod_orders.order_by_zaknum.get(zaknum, {"zaknum": zaknum}) if zaknum else None
+
+        show_access_cell_menu(
+            self, event.x_root, event.y_root,
+            col_id=col_id,
+            col_title=col_title,
+            col_type=col_type,
+            cell_display=cell_disp,
+            has_col_filter=(col_id in st["filters"]),
+            has_any_filter=bool(st["filters"]),
+            on_sort=lambda cid, desc, tk_k=table_key: self._sort_report_table_dir(tk_k, cid, desc),
+            on_apply_filter=_apply_f,
+            on_clear_col_filter=_clear_f,
+            on_clear_all_filters=_clear_all,
+            preview_label=(f"🖼 Показать эскизы заказа ({zaknum})" if zaknum else None),
+            on_preview=((lambda z=zaknum, oi=order_info: self._open_preview(z, oi)) if zaknum else None),
+            materials_label=mat_lbl,
+            on_show_materials=mat_cb,
+            copy_order_value=(zaknum or None),
+        )
+        return "break"
 
     # ---------- ВКЛАДКА 0: ОЧЕРЕДЬ (999) ----------
     def _build_tab_queue(self):
@@ -1377,9 +1659,10 @@ class SvodnayaFrame(ttk.Frame):
             ("matcolor", "Цвет",             150, tk.W,      False),
             ("ostatok",  "Остаток 1С",        95, tk.E,      False),
         ]
-        self.tree_dlin = self._make_tree(tab, cols, selectmode="browse")
+        self.tree_dlin = self._make_tree(tab, cols, selectmode="browse", table_key="dlinnomer", num_cols=("kolvo", "ostatok"))
         self.lbl_dlin_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_dlin_footer.pack(side=tk.BOTTOM, fill=tk.X)
+        self._register_report_footer("dlinnomer", self.lbl_dlin_footer)
 
     def _build_tab_shtuchka(self):
         tab = ttk.Frame(self.notebook, padding=6)
@@ -1393,9 +1676,10 @@ class SvodnayaFrame(ttk.Frame):
             ("art_1c",   "Артикул 1С",       145, tk.W,      False),
             ("ostatok",  "Остаток 1С",        95, tk.E,      False),
         ]
-        self.tree_sht = self._make_tree(tab, cols, selectmode="browse")
+        self.tree_sht = self._make_tree(tab, cols, selectmode="browse", table_key="shtuchka", num_cols=("svod_num", "kolvo", "ostatok"))
         self.lbl_sht_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_sht_footer.pack(side=tk.BOTTOM, fill=tk.X)
+        self._register_report_footer("shtuchka", self.lbl_sht_footer)
 
     def _build_tab_packets(self):
         tab = ttk.Frame(self.notebook, padding=6)
@@ -1409,9 +1693,10 @@ class SvodnayaFrame(ttk.Frame):
             ("kolvo",    "Кол-во",            80, tk.E,      False),
             ("matcolor", "Цвет",             140, tk.W,      False),
         ]
-        self.tree_packets = self._make_tree(tab, cols, selectmode="browse")
+        self.tree_packets = self._make_tree(tab, cols, selectmode="browse", table_key="packets", num_cols=("kolvo",), zak_col_id="zaknum")
         self.lbl_packets_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_packets_footer.pack(side=tk.BOTTOM, fill=tk.X)
+        self._register_report_footer("packets", self.lbl_packets_footer)
 
     def _build_tab_moskitki(self):
         tab = ttk.Frame(self.notebook, padding=6)
@@ -1429,9 +1714,10 @@ class SvodnayaFrame(ttk.Frame):
             ("deduct",    "-мм",         50, tk.CENTER, False),
             ("colorname", "Цвет",       140, tk.W,      False),
         ]
-        self.tree_ms = self._make_tree(tab, cols, selectmode="browse")
+        self.tree_ms = self._make_tree(tab, cols, selectmode="browse", table_key="moskitki", num_cols=("konid", "l", "h", "kolvo", "l_cut", "h_cut", "deduct"), zak_col_id="zaknum")
         self.lbl_ms_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_ms_footer.pack(side=tk.BOTTOM, fill=tk.X)
+        self._register_report_footer("moskitki", self.lbl_ms_footer)
 
     def _build_tab_petli(self):
         tab = ttk.Frame(self.notebook, padding=6)
@@ -1444,9 +1730,10 @@ class SvodnayaFrame(ttk.Frame):
             ("matcolor", "Цвет",        150, tk.W,      False),
             ("kolvo",    "Кол-во шт.",   85, tk.E,      False),
         ]
-        self.tree_petli = self._make_tree(tab, cols, selectmode="browse")
+        self.tree_petli = self._make_tree(tab, cols, selectmode="browse", table_key="petli", num_cols=("kolvo",), zak_col_id="zaknum")
         self.lbl_petli_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_petli_footer.pack(side=tk.BOTTOM, fill=tk.X)
+        self._register_report_footer("petli", self.lbl_petli_footer)
 
     def _build_tab_shtapik(self):
         tab = ttk.Frame(self.notebook, padding=6)
@@ -1459,9 +1746,10 @@ class SvodnayaFrame(ttk.Frame):
             ("matcolor", "Цвет",        180, tk.W,      False),
             ("kolvo",    "Метраж м/п",   95, tk.E,      False),
         ]
-        self.tree_shtapik = self._make_tree(tab, cols, selectmode="browse")
+        self.tree_shtapik = self._make_tree(tab, cols, selectmode="browse", table_key="shtapik", num_cols=("kolvo",), zak_col_id="zaknum")
         self.lbl_shtapik_footer = ttk.Label(tab, text="", font=("Segoe UI", 9, "bold"), foreground="#1e293b", padding=(4, 4))
         self.lbl_shtapik_footer.pack(side=tk.BOTTOM, fill=tk.X)
+        self._register_report_footer("shtapik", self.lbl_shtapik_footer)
 
     # ================= ВНЕШНИЕ ФИЛЬТРЫ ДЛЯ ТАБЛИЦ ОЧЕРЕДИ И СОСТАВА =================
     @staticmethod
@@ -1650,11 +1938,10 @@ class SvodnayaFrame(ttk.Frame):
 
     def _clear_svod_tabs(self):
         self.tbl_svod_orders.clear()
-        for tr in (
-            self.tree_dlin, self.tree_sht,
-            self.tree_packets, self.tree_ms, self.tree_petli, self.tree_shtapik
-        ):
-            tr.delete(*tr.get_children())
+        for st in self._report_tables.values():
+            st["rows"] = []
+            st["base_footer"] = ""
+            st["tree"].delete(*st["tree"].get_children())
         for lb in (
             self.lbl_svod_orders_footer, self.lbl_dlin_footer, self.lbl_sht_footer,
             self.lbl_packets_footer, self.lbl_ms_footer, self.lbl_petli_footer, self.lbl_shtapik_footer
@@ -1682,13 +1969,12 @@ class SvodnayaFrame(ttk.Frame):
 
         # 2. Длинномер
         dlin = bundle.get("dlinnomer") or []
-        for idx, r in enumerate(dlin):
+        dlin_rows = []
+        for r in dlin:
             ost_v = r.get("OSTATOK_1C")
             is_def = (ost_v is not None) and (_to_float(ost_v) + 1e-6 < _to_float(r.get("KOLVO")))
-            row_tag = "deficit" if is_def else ("even" if idx % 2 == 0 else "odd")
-            self.tree_dlin.insert(
-                "", tk.END,
-                values=(
+            dlin_rows.append({
+                "vals": (
                     clean_str(r.get("MATART")),
                     clean_str(r.get("MATNAME")),
                     _fmt_num(r.get("KOLVO"), 2),
@@ -1696,19 +1982,18 @@ class SvodnayaFrame(ttk.Frame):
                     clean_str(r.get("MATCOLOR")),
                     _fmt_num(ost_v, 2) if ost_v is not None else "",
                 ),
-                tags=(row_tag,),
-            )
-        self.lbl_dlin_footer.configure(text=f"Длинномер (м/п., м.кв.): {len(dlin)} поз.")
+                "tag": "deficit" if is_def else "",
+            })
+        self._set_report_rows("dlinnomer", dlin_rows, f"Длинномер (м/п., м.кв.): {len(dlin)} поз.")
 
         # 3. Штучка
         sht = bundle.get("shtuchka") or []
-        for idx, r in enumerate(sht):
+        sht_rows = []
+        for r in sht:
             ost_v = r.get("OSTATOK_1C")
             is_def = (ost_v is not None) and (_to_float(ost_v) + 1e-6 < _to_float(r.get("KOLVO")))
-            row_tag = "deficit" if is_def else ("even" if idx % 2 == 0 else "odd")
-            self.tree_sht.insert(
-                "", tk.END,
-                values=(
+            sht_rows.append({
+                "vals": (
                     str(svod_num),
                     clean_str(r.get("MATART")),
                     clean_str(r.get("MATNAME")),
@@ -1717,75 +2002,74 @@ class SvodnayaFrame(ttk.Frame):
                     clean_str(r.get("ART_1C")),
                     _fmt_num(ost_v, 2) if ost_v is not None else "",
                 ),
-                tags=(row_tag,),
-            )
-        self.lbl_sht_footer.configure(text=f"Штучка (склад штучных материалов): {len(sht)} поз.")
+                "tag": "deficit" if is_def else "",
+            })
+        self._set_report_rows("shtuchka", sht_rows, f"Штучка (склад штучных материалов): {len(sht)} поз.")
 
         # 4. Пакетики
         pkts = bundle.get("packets") or []
-        p_idx = 0
+        pkt_rows = []
         for pkt in pkts:
             for it in pkt["items"]:
                 kol = _to_float(it.get("KOLVO"), 0.0)
                 k_str = _fmt_num(kol, 0 if abs(kol - round(kol)) < 1e-4 else 2)
-                self.tree_packets.insert(
-                    "", tk.END,
-                    values=(
+                pkt_rows.append({
+                    "vals": (
                         pkt["zaknum"], pkt.get("ship_car", ""),
                         it["MATART"], it["MATNAME"], it["EDIZM"], k_str, it["MATCOLOR"],
                     ),
-                    tags=("even" if p_idx % 2 == 0 else "odd",),
-                )
-                p_idx += 1
-        self.lbl_packets_footer.configure(
-            text=f"Пакетики (NOM.PACET = Да): заказов {len(pkts)}, позиций {p_idx}"
-        )
+                    "tag": "",
+                })
+        self._set_report_rows("packets", pkt_rows, f"Пакетики (NOM.PACET = Да): заказов {len(pkts)}, позиций {len(pkt_rows)}")
 
         # 5. Москитные сетки
         ms_list = bundle.get("moskitki") or []
-        for idx, r in enumerate(ms_list):
-            self.tree_ms.insert(
-                "", tk.END,
-                values=(
+        ms_rows = [
+            {
+                "vals": (
                     r.get("SHIP_CAR", ""), r.get("ZAKNUM", ""), r.get("KONID", ""),
                     r.get("MATNAME", ""), _fmt_dim(r.get("L")), _fmt_dim(r.get("H")),
                     str(r.get("KOLVO", 1)), _fmt_dim(r.get("L_CUT")), _fmt_dim(r.get("H_CUT")),
                     str(r.get("DEDUCT", 64)), r.get("COLORNAME", ""),
                 ),
-                tags=("even" if idx % 2 == 0 else "odd",),
-            )
+                "tag": "",
+            }
+            for r in ms_list
+        ]
         tot_ms = sum(int(r.get("KOLVO") or 0) for r in ms_list)
-        self.lbl_ms_footer.configure(text=f"Москитные сетки (BASE10): {len(ms_list)} строк, всего {tot_ms} шт.")
+        self._set_report_rows("moskitki", ms_rows, f"Москитные сетки (BASE10): {len(ms_list)} строк, всего {tot_ms} шт.")
 
         # 6. Дверные петли
         petli = bundle.get("petli") or []
-        for idx, r in enumerate(petli):
-            self.tree_petli.insert(
-                "", tk.END,
-                values=(
+        pet_rows = [
+            {
+                "vals": (
                     r.get("SHIP_CAR", ""), r.get("ZAKNUM", ""),
                     r.get("MATART", ""), r.get("MATNAME", ""),
                     r.get("MATCOLOR", ""), _fmt_num(r.get("KOLVO"), 0),
                 ),
-                tags=("even" if idx % 2 == 0 else "odd",),
-            )
+                "tag": "",
+            }
+            for r in petli
+        ]
         tot_pet = sum(_to_float(r.get("KOLVO"), 0.0) for r in petli)
-        self.lbl_petli_footer.configure(text=f"Дверные петли (правило ЗП): {len(petli)} строк, всего {_fmt_num(tot_pet, 0)} шт.")
+        self._set_report_rows("petli", pet_rows, f"Дверные петли (правило ЗП): {len(petli)} строк, всего {_fmt_num(tot_pet, 0)} шт.")
 
         # 7. Штапик
         shtap = bundle.get("shtapik") or []
-        for idx, r in enumerate(shtap):
-            self.tree_shtapik.insert(
-                "", tk.END,
-                values=(
+        sh_rows = [
+            {
+                "vals": (
                     r.get("SHIP_CAR", ""), r.get("ZAKNUM", ""),
                     r.get("MATART", ""), r.get("MATNAME", ""),
                     r.get("MATCOLOR", ""), _fmt_num(r.get("KOLVO"), 2),
                 ),
-                tags=("even" if idx % 2 == 0 else "odd",),
-            )
+                "tag": "",
+            }
+            for r in shtap
+        ]
         tot_sh = sum(_to_float(r.get("KOLVO"), 0.0) for r in shtap)
-        self.lbl_shtapik_footer.configure(text=f"Штапик: {len(shtap)} строк, всего {_fmt_num(tot_sh, 2)} м/п.")
+        self._set_report_rows("shtapik", sh_rows, f"Штапик: {len(shtap)} строк, всего {_fmt_num(tot_sh, 2)} м/п.")
 
         self.lbl_status.configure(
             text=f"Открыта сводная № {svod_num}  |  Заказов: {len(orders)}  |  "

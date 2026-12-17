@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 13: screen_shop_tasks.py (Версия 6.9 — переход с «Раскрой №» на «Заявка №», по умолчанию «Нет»)
+Модуль 13: screen_shop_tasks.py (Версия 7.0 — в «Этикетки раскрой» по умолчанию выбран режим «По группам»)
 Экран раздела «Задания в цех» (ShopTasksFrame).
 Подключены 4 печатные формы в едином левом реестре:
   1. Этикетки раскрой       — термоэтикетки 100×35 (по умолчанию) или бумага A4 (205×36, 8/лист, принтер ПК по умолчанию)
@@ -143,7 +143,7 @@ class ShopTasksFrame(ttk.Frame):
 
         self.pvh_order_frame = ttk.Frame(src_bar)
         self.pvh_order_frame.pack(side=tk.LEFT)
-        self.var_order_mode = tk.StringVar(value="RASKROI")
+        self.var_order_mode = tk.StringVar(value="GROUPS")
         ttk.Radiobutton(
             self.pvh_order_frame, text="По раскрою", variable=self.var_order_mode,
             value="RASKROI", command=lambda: self.rebuild_preview(reset_page=True)

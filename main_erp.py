@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 4 (Точка входа): main_erp.py (Версия 8.5 — временная кнопка «Миграц. СВОДНЫХ» из СПИСАНИЕ 2007.mdb)
+Модуль 4 (Точка входа): main_erp.py (Версия 8.8 — «Показать материал заказа» из BASE3 в меню ячейки)
 Главное окно приложения с авторизацией пользователей, разграничением прав доступа
 (CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
 разделов с меню «Настройки» и информационным экраном «Заказы» (точечная коррекция
@@ -49,6 +49,9 @@ from auth_users import (
     UsersAdminDialog,
     apply_readonly_mode,
 )
+
+step("03.5. Importing access_table_menu")
+from access_table_menu import eval_column_filter, show_access_cell_menu, show_base3_materials_dialog
 
 step("03a. Importing sync_bus")
 import sync_bus
@@ -1214,12 +1217,12 @@ class WindowProductionERP(tk.Tk):
             "#0": "Этапы заказа в LIST1:\n1 — Проверен (клик по 1-му квадрату)\n2 — Сводная создана\n"
                   "3 — Проверено наличие материала\n4 — Материал списан\n"
                   "5 — Создан и сохранен раскрой\n6 — Передан в цех\n"
-                  "(ПКМ по заголовку — фильтр по статусам)"
+                  "(ЛКМ по заголовку — сортировка; ПКМ по ячейке — меню фильтров)"
         }
 
         for idx, (c_id, c_title, c_width, c_anchor, c_tip) in enumerate(self.ORDER_COLUMNS, start=1):
             self.col_titles[c_id] = c_title
-            self.col_tooltips[f"#{idx}"] = c_tip + "\n(ПКМ по заголовку — фильтр столбца)"
+            self.col_tooltips[f"#{idx}"] = c_tip + "\n(ЛКМ по заголовку — сортировка; ПКМ по ячейке — меню фильтров)"
             self.tree_orders.heading(c_id, text=c_title, command=lambda col=c_id: self.sort_by_column(col))
             is_narrow_flag = c_id in ("shpros", "arka", "nepryamoe", "dver", "plenka", "shtulp")
             min_w = 24 if is_narrow_flag else 40
@@ -1337,23 +1340,6 @@ class WindowProductionERP(tk.Tk):
             item for item in self.all_orders
             if self._matches_column_filters(item, exclude_col=exclude_col_id)
         ]
-
-    def _on_heading_right_click(self, event):
-        col_ident = self.tree_orders.identify_column(event.x)
-        if not col_ident:
-            return
-        if col_ident == "#0":
-            self._open_column_filter_popup("status", "Статус", event.x_root, event.y_root)
-            return
-        try:
-            idx = int(col_ident.lstrip("#")) - 1
-        except ValueError:
-            return
-        if idx < 0 or idx >= len(self.ORDER_COLUMNS):
-            return
-
-        col_id, col_title = self.ORDER_COLUMNS[idx][0], self.ORDER_COLUMNS[idx][1]
-        self._open_column_filter_popup(col_id, col_title, event.x_root, event.y_root)
 
     def _open_column_filter_popup(self, col_id, col_title, x_root, y_root):
         if self._filter_popup is not None:
@@ -1864,58 +1850,17 @@ class WindowProductionERP(tk.Tk):
                 continue
 
             if col_id in self.DATE_FILTER_COLS:
-                if op == "in":
-                    if str(item.get(col_id) or "").strip() not in target:
-                        return False
-                    continue
-                d_val = item.get(f"{col_id}_obj")
-                if d_val is None:
-                    if op != "ne":
-                        return False
-                    continue
-                if op == "eq" and d_val != target:
+                if not eval_column_filter(item.get(col_id), flt, col_type="date", date_obj=item.get(f"{col_id}_obj")):
                     return False
-                elif op == "ne" and d_val == target:
-                    return False
-                elif op == "lt" and not (d_val < target):
-                    return False
-                elif op == "gt" and not (d_val > target):
-                    return False
-                elif op == "between" and not (target[0] <= d_val <= target[1]):
-                    return False
-
             elif col_id in self.NUM_FILTER_COLS:
-                raw_v = str(item.get(col_id) or "").replace(",", ".").strip()
-                try:
-                    num_v = float(raw_v) if raw_v else 0.0
-                except ValueError:
-                    num_v = 0.0
-                if op == "eq" and abs(num_v - target) > 1e-6:
+                if not eval_column_filter(item.get(col_id), flt, col_type="number"):
                     return False
-                elif op == "ne" and abs(num_v - target) <= 1e-6:
-                    return False
-                elif op == "ge" and num_v < target - 1e-6:
-                    return False
-                elif op == "le" and num_v > target + 1e-6:
-                    return False
-                elif op == "between" and not (target[0] - 1e-6 <= num_v <= target[1] + 1e-6):
-                    return False
-
             elif col_id in self.FLAG_FILTER_COLS:
-                has_flag = bool(item.get(col_id))
-                if op == "flag_yes" and not has_flag:
+                if not eval_column_filter(item.get(col_id), flt, col_type="flag"):
                     return False
-                elif op == "flag_no" and has_flag:
-                    return False
-
             else:
-                text_v = str(item.get(col_id) or "").strip()
-                if op == "in":
-                    if text_v not in target:
-                        return False
-                elif op == "contains":
-                    if target not in text_v.lower():
-                        return False
+                if not eval_column_filter(item.get(col_id), flt, col_type="text"):
+                    return False
 
         return True
 
@@ -2778,6 +2723,15 @@ class WindowProductionERP(tk.Tk):
             self.sort_desc = False
         self.refresh_orders_tree()
 
+    def sort_by_column_dir(self, col_id, descending=False):
+        self.sort_col = col_id
+        self.sort_desc = bool(descending)
+        self.refresh_orders_tree()
+
+    def _apply_access_filter(self, col_id, flt_dict):
+        self.column_filters[col_id] = flt_dict
+        self.refresh_orders_tree()
+
     @staticmethod
     def _natural_key(text):
         return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r'(\d+)', str(text or ''))]
@@ -2964,7 +2918,6 @@ class WindowProductionERP(tk.Tk):
     def on_order_tree_right_click(self, event):
         region = self.tree_orders.identify("region", event.x, event.y)
         if region == "heading":
-            self._on_heading_right_click(event)
             return "break"
         if region not in ("cell", "tree"):
             return
@@ -2977,7 +2930,72 @@ class WindowProductionERP(tk.Tk):
         zaknum = str(vals[0]).strip()
         if not zaknum:
             return
-        self.open_order_constructions_preview(zaknum)
+
+        # Выделяем строку под курсором, если она ещё не входит в текущее выделение
+        if iid not in self.tree_orders.selection():
+            self.tree_orders.selection_set(iid)
+            self.tree_orders.focus(iid)
+
+        order = self.order_by_zaknum.get(zaknum, {})
+        col_ident = self.tree_orders.identify_column(event.x)
+
+        if col_ident == "#0":
+            col_id = "status"
+            col_title = "Статус"
+            col_type = "text"
+            cell_disp = ""
+            cell_d = None
+            cell_n = None
+        else:
+            try:
+                c_idx = int(col_ident.lstrip("#")) - 1
+            except ValueError:
+                c_idx = 0
+            if not (0 <= c_idx < len(self.ORDER_COLUMNS)):
+                c_idx = 0
+            col_id, col_title = self.ORDER_COLUMNS[c_idx][0], self.ORDER_COLUMNS[c_idx][1]
+            cell_disp = str(vals[c_idx] if c_idx < len(vals) else "").strip()
+            if col_id in self.DATE_FILTER_COLS:
+                col_type = "date"
+                cell_d = order.get(f"{col_id}_obj")
+                cell_n = None
+            elif col_id in self.NUM_FILTER_COLS:
+                col_type = "number"
+                cell_d = None
+                cell_n = None
+            elif col_id in self.FLAG_FILTER_COLS:
+                col_type = "flag"
+                cell_d = None
+                cell_n = None
+            else:
+                col_type = "text"
+                cell_d = None
+                cell_n = None
+
+        show_access_cell_menu(
+            self,
+            event.x_root,
+            event.y_root,
+            col_id=col_id,
+            col_title=col_title,
+            col_type=col_type,
+            cell_display=cell_disp,
+            cell_date_obj=cell_d,
+            cell_num_val=cell_n,
+            has_col_filter=(col_id in self.column_filters),
+            has_any_filter=bool(self.column_filters),
+            on_sort=self.sort_by_column_dir,
+            on_apply_filter=(None if col_id == "status" else self._apply_access_filter),
+            on_clear_col_filter=self._clear_column_filter,
+            on_clear_all_filters=self._clear_all_column_filters,
+            on_open_list_filter=self._open_column_filter_popup,
+            list_filter_label=("📋 Фильтр по статусам (6 квадратов)..." if col_id == "status" else None),
+            preview_label=f"🖼 Показать эскизы заказа ({zaknum})",
+            on_preview=lambda zk=zaknum: self.open_order_constructions_preview(zk),
+            materials_label=f"🧾 Показать материал заказа ({zaknum})",
+            on_show_materials=lambda zk=zaknum: show_base3_materials_dialog(self, zk),
+            copy_order_value=zaknum,
+        )
         return "break"
 
     def open_order_constructions_preview(self, zaknum):

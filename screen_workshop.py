@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 11: screen_workshop.py (Версия 1.3)
+Модуль 11: screen_workshop.py (Версия 1.4 — контекстное меню MS Access: чертёж, фильтры и сортировка в «Заказы» и «Детали»)
 Экран «ЦЕХ» — анализ таблиц WORKER_TIME и DETAL_TIME в БД `workshop`.
 Изменения v1.3:
   - Для пользователя «Отгрузка» добавлено ограничение отображения заказов на вкладке «Заказы»
@@ -24,6 +24,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 import config_db
+from access_table_menu import eval_column_filter, show_access_cell_menu
 from config_db import (
     SRC_DB,
     DST_DB,
@@ -464,7 +465,10 @@ class GridTable(tk.Frame):
     def _on_right_click(self, event):
         target, col_idx = self._hit_test(event)
         if isinstance(target, int) and col_idx is not None and self.on_cell_right_click:
-            self.on_cell_right_click(target, col_idx, self.rows[target])
+            try:
+                self.on_cell_right_click(target, col_idx, self.rows[target], event.x_root, event.y_root)
+            except TypeError:
+                self.on_cell_right_click(target, col_idx, self.rows[target])
             return "break"
 
     def set_data(self, headers, widths, anchors, rows):
@@ -554,8 +558,16 @@ class WorkshopFrame(ttk.Frame):
         self._auto_refresh_job = None
 
         self.detals_zaknum_filter = None
+        self.detals_column_filters = {}
+        self.detals_rows_cache = []
+        self.detals_headers_meta = []
+        self.detals_sort_idx = None
+        self.detals_sort_reverse = False
+
         self.orders_ship_date_filter = None
         self.orders_machine_filter = None
+        self.orders_column_filters = {}
+        self._orders_displayed_pairs = []
 
         self.orders_rows_cache = []
         self.orders_columns_meta = []
@@ -652,8 +664,9 @@ class WorkshopFrame(ttk.Frame):
             self.tab_detals,
             row_height=28,
             header_height=48,
+            on_header_click=self.sort_detals_by_idx,
             on_cell_double_click=self.on_detals_double_click,
-            on_cell_right_click=self.on_orders_right_click,
+            on_cell_right_click=self.on_detals_right_click,
         )
         self.grid_detals.pack(fill=tk.BOTH, expand=True)
 
@@ -689,7 +702,7 @@ class WorkshopFrame(ttk.Frame):
 
         tk.Label(
             search_frame,
-            text="Клик по заголовку — сортировка | 2×клик: Заказ / Дата отгрузки / МАШИНА — фильтр | ПКМ — большой чертёж конструкции",
+            text="Клик по заголовку — сортировка | 2×клик — быстрый фильтр | ПКМ — меню Access (чертёж, фильтры, сортировка)",
             font=("Arial", 10),
             fg="gray",
         ).pack(side=tk.RIGHT, padx=10)
@@ -1125,8 +1138,9 @@ class WorkshopFrame(ttk.Frame):
                 row.append(t.strftime("%H:%M") if t else "0")
             rows.append(row)
 
-        self.grid_detals.set_data(headers, widths, anchors, rows)
-        self._update_detals_filter_ui()
+        self.detals_headers_meta = list(zip(headers, widths, anchors))
+        self.detals_rows_cache = rows
+        self._render_detals_grid()
 
     def on_detals_double_click(self, row_idx: int, col_idx: int, row_values):
         if not row_values:
@@ -1142,7 +1156,90 @@ class WorkshopFrame(ttk.Frame):
 
     def clear_detals_filter(self):
         self.detals_zaknum_filter = None
+        self.detals_column_filters.clear()
         self._apply_detals_filter()
+
+    def sort_detals_by_idx(self, col_idx: int):
+        if col_idx < 0 or col_idx >= len(self.detals_headers_meta):
+            return
+        if self.detals_sort_idx == col_idx:
+            self.detals_sort_reverse = not self.detals_sort_reverse
+        else:
+            self.detals_sort_idx = col_idx
+            self.detals_sort_reverse = False
+        self._render_detals_grid()
+
+    def _sort_detals_dir(self, col_idx: int, descending: bool):
+        self.detals_sort_idx = int(col_idx)
+        self.detals_sort_reverse = bool(descending)
+        self._render_detals_grid()
+
+    def _render_detals_grid(self):
+        headers, widths, anchors = [], [], []
+        for idx, (base_h, w, anc) in enumerate(self.detals_headers_meta):
+            mark = " ⧩" if idx in self.detals_column_filters else ""
+            arr = (" ▼" if self.detals_sort_reverse else " ▲") if idx == self.detals_sort_idx else ""
+            headers.append(f"{base_h}{mark}{arr}")
+            widths.append(w)
+            anchors.append(anc)
+
+        rows = []
+        for r in self.detals_rows_cache:
+            ok = True
+            for c_idx, flt in self.detals_column_filters.items():
+                if c_idx < len(r):
+                    ctype = "number" if c_idx == 2 else "text"
+                    if not eval_column_filter(r[c_idx], flt, col_type=ctype):
+                        ok = False
+                        break
+            if ok:
+                rows.append(r)
+
+        if self.detals_sort_idx is not None and 0 <= self.detals_sort_idx < len(self.detals_headers_meta):
+            si = self.detals_sort_idx
+            if si == 2:
+                rows.sort(key=lambda r: self._float_or_str(r[si]) if si < len(r) else (1, ""), reverse=self.detals_sort_reverse)
+            else:
+                rows.sort(key=lambda r: self._natural_key(r[si]) if si < len(r) else [], reverse=self.detals_sort_reverse)
+
+        self.grid_detals.set_data(headers, widths, anchors, rows)
+        self._update_detals_filter_ui()
+
+    def on_detals_right_click(self, row_idx: int, col_idx: int, row_values, x_root=None, y_root=None):
+        if not row_values or col_idx is None or col_idx >= len(self.detals_headers_meta):
+            return
+        zaknum = str(row_values[0] or "").strip()
+        konname = str(row_values[1] or "").strip() if len(row_values) > 1 else ""
+        col_title = self.detals_headers_meta[col_idx][0].replace("\n", " ")
+        cell_val = str(row_values[col_idx] or "").strip() if col_idx < len(row_values) else ""
+        col_type = "number" if col_idx == 2 else "text"
+        rx = x_root if x_root is not None else self.winfo_pointerx()
+        ry = y_root if y_root is not None else self.winfo_pointery()
+
+        def _apply_f(cid, flt):
+            self.detals_column_filters[cid] = flt
+            self._render_detals_grid()
+
+        def _clear_f(cid):
+            self.detals_column_filters.pop(cid, None)
+            self._render_detals_grid()
+
+        show_access_cell_menu(
+            self, rx, ry,
+            col_id=col_idx,
+            col_title=col_title,
+            col_type=col_type,
+            cell_display=cell_val,
+            has_col_filter=(col_idx in self.detals_column_filters),
+            has_any_filter=bool(self.detals_column_filters or self.detals_zaknum_filter),
+            on_sort=self._sort_detals_dir,
+            on_apply_filter=_apply_f,
+            on_clear_col_filter=_clear_f,
+            on_clear_all_filters=self.clear_detals_filter,
+            preview_label=f"🖼 Показать чертёж ({zaknum} {konname})".strip(),
+            on_preview=(lambda z=zaknum, k=konname: self.open_order_constructions_preview(z, konname=k)) if zaknum else None,
+            copy_order_value=zaknum,
+        )
 
     def _apply_detals_filter(self):
         target_date = self._parse_target_date(show_alert=False) or date.today()
@@ -1156,15 +1253,19 @@ class WorkshopFrame(ttk.Frame):
             self.status.config(text=f"Ошибка фильтрации: {e}", fg="red")
 
     def _update_detals_filter_ui(self):
+        parts = []
         if self.detals_zaknum_filter:
-            self.detals_filter_label.config(
-                text=f"Фильтр по заказу: {self.detals_zaknum_filter}",
-                fg="#0b4f9c",
-            )
+            parts.append(f"Заказ: {self.detals_zaknum_filter}")
+        for c_idx, flt in self.detals_column_filters.items():
+            if 0 <= c_idx < len(self.detals_headers_meta):
+                ct = self.detals_headers_meta[c_idx][0].replace("\n", " ")
+                parts.append(f"{ct}: {flt.get('raw') or flt.get('label', '')}")
+        if parts:
+            self.detals_filter_label.config(text="Фильтры: " + " | ".join(parts), fg="#0b4f9c")
             self.btn_reset_detals_filter.config(state=tk.NORMAL)
         else:
             self.detals_filter_label.config(
-                text="Фильтр по заказу: не задан (двойной клик по заказу — фильтровать)",
+                text="Фильтры не заданы (2×клик по заказу или ПКМ — меню Access)",
                 fg="#333333",
             )
             self.btn_reset_detals_filter.config(state=tk.DISABLED)
@@ -1253,6 +1354,9 @@ class WorkshopFrame(ttk.Frame):
             parts.append(f"Дата отгрузки: {self.orders_ship_date_filter}")
         if self.orders_machine_filter:
             parts.append(f"МАШИНА: {self.orders_machine_filter}")
+        for col_id, flt in self.orders_column_filters.items():
+            meta_t = next((m[1].replace("\n", " ") for m in self.orders_columns_meta if m[0] == col_id), col_id)
+            parts.append(f"{meta_t}: {flt.get('raw') or flt.get('label', '')}")
         self.orders_active_filters_label.config(text=" | ".join(parts))
 
     def on_orders_double_click(self, row_idx: int, col_idx: int, row_values):
@@ -1298,13 +1402,26 @@ class WorkshopFrame(ttk.Frame):
                     pass
             self.refresh_orders()
 
-    def on_orders_right_click(self, row_idx: int, col_idx: int, row_values):
-        """ПКМ по строке на вкладках «Заказы» и «Детали» — открывает большой чертёж конструкции (как в ЗП)."""
-        if not row_values:
+    def _orders_col_type(self, col_id: str) -> str:
+        if col_id == "ship_date" or str(col_id).startswith("ip_"):
+            return "date"
+        if col_id == "numizdelie":
+            return "number"
+        return "text"
+
+    def _sort_orders_dir(self, col_id: str, descending: bool):
+        idx = self._get_orders_col_idx(col_id)
+        if idx is None:
+            return
+        self.orders_sort_idx = idx
+        self.orders_sort_reverse = bool(descending)
+        self._render_orders_grid()
+
+    def on_orders_right_click(self, row_idx: int, col_idx: int, row_values, x_root=None, y_root=None):
+        """ПКМ по ячейке на вкладке «Заказы» — контекстное меню в стиле MS Access (чертёж, сортировка, фильтры)."""
+        if not row_values or col_idx is None or col_idx >= len(self.orders_columns_meta):
             return
         zaknum = str(row_values[0] or "").strip()
-        if not zaknum:
-            return
         konname = str(row_values[1] or "").strip() if len(row_values) > 1 else ""
         ship_idx = self._get_orders_col_idx("ship_date")
         ship_str = (
@@ -1312,7 +1429,63 @@ class WorkshopFrame(ttk.Frame):
             if (ship_idx is not None and ship_idx < len(row_values))
             else ""
         )
-        self.open_order_constructions_preview(zaknum, konname=konname, ship_date_str=ship_str)
+        col_id, raw_title, _, _ = self.orders_columns_meta[col_idx]
+        col_title = raw_title.replace("\n", " ")
+        col_type = self._orders_col_type(col_id)
+        cell_val = str(row_values[col_idx] or "").strip() if col_idx < len(row_values) else ""
+        cell_d = None
+        if col_type == "date":
+            if cell_val == "0":
+                cell_val = ""
+            if 0 <= row_idx < len(self._orders_displayed_pairs):
+                s_row = self._orders_displayed_pairs[row_idx][1]
+                s_v = s_row[col_idx] if col_idx < len(s_row) else None
+                if isinstance(s_v, datetime) and s_v > datetime(1970, 1, 1):
+                    cell_d = s_v.date()
+                elif isinstance(s_v, date) and s_v > date(1970, 1, 1):
+                    cell_d = s_v
+            if cell_d is not None:
+                cell_val = format_date_obj(cell_d)
+
+        rx = x_root if x_root is not None else self.winfo_pointerx()
+        ry = y_root if y_root is not None else self.winfo_pointery()
+
+        def _apply_f(cid, flt):
+            self.orders_column_filters[cid] = flt
+            self._render_orders_grid()
+
+        def _clear_f(cid):
+            self.orders_column_filters.pop(cid, None)
+            if cid == "ship_date":
+                self.orders_ship_date_filter = None
+            elif cid == "machine":
+                self.orders_machine_filter = None
+            self._render_orders_grid()
+
+        has_col_f = (
+            (col_id in self.orders_column_filters)
+            or (col_id == "ship_date" and bool(self.orders_ship_date_filter))
+            or (col_id == "machine" and bool(self.orders_machine_filter))
+        )
+        has_any_f = bool(self.orders_column_filters or self.orders_ship_date_filter or self.orders_machine_filter)
+
+        show_access_cell_menu(
+            self, rx, ry,
+            col_id=col_id,
+            col_title=col_title,
+            col_type=col_type,
+            cell_display=cell_val,
+            cell_date_obj=cell_d,
+            has_col_filter=has_col_f,
+            has_any_filter=has_any_f,
+            on_sort=self._sort_orders_dir,
+            on_apply_filter=_apply_f,
+            on_clear_col_filter=_clear_f,
+            on_clear_all_filters=self.clear_orders_search,
+            preview_label=f"🖼 Показать чертёж ({zaknum} {konname})".strip(),
+            on_preview=(lambda z=zaknum, k=konname, s=ship_str: self.open_order_constructions_preview(z, konname=k, ship_date_str=s)) if zaknum else None,
+            copy_order_value=zaknum,
+        )
 
     def _get_order_info_for_preview(self, zaknum: str, ship_date_str: str = "") -> dict:
         """Собирает шапку заказа для OrderConstructionsPopup (из кэша «Выбор» или из CCALC.BASE1)."""
@@ -1500,18 +1673,22 @@ class WorkshopFrame(ttk.Frame):
         headers = []
         widths = []
         anchors = []
-        for idx, (_, base_title, width, anchor) in enumerate(self.orders_columns_meta):
-            title = base_title
-            if idx == self.orders_sort_idx:
-                arrow = " ▼" if self.orders_sort_reverse else " ▲"
-                title = f"{base_title}{arrow}"
-            headers.append(title)
+        for idx, (col_id, base_title, width, anchor) in enumerate(self.orders_columns_meta):
+            has_f = (
+                (col_id in self.orders_column_filters)
+                or (col_id == "ship_date" and bool(self.orders_ship_date_filter))
+                or (col_id == "machine" and bool(self.orders_machine_filter))
+            )
+            mark = " ⧩" if has_f else ""
+            arrow = (" ▼" if self.orders_sort_reverse else " ▲") if idx == self.orders_sort_idx else ""
+            headers.append(f"{base_title}{mark}{arrow}")
             widths.append(width)
             anchors.append(anchor)
 
         ship_idx = self._get_orders_col_idx("ship_date")
         mach_idx = self._get_orders_col_idx("machine")
         min_ship_dt = self._get_otgruzka_min_ship_date()
+        col_idx_by_id = {m[0]: i for i, m in enumerate(self.orders_columns_meta)}
 
         rows_to_show = []
         for disp_row, sort_row in self.orders_rows_cache:
@@ -1525,6 +1702,27 @@ class WorkshopFrame(ttk.Frame):
             if self.orders_machine_filter and mach_idx is not None:
                 if str(disp_row[mach_idx] or "").strip() != self.orders_machine_filter:
                     continue
+            ok_access = True
+            for cid, flt in self.orders_column_filters.items():
+                ci = col_idx_by_id.get(cid)
+                if ci is None or ci >= len(disp_row):
+                    continue
+                ctype = self._orders_col_type(cid)
+                raw_v = disp_row[ci]
+                d_obj = None
+                if ctype == "date":
+                    if str(raw_v or "").strip() == "0":
+                        raw_v = ""
+                    s_v = sort_row[ci] if ci < len(sort_row) else None
+                    if isinstance(s_v, datetime) and s_v > datetime(1970, 1, 1):
+                        d_obj = s_v.date()
+                    elif isinstance(s_v, date) and s_v > date(1970, 1, 1):
+                        d_obj = s_v
+                if not eval_column_filter(raw_v, flt, col_type=ctype, date_obj=d_obj):
+                    ok_access = False
+                    break
+            if not ok_access:
+                continue
             rows_to_show.append((disp_row, sort_row))
 
         if self.orders_sort_idx is not None:
@@ -1534,6 +1732,7 @@ class WorkshopFrame(ttk.Frame):
                 reverse=self.orders_sort_reverse,
             )
 
+        self._orders_displayed_pairs = rows_to_show
         disp_rows = [item[0] for item in rows_to_show]
         self.grid_orders.set_data(headers, widths, anchors, disp_rows)
         self._update_orders_filters_label()

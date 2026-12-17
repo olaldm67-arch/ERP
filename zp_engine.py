@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 24: zp_engine.py (Версия 1.9 — вкладка «ЗП сейчас», справочник расценок CCALC.ZP_NOW_RATES и экспорт в Excel)
+Модуль 24: zp_engine.py (Версия 2.0 — в «ЗП сейчас» столбец «ИТОГО» размещён между «Отгрузка» и «Цвет»)
 Движок расчёта показателей заработной платы (таблицы CCALC.ZP и CCALC.ZP_RULES).
 Изменения v1.6:
   - Москитные сетки из BASE10 разделены на оконные (`MS_SHT`, «М/С окн шт») и дверные
@@ -2347,9 +2347,9 @@ ZP_NOW_BASE_COLUMNS = [
 ]
 
 ZP_NOW_DISPLAY_COLUMNS = (
-    ZP_NOW_BASE_COLUMNS
+    ZP_NOW_BASE_COLUMNS[:-1]
+    + [("TOTAL_RUB", "ИТОГО", 104, "f2"), ZP_NOW_BASE_COLUMNS[-1]]
     + [(code, title, col_w, "f2") for code, title, _u, _r, _qf, _g, col_w, _d in ZP_NOW_OPTIONS]
-    + [("TOTAL_RUB", "ИТОГО", 104, "f2")]
 )
 
 ZP_NOW_QTY_FMT_MAP = {code: qf for code, _t, _u, _r, qf, _g, _w, _d in ZP_NOW_OPTIONS}
@@ -2619,9 +2619,11 @@ def export_zp_now_to_excel(computed_rows, filepath, rates_map, zp_num=None):
     c_t1.alignment = Alignment(horizontal="left", vertical="center")
     ws1.row_dimensions[1].height = 24
 
-    first_opt_idx = len(ZP_NOW_BASE_COLUMNS) + 1
+    first_opt_idx = next(
+        idx for idx, col in enumerate(ZP_NOW_DISPLAY_COLUMNS, start=1) if col[0] in ZP_NOW_OPT_SET
+    )
     last_opt_idx = first_opt_idx + len(ZP_NOW_OPT_CODES) - 1
-    tot_col_idx = last_opt_idx + 1
+    last_col_idx = len(ZP_NOW_DISPLAY_COLUMNS)
     first_opt_let = get_column_letter(first_opt_idx)
     last_opt_let = get_column_letter(last_opt_idx)
 
@@ -2650,6 +2652,8 @@ def export_zp_now_to_excel(computed_rows, filepath, rates_map, zp_num=None):
                 val = clean_str(r.get(ckey))
             cell = ws1.cell(row=rn, column=ci, value=val)
             cell.font = bold_font if ckey == "TOTAL_RUB" else body_font
+            if ckey == "TOTAL_RUB":
+                cell.fill = tot_fill
             cell.border = border
             if off % 2 == 1:
                 cell.fill = zebra_fill
@@ -2668,7 +2672,7 @@ def export_zp_now_to_excel(computed_rows, filepath, rates_map, zp_num=None):
     for ci, (ckey, _t, _w, fmt) in enumerate(ZP_NOW_DISPLAY_COLUMNS, start=1):
         cell = ws1.cell(row=row_tot, column=ci)
         cell.fill, cell.font, cell.border = tot_fill, tot_font, border
-        if ci >= first_opt_idx:
+        if ckey == "TOTAL_RUB" or ci >= first_opt_idx:
             col_l = get_column_letter(ci)
             cell.value = f"=SUM({col_l}{data_start}:{col_l}{data_end})" if computed_rows else 0
             cell.number_format = "#,##0.00"
@@ -2679,9 +2683,9 @@ def export_zp_now_to_excel(computed_rows, filepath, rates_map, zp_num=None):
             cell.number_format = "#,##0"
             cell.alignment = Alignment(horizontal="right")
 
-    ws1.freeze_panes = "H3"
+    ws1.freeze_panes = "I3"
     if computed_rows:
-        ws1.auto_filter.ref = f"A2:{get_column_letter(tot_col_idx)}{data_end}"
+        ws1.auto_filter.ref = f"A2:{get_column_letter(last_col_idx)}{data_end}"
 
     # --- Лист 3 (создадим данные, но в книге поставим 3-м): Исходные кол-ва ---
     ws_qty = wb.create_sheet(title="Исходные кол-ва")
@@ -2727,11 +2731,12 @@ def export_zp_now_to_excel(computed_rows, filepath, rates_map, zp_num=None):
                 cell.alignment = Alignment(horizontal="center")
 
     ws_qty.cell(row=row_tot, column=2, value=f"ИТОГО ({len(computed_rows)} констр.)")
+    qty_first_opt_idx = len(ZP_NOW_BASE_COLUMNS) + 1
     qty_col_letter = {}
     for ci, (ckey, _t, _w, fmt) in enumerate(qty_cols, start=1):
         cell = ws_qty.cell(row=row_tot, column=ci)
         cell.fill, cell.font, cell.border = tot_fill, tot_font, border
-        if ci >= first_opt_idx or ckey == "KOLVO_KON":
+        if ci >= qty_first_opt_idx or ckey == "KOLVO_KON":
             col_l = get_column_letter(ci)
             qty_col_letter[ckey] = col_l
             cell.value = f"=SUM({col_l}{data_start}:{col_l}{data_end})" if computed_rows else 0

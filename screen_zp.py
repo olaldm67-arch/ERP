@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 25: screen_zp.py (Версия 3.2 — 3 вкладки: «ЗП Конструкции», «ЗП сейчас» с таблицей Расценки и «ЗП Изделия»)
+Модуль 25: screen_zp.py (Версия 3.5 — «Показать материал конструкции» из BASE3 в «ЗП Конструкции» и «ЗП сейчас»)
 Экран раздела «ЗП» (ZPFrame) для ERP управления производством ПВХ.
 Изменения v1.5:
   - Строка автосуммы «СУММА» вынесена в отдельный закреплённый внизу таблицы виджет
@@ -14,8 +14,9 @@ import re
 import threading
 from datetime import date, datetime
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 
+from access_table_menu import eval_column_filter, show_access_cell_menu, show_base3_materials_dialog
 from config_db import MIN_SHIP_DATE, parse_db_date, format_date_obj, clean_str, ToolTip
 import zp_engine as ze
 import zp_izdel_engine as zie
@@ -573,7 +574,7 @@ class ZPConstructionsTab(ttk.Frame):
         hint.pack(side=tk.TOP, fill=tk.X)
         ttk.Label(
             hint,
-            text="ПКМ по заголовку «ЗП № / Заказ / Дата заявки / Отгрузка» — фильтр  |  2×клик по дате — фильтр по дню  |  Мышь / Ctrl+A — выделить  |  2×клик «Нест./Перед.» — правка  |  ПКМ — чертёж",
+            text="ПКМ по ячейке — меню Access (чертёж, фильтры, сортировка)  |  ЛКМ по шапке — сортировка  |  2×клик по дате — день  |  2×клик «Нест./Перед.» — правка  |  Ctrl+A — все",
             foreground="#475569",
             font=("Segoe UI", 8, "italic"),
         ).pack(side=tk.LEFT)
@@ -832,47 +833,18 @@ class ZPConstructionsTab(ttk.Frame):
         return (0, parts)
 
     def _row_matches_filters(self, row, exclude_col=None) -> bool:
+        fmt_map = {c[0]: c[3] for c in ze.ZP_DISPLAY_COLUMNS}
         for col_id, flt in self.column_filters.items():
             if col_id == exclude_col:
                 continue
-            op = flt["op"]
-            target = flt["value"]
-
             if col_id in DATE_FILTER_COLS:
-                d_val = parse_db_date(row.get(col_id))
-                d_str = format_date_obj(d_val) if d_val else ""
-                if op == "in":
-                    if d_str not in target:
-                        return False
-                    continue
-                if d_val is None:
-                    if op != "ne":
-                        return False
-                    continue
-                if op == "eq" and d_val != target:
+                if not eval_column_filter(row.get(col_id), flt, col_type="date"):
                     return False
-                if op == "ne" and d_val == target:
+            elif fmt_map.get(col_id) in ("int", "f2", "f3"):
+                if not eval_column_filter(row.get(col_id), flt, col_type="number"):
                     return False
-                if op == "lt" and not (d_val < target):
-                    return False
-                if op == "gt" and not (d_val > target):
-                    return False
-                if op == "between" and not (target[0] <= d_val <= target[1]):
-                    return False
-                continue
-
-            raw_s = clean_str(row.get(col_id))
-            if op == "in":
-                if raw_s not in target:
-                    return False
-            elif op == "contains":
-                if target not in raw_s.lower():
-                    return False
-            elif op == "empty":
-                if raw_s != "":
-                    return False
-            elif op == "nonempty":
-                if raw_s == "":
+            else:
+                if not eval_column_filter(row.get(col_id), flt, col_type="text"):
                     return False
         return True
 
@@ -1184,6 +1156,16 @@ class ZPConstructionsTab(ttk.Frame):
             self.sort_desc = False
         sel_ids = {r['id'] for r in self._selected_data_rows()}
         self._render_rows(preserve_selection_ids=sel_ids)
+
+    def _sort_by_dir(self, col_id, descending=False):
+        self.sort_col = col_id
+        self.sort_desc = bool(descending)
+        sel_ids = {r['id'] for r in self._selected_data_rows()}
+        self._render_rows(preserve_selection_ids=sel_ids)
+
+    def _apply_access_filter(self, col_id, flt_dict):
+        self.column_filters[col_id] = flt_dict
+        self._render_rows()
 
     def _render_rows(self, preserve_selection_ids=None, highlight_zaknums=None):
         if self._inline_entry:
@@ -1932,29 +1914,9 @@ class ZPConstructionsTab(ttk.Frame):
         entry.bind("<FocusOut>", _commit)
         entry.bind("<Escape>", _cancel)
 
-    # ================== ПКМ: ФИЛЬТР ПО ЗАГОЛОВКУ ИЛИ ЧЕРТЁЖ ПО СТРОКЕ ==================
-    def _on_right_click(self, event):
-        region = self.tree.identify_region(event.x, event.y)
-        if region == "heading":
-            col_ident = self.tree.identify_column(event.x)
-            if not col_ident or not col_ident.startswith("#"):
-                return "break"
-            col_idx = int(col_ident.lstrip("#")) - 1
-            if 0 <= col_idx < len(ze.ZP_DISPLAY_COLUMNS):
-                col_id, col_title = ze.ZP_DISPLAY_COLUMNS[col_idx][0], ze.ZP_DISPLAY_COLUMNS[col_idx][1]
-                if col_id in FILTERABLE_COLS:
-                    self._open_column_filter_popup(col_id, col_title, event.x_root, event.y_root)
-            return "break"
-
-        if ConstructionCanvas is None:
+    def _open_construction_drawing(self, row):
+        if ConstructionCanvas is None or not row:
             return
-        iid = self.tree.identify_row(event.y)
-        if not iid:
-            return
-        row = self.row_by_iid.get(iid)
-        if not row:
-            return
-
         zaknum = clean_str(row.get('ZAKNUM'))
         konid = int(row.get('KONID') or 0)
         konnum = int(row.get('KONNUM') or 0)
@@ -1985,6 +1947,95 @@ class ZPConstructionsTab(ttk.Frame):
             cv.load_construction(zaknum, target_id)
 
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+    # ================== ПКМ: ФИЛЬТР ПО ЗАГОЛОВКУ ИЛИ МЕНЮ ACCESS ПО ЯЧЕЙКЕ ==================
+    def _on_right_click(self, event):
+        region = self.tree.identify_region(event.x, event.y)
+        if region == "heading":
+            return "break"
+
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        row = self.row_by_iid.get(iid)
+        if not row:
+            return
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+
+        col_ident = self.tree.identify_column(event.x)
+        try:
+            col_idx = int(col_ident.lstrip("#")) - 1
+        except Exception:
+            col_idx = 0
+        if not (0 <= col_idx < len(ze.ZP_DISPLAY_COLUMNS)):
+            col_idx = 0
+
+        col_id, col_title, _w, fmt = ze.ZP_DISPLAY_COLUMNS[col_idx]
+        vals = self.tree.item(iid, "values") or ()
+        cell_disp = clean_str(vals[col_idx] if col_idx < len(vals) else "")
+        cell_d = parse_db_date(row.get(col_id)) if col_id in DATE_FILTER_COLS else None
+        if col_id in DATE_FILTER_COLS:
+            col_type = "date"
+            cell_disp = format_date_obj(cell_d) if cell_d else ""
+        elif fmt in ("int", "f2", "f3"):
+            col_type = "number"
+        else:
+            col_type = "text"
+
+        zaknum = clean_str(row.get('ZAKNUM'))
+        konnum = int(row.get('KONNUM') or 0)
+
+        extra = None
+        if col_id in MANUAL_EDIT_COLS and not self._read_only:
+            def _edit_manual(r=row, ck=col_id, ct=col_title):
+                cur_q = int(round(ze._to_float(r.get(ck), 0.0)))
+                nv = simpledialog.askinteger(
+                    f"Ручная правка: {ct}",
+                    f"Заказ: {r['ZAKNUM']} | Констр.: К{r['KONNUM']}\nВведите количество (шт.):",
+                    initialvalue=cur_q, minvalue=0, maxvalue=999, parent=self,
+                )
+                if nv is None or nv == cur_q:
+                    return
+                try:
+                    ze.update_zp_manual_field(r['id'], ck, nv)
+                    r[ck] = nv
+                    r['MANUAL_LOCK'] = 1
+                    self._render_rows(preserve_selection_ids={r['id']})
+                    self.lbl_status.configure(text=f"✅ Сохранено {ck} = {nv} шт. (MANUAL_LOCK=1)", foreground="#15803d")
+                except Exception as ex:
+                    messagebox.showerror("Ошибка записи", str(ex), parent=self)
+            extra = [(f"✎ Изменить «{col_title}» вручную...", _edit_manual)]
+
+        show_access_cell_menu(
+            self, event.x_root, event.y_root,
+            col_id=col_id,
+            col_title=col_title,
+            col_type=col_type,
+            cell_display=cell_disp,
+            cell_date_obj=cell_d,
+            has_col_filter=(col_id in self.column_filters),
+            has_any_filter=bool(self.column_filters),
+            on_sort=self._sort_by_dir,
+            on_apply_filter=self._apply_access_filter,
+            on_clear_col_filter=self._clear_column_filter,
+            on_clear_all_filters=self._reset_filters,
+            on_open_list_filter=(self._open_column_filter_popup if col_id in FILTERABLE_COLS else None),
+            preview_label=f"🖼 Показать чертёж ({zaknum} К{konnum})",
+            on_preview=(lambda r=row: self._open_construction_drawing(r)) if ConstructionCanvas is not None else None,
+            materials_label=(f"🧾 Показать материал конструкции ({zaknum} К{konnum})" if zaknum else None),
+            on_show_materials=(
+                lambda r=row: show_base3_materials_dialog(
+                    self,
+                    clean_str(r.get('ZAKNUM')),
+                    konnum=int(r.get('KONNUM') or 0),
+                    konid=int(r.get('KONID') or 0),
+                )
+            ) if zaknum else None,
+            extra_actions=extra,
+            copy_order_value=zaknum,
+        )
         return "break"
 
     def _open_rules(self):
@@ -2652,7 +2703,7 @@ class ZPIzdelTab(ttk.Frame):
         hint.pack(side=tk.TOP, fill=tk.X)
         self.lbl_hint = ttk.Label(
             hint,
-            text="ПКМ по заголовку — фильтр (в т.ч. «Прошли / Не прошли»)  |  2×клик по дате — фильтр дня  |  Мышь / Ctrl+A — выделить  |  ПКМ по строке — чертёж",
+            text="ПКМ по ячейке — меню Access (чертёж, фильтры, сортировка)  |  ЛКМ по шапке — сортировка  |  2×клик по дате — день  |  Ctrl+A — все",
             foreground="#475569",
             font=("Segoe UI", 8, "italic"),
         )
@@ -2949,6 +3000,7 @@ class ZPIzdelTab(ttk.Frame):
         return list(self.rows_all)
 
     def _row_matches_filters(self, row, exclude_col=None) -> bool:
+        fmt_map = {c[0]: c[3] for c in self._cur_cols()}
         for col_id, flt in self.column_filters.items():
             if col_id == exclude_col:
                 continue
@@ -2956,52 +3008,17 @@ class ZPIzdelTab(ttk.Frame):
             target = flt["value"]
 
             if col_id in IZDEL_DATE_FILTER_COLS:
-                d_val = parse_db_date(row.get(col_id))
-                d_str = format_date_obj(d_val) if d_val else ""
-                if op == "in":
-                    if d_str not in target:
-                        return False
-                    continue
-                if op == "empty":
-                    if d_val is not None:
-                        return False
-                    continue
-                if op == "nonempty":
-                    if d_val is None:
-                        return False
-                    continue
-                if d_val is None:
-                    if op != "ne":
-                        return False
-                    continue
-                if op == "eq" and d_val != target:
+                if not eval_column_filter(row.get(col_id), flt, col_type="date"):
                     return False
-                if op == "ne" and d_val == target:
+            elif col_id == "ITEM_LABEL" and op == "in" and isinstance(target, set) and target.issubset({"Рама", "Створка"}):
+                raw_grp = "Рама" if clean_str(row.get("ITEM_TYPE")).upper() == "RAMA" else "Створка"
+                if raw_grp not in target:
                     return False
-                if op == "lt" and not (d_val < target):
+            elif fmt_map.get(col_id) in ("int", "f2", "f3"):
+                if not eval_column_filter(row.get(col_id), flt, col_type="number"):
                     return False
-                if op == "gt" and not (d_val > target):
-                    return False
-                if op == "between" and not (target[0] <= d_val <= target[1]):
-                    return False
-                continue
-
-            if col_id == "ITEM_LABEL":
-                raw_s = "Рама" if clean_str(row.get("ITEM_TYPE")).upper() == "RAMA" else "Створка"
             else:
-                raw_s = clean_str(row.get(col_id))
-
-            if op == "in":
-                if raw_s not in target:
-                    return False
-            elif op == "contains":
-                if target not in raw_s.lower():
-                    return False
-            elif op == "empty":
-                if raw_s != "":
-                    return False
-            elif op == "nonempty":
-                if raw_s == "":
+                if not eval_column_filter(row.get(col_id), flt, col_type="text"):
                     return False
         return True
 
@@ -3305,6 +3322,16 @@ class ZPIzdelTab(ttk.Frame):
             self.sort_desc = False
         sel_ids = {r['id'] for r in self._selected_data_rows()}
         self._render_rows(preserve_selection_ids=sel_ids)
+
+    def _sort_by_dir(self, col_id, descending=False):
+        self.sort_col = col_id
+        self.sort_desc = bool(descending)
+        sel_ids = {r['id'] for r in self._selected_data_rows()}
+        self._render_rows(preserve_selection_ids=sel_ids)
+
+    def _apply_access_filter(self, col_id, flt_dict):
+        self.column_filters[col_id] = flt_dict
+        self._render_rows()
 
     def _render_rows(self, preserve_selection_ids=None, highlight_zaknums=None):
         cols_def = self._cur_cols()
@@ -3798,29 +3825,9 @@ class ZPIzdelTab(ttk.Frame):
             self.tree.focus_set()
             self.lbl_status.configure(text=f"🔍 Фильтр «{col_title}» = {disp_lbl}: показано {len(self.rows_displayed)} стр. (мышь / Ctrl+A)", foreground="#1d4ed8")
 
-    def _on_right_click(self, event):
-        region = self.tree.identify_region(event.x, event.y)
-        cols_def = self._cur_cols()
-        if region == "heading":
-            col_ident = self.tree.identify_column(event.x)
-            if not col_ident or not col_ident.startswith("#"):
-                return "break"
-            col_idx = int(col_ident.lstrip("#")) - 1
-            if 0 <= col_idx < len(cols_def):
-                col_id, col_title = cols_def[col_idx][0], cols_def[col_idx][1]
-                if col_id in IZDEL_FILTERABLE_COLS:
-                    self._open_column_filter_popup(col_id, col_title, event.x_root, event.y_root)
-            return "break"
-
-        if ConstructionCanvas is None:
+    def _open_construction_drawing(self, row):
+        if ConstructionCanvas is None or not row:
             return
-        iid = self.tree.identify_row(event.y)
-        if not iid:
-            return
-        row = self.row_by_iid.get(iid)
-        if not row:
-            return
-
         zaknum = clean_str(row.get('ZAKNUM'))
         konid = int(row.get('KONID') or 0)
         konnum = int(row.get('KONNUM') or 0)
@@ -3849,6 +3856,65 @@ class ZPIzdelTab(ttk.Frame):
         else:
             cv.load_construction(zaknum, target_id)
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+    def _on_right_click(self, event):
+        region = self.tree.identify_region(event.x, event.y)
+        cols_def = self._cur_cols()
+        if region == "heading":
+            return "break"
+
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        row = self.row_by_iid.get(iid)
+        if not row:
+            return
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+
+        col_ident = self.tree.identify_column(event.x)
+        try:
+            col_idx = int(col_ident.lstrip("#")) - 1
+        except Exception:
+            col_idx = 0
+        if not (0 <= col_idx < len(cols_def)):
+            col_idx = 0
+
+        col_id, col_title, _w, fmt = cols_def[col_idx]
+        vals = self.tree.item(iid, "values") or ()
+        cell_disp = clean_str(vals[col_idx] if col_idx < len(vals) else "")
+        cell_d = parse_db_date(row.get(col_id)) if col_id in IZDEL_DATE_FILTER_COLS else None
+        if col_id in IZDEL_DATE_FILTER_COLS:
+            col_type = "date"
+            cell_disp = format_date_obj(cell_d) if cell_d else ""
+        elif fmt in ("int", "f2", "f3"):
+            col_type = "number"
+        else:
+            col_type = "text"
+
+        zaknum = clean_str(row.get('ZAKNUM'))
+        konnum = int(row.get('KONNUM') or 0)
+        lbl_it = clean_str(row.get('UNIT_LABEL') if self._cur_anchors_only() else row.get('ITEM_LABEL', ''))
+
+        show_access_cell_menu(
+            self, event.x_root, event.y_root,
+            col_id=col_id,
+            col_title=col_title,
+            col_type=col_type,
+            cell_display=cell_disp,
+            cell_date_obj=cell_d,
+            has_col_filter=(col_id in self.column_filters),
+            has_any_filter=bool(self.column_filters),
+            on_sort=self._sort_by_dir,
+            on_apply_filter=self._apply_access_filter,
+            on_clear_col_filter=self._clear_column_filter,
+            on_clear_all_filters=self._reset_filters,
+            on_open_list_filter=(self._open_column_filter_popup if col_id in IZDEL_FILTERABLE_COLS else None),
+            preview_label=f"🖼 Показать чертёж ({zaknum} К{konnum} {lbl_it})".strip(),
+            on_preview=(lambda r=row: self._open_construction_drawing(r)) if ConstructionCanvas is not None else None,
+            copy_order_value=zaknum,
+        )
         return "break"
 
     def _open_rates(self):
@@ -4304,7 +4370,7 @@ class ZPNowTab(ttk.Frame):
         hint.pack(side=tk.TOP, fill=tk.X)
         ttk.Label(
             hint,
-            text="ПКМ по заголовку — фильтр  |  2×клик по дате — фильтр дня  |  2×клик по Нест./Перед. — ручной ввод шт.  |  Мышь / Ctrl+A — выделить  |  ПКМ по строке — чертёж",
+            text="ПКМ по ячейке — меню Access (чертёж, фильтры, сортировка)  |  ЛКМ по шапке — сортировка  |  2×клик по дате — день  |  Ctrl+A — все",
             foreground="#475569",
             font=("Segoe UI", 8, "italic"),
         ).pack(side=tk.LEFT)
@@ -4563,55 +4629,22 @@ class ZPNowTab(ttk.Frame):
         return (0, [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r'(\d+)', s)])
 
     def _row_matches_filters(self, row, exclude_col=None) -> bool:
+        fmt_map = {c[0]: c[3] for c in ze.ZP_NOW_DISPLAY_COLUMNS}
         for col_id, flt in self.column_filters.items():
             if col_id == exclude_col:
                 continue
-            op = flt["op"]
-            target = flt["value"]
-
             if col_id in ZP_NOW_DATE_FILTER_COLS:
-                d_val = parse_db_date(row.get(col_id))
-                d_str = format_date_obj(d_val) if d_val else ""
-                if op == "in":
-                    if d_str not in target:
-                        return False
-                    continue
-                if op == "empty":
-                    if d_val is not None:
-                        return False
-                    continue
-                if op == "nonempty":
-                    if d_val is None:
-                        return False
-                    continue
-                if d_val is None:
-                    if op != "ne":
-                        return False
-                    continue
-                if op == "eq" and d_val != target:
+                if not eval_column_filter(row.get(col_id), flt, col_type="date"):
                     return False
-                if op == "ne" and d_val == target:
+            elif col_id in ze.ZP_NOW_OPT_SET:
+                val_key = f"QTY_{col_id}" if self.display_mode == "QTY" else col_id
+                if not eval_column_filter(row.get(val_key), flt, col_type="number"):
                     return False
-                if op == "lt" and not (d_val < target):
+            elif fmt_map.get(col_id) in ("int", "f2", "f3"):
+                if not eval_column_filter(row.get(col_id), flt, col_type="number"):
                     return False
-                if op == "gt" and not (d_val > target):
-                    return False
-                if op == "between" and not (target[0] <= d_val <= target[1]):
-                    return False
-                continue
-
-            raw_s = clean_str(row.get(col_id))
-            if op == "in":
-                if raw_s not in target:
-                    return False
-            elif op == "contains":
-                if target not in raw_s.lower():
-                    return False
-            elif op == "empty":
-                if raw_s != "":
-                    return False
-            elif op == "nonempty":
-                if raw_s == "":
+            else:
+                if not eval_column_filter(row.get(col_id), flt, col_type="text"):
                     return False
         return True
 
@@ -4897,6 +4930,16 @@ class ZPNowTab(ttk.Frame):
             self.sort_desc = False
         sel_ids = {r['id'] for r in self._selected_data_rows()}
         self._render_rows(preserve_selection_ids=sel_ids)
+
+    def _sort_by_dir(self, col_id, descending=False):
+        self.sort_col = col_id
+        self.sort_desc = bool(descending)
+        sel_ids = {r['id'] for r in self._selected_data_rows()}
+        self._render_rows(preserve_selection_ids=sel_ids)
+
+    def _apply_access_filter(self, col_id, flt_dict):
+        self.column_filters[col_id] = flt_dict
+        self._render_rows()
 
     def _render_rows(self, preserve_selection_ids=None, highlight_zaknums=None):
         fmt_by_col = {c[0]: c[3] for c in ze.ZP_NOW_DISPLAY_COLUMNS}
@@ -5352,28 +5395,9 @@ class ZPNowTab(ttk.Frame):
                 foreground="#15803d",
             )
 
-    def _on_right_click(self, event):
-        region = self.tree.identify_region(event.x, event.y)
-        if region == "heading":
-            col_ident = self.tree.identify_column(event.x)
-            if not col_ident or not col_ident.startswith("#"):
-                return "break"
-            col_idx = int(col_ident.lstrip("#")) - 1
-            if 0 <= col_idx < len(ze.ZP_NOW_DISPLAY_COLUMNS):
-                col_id, col_title = ze.ZP_NOW_DISPLAY_COLUMNS[col_idx][0], ze.ZP_NOW_DISPLAY_COLUMNS[col_idx][1]
-                if col_id in ZP_NOW_FILTERABLE_COLS:
-                    self._open_column_filter_popup(col_id, col_title, event.x_root, event.y_root)
-            return "break"
-
-        if ConstructionCanvas is None:
+    def _open_construction_drawing(self, row):
+        if ConstructionCanvas is None or not row:
             return
-        iid = self.tree.identify_row(event.y)
-        if not iid:
-            return
-        row = self.row_by_iid.get(iid)
-        if not row:
-            return
-
         zaknum = clean_str(row.get('ZAKNUM'))
         konid = int(row.get('KONID') or 0)
         konnum = int(row.get('KONNUM') or 0)
@@ -5401,6 +5425,93 @@ class ZPNowTab(ttk.Frame):
         else:
             cv.load_construction(zaknum, target_id)
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+    def _on_right_click(self, event):
+        region = self.tree.identify_region(event.x, event.y)
+        if region == "heading":
+            return "break"
+
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        row = self.row_by_iid.get(iid)
+        if not row:
+            return
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+
+        col_ident = self.tree.identify_column(event.x)
+        try:
+            col_idx = int(col_ident.lstrip("#")) - 1
+        except Exception:
+            col_idx = 0
+        if not (0 <= col_idx < len(ze.ZP_NOW_DISPLAY_COLUMNS)):
+            col_idx = 0
+
+        col_id, col_title, _w, fmt = ze.ZP_NOW_DISPLAY_COLUMNS[col_idx]
+        vals = self.tree.item(iid, "values") or ()
+        cell_disp = clean_str(vals[col_idx] if col_idx < len(vals) else "")
+        cell_d = parse_db_date(row.get(col_id)) if col_id in ZP_NOW_DATE_FILTER_COLS else None
+        if col_id in ZP_NOW_DATE_FILTER_COLS:
+            col_type = "date"
+            cell_disp = format_date_obj(cell_d) if cell_d else ""
+        elif fmt in ("int", "f2", "f3"):
+            col_type = "number"
+        else:
+            col_type = "text"
+
+        zaknum = clean_str(row.get('ZAKNUM'))
+        konnum = int(row.get('KONNUM') or 0)
+
+        extra = None
+        if col_id in ze.ZP_NOW_MANUAL_TO_ZP_COL and not self._read_only:
+            def _edit_manual(r=row, ck=col_id, ct=col_title):
+                cur_q = int(round(ze._to_float(r.get(f"QTY_{ck}"), 0.0)))
+                nv = simpledialog.askinteger(
+                    f"Ручная правка: {ct}",
+                    f"Заказ: {r['ZAKNUM']} | Констр.: К{r['KONNUM']}\nВведите количество (шт.) для «{ct}»:",
+                    initialvalue=cur_q, minvalue=0, maxvalue=999, parent=self,
+                )
+                if nv is None or nv == cur_q:
+                    return
+                try:
+                    ze.update_zp_manual_field(r['id'], ze.ZP_NOW_MANUAL_TO_ZP_COL[ck], nv)
+                except Exception as e:
+                    messagebox.showerror("Ошибка записи", str(e), parent=self)
+                    return
+                self.reload_table(preserve_selection_ids={r['id']}, auto_calc_new=False)
+                self.lbl_status.configure(text=f"✅ Обновлено «{ct}» = {nv} шт. для {r['ZAKNUM']} К{r['KONNUM']}", foreground="#15803d")
+            extra = [(f"✎ Изменить «{col_title}» вручную (шт.)...", _edit_manual)]
+
+        show_access_cell_menu(
+            self, event.x_root, event.y_root,
+            col_id=col_id,
+            col_title=col_title,
+            col_type=col_type,
+            cell_display=cell_disp,
+            cell_date_obj=cell_d,
+            has_col_filter=(col_id in self.column_filters),
+            has_any_filter=bool(self.column_filters),
+            on_sort=self._sort_by_dir,
+            on_apply_filter=self._apply_access_filter,
+            on_clear_col_filter=self._clear_column_filter,
+            on_clear_all_filters=self._reset_filters,
+            on_open_list_filter=(self._open_column_filter_popup if col_id in ZP_NOW_FILTERABLE_COLS else None),
+            preview_label=f"🖼 Показать чертёж ({zaknum} К{konnum})",
+            on_preview=(lambda r=row: self._open_construction_drawing(r)) if ConstructionCanvas is not None else None,
+            materials_label=(f"🧾 Показать материал конструкции ({zaknum} К{konnum})" if zaknum else None),
+            on_show_materials=(
+                lambda r=row: show_base3_materials_dialog(
+                    self,
+                    clean_str(r.get('ZAKNUM')),
+                    konnum=int(r.get('KONNUM') or 0),
+                    konid=int(r.get('KONID') or 0),
+                )
+            ) if zaknum else None,
+            extra_actions=extra,
+            copy_order_value=zaknum,
+        )
         return "break"
 
     def _open_rates(self):
