@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 12: nakl_raskroy.py (v6.8 / NAKL6.8-ERP — сортировка «По группам»: длина макс→мин, № констр., пары Л-П / В-Н)
+Модуль 12: nakl_raskroy.py (v7.1 / NAKL7.1-ERP — настраиваемая толщина линии выделения vec_highlight_line_w в макете)
 Движок термоэтикеток (100x35 мм, HPRT LPG4) с чистой векторной генерацией эскизов
 из MySQL (`CCALC`.`BASE7`, `BASE8`, `BASE3`, `BASE6`) и прямой GDI-печатью:
   - контуры рам, порогов, импостов, штульпов, створок и арок (GEOMETRY);
-  - подсветка текущей детали сплошной заливкой (с контрастной ручкой);
+  - подсветка текущей детали сплошной заливкой и настраиваемой толщиной линии (`vec_highlight_line_w`);
   - сплошные линии открывания (`vec_open_line_w`), ручки, оконные и дверные петли;
   - отображение заполнения из BASE6 (сэндвич СД24/СД32, СП 1К/2К + -S<цвет> + -I);
   - прямая GDI-печать на Windows с калибровкой сдвига X/Y (`print_offset_x`, `print_offset_y`).
@@ -67,7 +67,7 @@ except ImportError:
     MISSING_DEPS.append("pypdfium2")
 
 
-VERSION = 'NAKL6.8-ERP'
+VERSION = 'NAKL7.1-ERP'
 DEFAULT_PRINTER = 'HPRT LPG4'
 LAYOUT_FILE = Path(__file__).with_name('label_layout.json')
 
@@ -121,6 +121,7 @@ DEFAULT_LAYOUT = {
     "img_right_edge": 99.0, "img_max_h": 34.0, "img_max_w": 30.0, "img_v_center": True,
     "vec_line_w": 0.7,
     "vec_open_line_w": 0.55,
+    "vec_highlight_line_w": 2.1,
     "vec_show_dims": 1,
     "vec_highlight_part": 1,
     "vec_show_infill": 1,
@@ -140,6 +141,7 @@ DEFAULT_LAYOUT = {
 LAYOUT_LABELS = {
     "vec_line_w": "Эскиз: толщина линий контура (pt)",
     "vec_open_line_w": "Эскиз: толщина линий открывания (pt)",
+    "vec_highlight_line_w": "Эскиз: толщина линии выделения (pt)",
     "vec_highlight_part": "Эскиз: подсветка текущей детали (0/1)",
     "vec_show_infill": "Эскиз: показывать заполнение СП/СД (0/1)",
     "vec_show_dims": "Эскиз: показывать габариты (0/1)",
@@ -293,6 +295,528 @@ def _is_truthy_flag(val):
     if val in (True, 1, -1):
         return True
     return str(val or '').strip().lower() in ('1', '-1', 'true')
+
+
+
+def _norm_bc(val):
+    """Нормализует штрих-код для сопоставления (убирает .0 и ведущие нули)."""
+    s = clean_str(val)
+    if not s:
+        return ''
+    if s.endswith('.0'):
+        s = s[:-2]
+    return s.lstrip('0') or '0'
+
+
+def _to_int_safe(val):
+    s = clean_str(val)
+    if not s:
+        return None
+    if s.endswith('.0'):
+        s = s[:-2]
+    try:
+        return int(s)
+    except (ValueError, TypeError):
+        return None
+
+
+def _attach_code_detal_from_base7(parts):
+    """Дозагружает точный CODE_DETAL из CCALC.BASE7 (с учётом ведущего нуля в штрих-коде и NUMIZDELIE)."""
+    if not parts:
+        return
+    zaknums = sorted({
+        clean_str(p.get('ZAKNUM')) for p in parts
+        if clean_str(p.get('ZAKNUM')) and clean_str(p.get('ZAKNUM')) != 'DEMO-123'
+        and not clean_str(p.get('CODE_DETAL'))
+    })
+    if not zaknums:
+        return
+
+    conn_s = None
+    try:
+        conn_s = connect_db(SRC_DB)
+        by_bc, by_izd_el, by_el = {}, {}, {}
+        chunk_size = 200
+        with conn_s.cursor(dictionary=True) as cur_s:
+            for start in range(0, len(zaknums), chunk_size):
+                chunk = zaknums[start:start + chunk_size]
+                ph = ", ".join(["%s"] * len(chunk))
+                cur_s.execute(
+                    f"SELECT ZAKNUM, KONID, KONNUM, NUMIZDELIE, ELEMID, BARCODE, CODE_DETAL "
+                    f"FROM `{SRC_DB}`.`BASE7` "
+                    f"WHERE ZAKNUM IN ({ph}) AND CODE_DETAL IS NOT NULL AND TRIM(CODE_DETAL) <> ''",
+                    tuple(chunk),
+                )
+                for r in cur_s.fetchall():
+                    zk = clean_str(r.get('ZAKNUM'))
+                    cd = re.sub(r'\s+', ' ', clean_str(r.get('CODE_DETAL')))
+                    if not zk or not cd:
+                        continue
+                    bc = _norm_bc(r.get('BARCODE'))
+                    if bc:
+                        by_bc[(zk, bc)] = cd
+                    izd = _to_int_safe(r.get('NUMIZDELIE')) or 1
+                    el = _to_int_safe(r.get('ELEMID'))
+                    if el is not None:
+                        for kv_raw in (r.get('KONID'), r.get('KONNUM')):
+                            kv = _to_int_safe(kv_raw)
+                            if kv is not None:
+                                by_izd_el[(zk, kv, izd, el)] = cd
+                                by_el.setdefault((zk, kv, el), cd)
+
+        for p in parts:
+            if clean_str(p.get('CODE_DETAL')):
+                continue
+            zk = clean_str(p.get('ZAKNUM'))
+            cd = by_bc.get((zk, _norm_bc(p.get('DETAL')))) if clean_str(p.get('DETAL')) else None
+            if not cd:
+                kv = _to_int_safe(p.get('KONID'))
+                if kv is None:
+                    kv = _to_int_safe(p.get('KONNUM'))
+                el = _to_int_safe(p.get('ELEMID'))
+                if kv is not None and el is not None:
+                    izd = _to_int_safe(p.get('NUMIZDELIE')) or 1
+                    cd = by_izd_el.get((zk, kv, izd, el)) or by_el.get((zk, kv, el))
+            if cd:
+                p['CODE_DETAL'] = cd
+    except Exception:
+        pass
+    finally:
+        if conn_s:
+            try:
+                conn_s.close()
+            except Exception:
+                pass
+
+
+def _format_role_label(rec):
+    """Формирует метку конструкции/детали (из CODE_DETAL без дублирования направления; резервно KONNUM/KONID.OBJID)."""
+    gri = str(rec.get('GRI') or '').strip().lower()
+    letter = str((rec.get('ORIENT2') if gri == '3' else rec.get('ORIENT')) or '').strip()
+    cd = re.sub(r'\s+', ' ', clean_str(rec.get('CODE_DETAL')))
+    if cd:
+        tokens = cd.split(' ')
+        last_tok = tokens[-1].upper() if len(tokens) > 1 else ''
+        if letter and last_tok not in ('Л', 'П', 'В', 'Н', 'L', 'R', 'T', 'B', 'H', 'V'):
+            role = f"{cd} {letter}"
+        else:
+            role = cd
+    else:
+        k_val = rec.get('KONNUM') if rec.get('KONNUM') not in (None, '', 0, '0') else rec.get('KONID')
+        role = f"K{k_val or ''}.{rec.get('OBJID') or ''}" + (f" {letter}" if letter else "")
+    if _is_truthy_flag(rec.get('RUCHKA')) and 'рчк' not in role.lower():
+        role += 'Рчк'
+    return role
+
+
+def _norm_cd_base(val):
+    """Нормализует базовый код детали/створки (первый токен, верхний регистр, кир. К -> лат. K)."""
+    s = re.sub(r'\s+', ' ', clean_str(val))
+    if not s:
+        return ''
+    tok = s.split(' ')[0].upper()
+    return tok.replace('К', 'K')
+
+
+def _b8_row_rank(row):
+    """Приоритет записи BASE8: выше — та, где заполнены TYPENAME и NAPRNAME (и меньший NAMEID)."""
+    t = clean_str(row.get('TYPENAME'))
+    n = clean_str(row.get('NAPRNAME'))
+    nm = clean_str(row.get('NAME'))
+    score = (2 if t else 0) + (1 if n else 0)
+    has_name = 1 if nm else 0
+    nid = _to_int_safe(row.get('NAMEID'))
+    if nid is None:
+        nid = _to_int_safe(row.get('id'))
+    neg_nid = -(nid if nid is not None else 10**9)
+    return (score, has_name, neg_nid)
+
+
+def _merge_b8_best(existing, candidate):
+    """Выбирает более полную запись BASE8, сохраняя NAME если у лучшей он пустой."""
+    if existing is None:
+        return dict(candidate)
+    if _b8_row_rank(candidate) > _b8_row_rank(existing):
+        merged = dict(candidate)
+        if not clean_str(merged.get('NAME')) and clean_str(existing.get('NAME')):
+            merged['NAME'] = existing.get('NAME')
+        return merged
+    merged = dict(existing)
+    if not clean_str(merged.get('NAME')) and clean_str(candidate.get('NAME')):
+        merged['NAME'] = candidate.get('NAME')
+    return merged
+
+
+def _infer_opening_from_sash_bars(sash_bars):
+    """Резервное определение типа/направления открывания по OPENTYPE и положению ручки створки."""
+    handle_orient = ''
+    fallback_open_type = None
+    for b in sash_bars or ():
+        if _is_truthy_flag(b.get('RUCHKA')):
+            o = clean_str(b.get('ORIENT')).upper()
+            if o:
+                handle_orient = o
+        ot_raw = b.get('OPENTYPE')
+        if ot_raw not in (None, '', '\\N'):
+            ot_i = _to_int_safe(ot_raw)
+            if ot_i is not None:
+                fallback_open_type = ot_i
+    tname, napr = '', ''
+    if fallback_open_type == 4:
+        tname = 'О'
+    elif fallback_open_type in (1, 2, 3) or handle_orient:
+        tname = 'П'
+    if fallback_open_type == 2 or handle_orient == 'Л':
+        napr = 'Пр'
+    elif fallback_open_type == 1 or handle_orient == 'П':
+        napr = 'Лв'
+    return tname, napr
+
+
+def _format_opening_pair(tname, napr):
+    t = clean_str(tname)
+    n = clean_str(napr)
+    if t and n:
+        return f"{t} – {n}"
+    return t or n
+
+
+def _attach_hardware_from_base8(parts):
+    """
+    Привязывает фурнитуру и вид/направление открывания (FRN_NAME, FRN_TYPENAME, FRN_NAPRNAME)
+    из CCALC.BASE8 строго к КАЖДОЙ створке конструкции (через связку створок BASE7):
+      • для деталей створки (PROFILTYPE = 2) — только фурнитура ИМЕННО этой створки;
+      • для рамы / импоста / штульпа / порога — сводка по всем створкам слева направо
+        (например: «ПО – Лв / ПО – Пр»), а при одной створке или одинаковом открывании — одна запись;
+      • для глухих конструкций без створок — поля остаются пустыми.
+    Возвращает множество ключей (ZAKNUM, KON_INT), по которым BASE8/BASE7 были успешно обработаны.
+    """
+    resolved_keys = set()
+    if not parts:
+        return resolved_keys
+
+    zaknums = sorted({
+        clean_str(p.get('ZAKNUM')) for p in parts
+        if clean_str(p.get('ZAKNUM')) and clean_str(p.get('ZAKNUM')) != 'DEMO-123'
+    })
+    if not zaknums:
+        return resolved_keys
+
+    conn_s = None
+    try:
+        conn_s = connect_db(SRC_DB)
+        with conn_s.cursor(dictionary=True) as cur_s:
+            cur_s.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`BASE8`")
+            b8_cols = {c['Field'].upper(): c['Field'] for c in cur_s.fetchall()}
+            if not b8_cols:
+                return resolved_keys
+
+            b8_sel = [
+                f"`{b8_cols['ZAKNUM']}` AS ZAKNUM" if 'ZAKNUM' in b8_cols else "'' AS ZAKNUM",
+                f"`{b8_cols['KONID']}` AS KONID" if 'KONID' in b8_cols else "NULL AS KONID",
+                f"`{b8_cols['KONNUM']}` AS KONNUM" if 'KONNUM' in b8_cols else "NULL AS KONNUM",
+                f"`{b8_cols['CODE_DETAL']}` AS CODE_DETAL" if 'CODE_DETAL' in b8_cols else "'' AS CODE_DETAL",
+                f"`{b8_cols['NAME']}` AS NAME" if 'NAME' in b8_cols else "'' AS NAME",
+                f"`{b8_cols['TYPENAME']}` AS TYPENAME" if 'TYPENAME' in b8_cols else "'' AS TYPENAME",
+                f"`{b8_cols['NAPRNAME']}` AS NAPRNAME" if 'NAPRNAME' in b8_cols else "'' AS NAPRNAME",
+                f"`{b8_cols['NAMEID']}` AS NAMEID" if 'NAMEID' in b8_cols else "NULL AS NAMEID",
+            ]
+            for opt_c in ('NUMIZDELIE', 'RAMAID', 'OBJID'):
+                if opt_c in b8_cols:
+                    b8_sel.append(f"`{b8_cols[opt_c]}` AS {opt_c}")
+            order_b8 = f" ORDER BY `{b8_cols['NAMEID']}` ASC" if 'NAMEID' in b8_cols else ""
+
+            b8_by_kon_izd_cd = {}  # (zk, k_val, izd, cd_base) -> best row
+            b8_by_kon_cd = {}      # (zk, k_val, cd_base) -> best row
+            b8_by_kon_obj = {}     # (zk, k_val, rama_id, obj_id) -> best row
+            b8_all_by_kon = {}     # (zk, k_val) -> list of rows
+
+            sashes = {}            # (zk, k_val, izd, rama_id, obj_id) -> {'bars': [...], 'min_x': float, 'cds': set}
+            b7_bc_to_sash = {}     # (zk, bc_norm) -> skey
+            b7_el_to_sash = {}     # (zk, k_val, izd, elem_id) -> skey
+            b7_cd_to_sash = {}     # (zk, k_val, cd_base) -> skey
+            b7_has_kon = set()     # (zk, k_val)
+
+            chunk_size = 200
+            for start in range(0, len(zaknums), chunk_size):
+                chunk = zaknums[start:start + chunk_size]
+                ph = ", ".join(["%s"] * len(chunk))
+
+                # 1. Загружаем BASE8
+                cur_s.execute(
+                    f"SELECT {', '.join(b8_sel)} FROM `{SRC_DB}`.`BASE8` "
+                    f"WHERE ZAKNUM IN ({ph}){order_b8}",
+                    tuple(chunk),
+                )
+                for r8 in cur_s.fetchall():
+                    zk = clean_str(r8.get('ZAKNUM'))
+                    if not zk:
+                        continue
+                    cd_base = _norm_cd_base(r8.get('CODE_DETAL'))
+                    izd_8 = _to_int_safe(r8.get('NUMIZDELIE'))
+                    rama_8 = _to_int_safe(r8.get('RAMAID'))
+                    obj_8 = _to_int_safe(r8.get('OBJID'))
+                    k_vals = sorted({
+                        kv for kv in (_to_int_safe(r8.get('KONID')), _to_int_safe(r8.get('KONNUM')))
+                        if kv is not None
+                    })
+                    if not k_vals:
+                        continue
+                    for kv in k_vals:
+                        b8_all_by_kon.setdefault((zk, kv), []).append(r8)
+                        if cd_base:
+                            b8_by_kon_cd[(zk, kv, cd_base)] = _merge_b8_best(
+                                b8_by_kon_cd.get((zk, kv, cd_base)), r8
+                            )
+                            if izd_8 is not None:
+                                b8_by_kon_izd_cd[(zk, kv, izd_8, cd_base)] = _merge_b8_best(
+                                    b8_by_kon_izd_cd.get((zk, kv, izd_8, cd_base)), r8
+                                )
+                        if obj_8 is not None:
+                            rk_o = (zk, kv, rama_8 if rama_8 is not None else 0, obj_8)
+                            b8_by_kon_obj[rk_o] = _merge_b8_best(b8_by_kon_obj.get(rk_o), r8)
+
+                # 2. Загружаем все створки (PROFILTYPE=2) из BASE7 для точной группировки деталей одной створки
+                cur_s.execute(
+                    f"SELECT ZAKNUM, KONID, KONNUM, NUMIZDELIE, RAMAID, OBJID, ELEMID, "
+                    f"BARCODE, CODE_DETAL, ORIENT, RUCHKA, OPENTYPE, GEOMETRY, GEOMETRYB "
+                    f"FROM `{SRC_DB}`.`BASE7` "
+                    f"WHERE ZAKNUM IN ({ph}) AND PROFILTYPE = 2 "
+                    f"AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%уплотн%'",
+                    tuple(chunk),
+                )
+                for b7 in cur_s.fetchall():
+                    zk = clean_str(b7.get('ZAKNUM'))
+                    if not zk:
+                        continue
+                    k_primary = _to_int_safe(b7.get('KONID'))
+                    if k_primary is None:
+                        k_primary = _to_int_safe(b7.get('KONNUM'))
+                    if k_primary is None:
+                        continue
+                    k_aliases = sorted({
+                        kv for kv in (_to_int_safe(b7.get('KONID')), _to_int_safe(b7.get('KONNUM')))
+                        if kv is not None
+                    })
+                    izd = _to_int_safe(b7.get('NUMIZDELIE')) or 1
+                    rama_id = _to_int_safe(b7.get('RAMAID')) or 0
+                    obj_id = _to_int_safe(b7.get('OBJID')) or 0
+                    el = _to_int_safe(b7.get('ELEMID'))
+                    bc_norm = _norm_bc(b7.get('BARCODE'))
+                    cd_base = _norm_cd_base(b7.get('CODE_DETAL'))
+
+                    skey = (zk, k_primary, izd, rama_id, obj_id)
+                    slot = sashes.setdefault(skey, {
+                        'bars': [], 'cds': set(), 'min_x': None, 'k_aliases': k_aliases,
+                        'zk': zk, 'k_primary': k_primary, 'izd': izd, 'rama_id': rama_id, 'obj_id': obj_id,
+                    })
+                    slot['bars'].append(b7)
+                    if cd_base:
+                        slot['cds'].add(cd_base)
+                        for kv in k_aliases:
+                            b7_cd_to_sash.setdefault((zk, kv, cd_base), skey)
+                    if bc_norm:
+                        b7_bc_to_sash[(zk, bc_norm)] = skey
+                    if el is not None:
+                        for kv in k_aliases:
+                            b7_el_to_sash[(zk, kv, izd, el)] = skey
+                    for kv in k_aliases:
+                        b7_has_kon.add((zk, kv))
+
+                    pts = parse_geometry_points(b7.get('GEOMETRY')) or parse_geometry_points(b7.get('GEOMETRYB'))
+                    if pts:
+                        mx = min(pt[0] for pt in pts)
+                        if slot['min_x'] is None or mx < slot['min_x']:
+                            slot['min_x'] = mx
+
+        # 3. Определяем точную запись (NAME, TYPENAME, NAPRNAME) для КАЖДОЙ створки
+        sash_frn = {}
+        sashes_by_kon_izd = {}
+        sashes_by_kon_ro = {}
+
+        for skey, slot in sashes.items():
+            zk, izd, rama_id, obj_id = slot['zk'], slot['izd'], slot['rama_id'], slot['obj_id']
+            best_r8 = None
+            for kv in slot['k_aliases']:
+                for cd_b in sorted(slot['cds']):
+                    cand = b8_by_kon_izd_cd.get((zk, kv, izd, cd_b))
+                    if cand is not None:
+                        best_r8 = _merge_b8_best(best_r8, cand)
+            if best_r8 is None:
+                for kv in slot['k_aliases']:
+                    for cd_b in sorted(slot['cds']):
+                        cand = b8_by_kon_cd.get((zk, kv, cd_b))
+                        if cand is not None:
+                            best_r8 = _merge_b8_best(best_r8, cand)
+            if best_r8 is None:
+                for kv in slot['k_aliases']:
+                    cand = b8_by_kon_obj.get((zk, kv, rama_id, obj_id))
+                    if cand is not None:
+                        best_r8 = _merge_b8_best(best_r8, cand)
+
+            frn_name = clean_str(best_r8.get('NAME')) if best_r8 else ''
+            tname = clean_str(best_r8.get('TYPENAME')) if best_r8 else ''
+            napr = clean_str(best_r8.get('NAPRNAME')) if best_r8 else ''
+
+            if (not tname) or (tname.upper() in ('П', 'ПО') and not napr):
+                inf_t, inf_n = _infer_opening_from_sash_bars(slot['bars'])
+                if not tname and inf_t:
+                    tname = inf_t
+                if not napr and inf_n and tname.upper() in ('П', 'ПО'):
+                    napr = inf_n
+
+            if frn_name or tname or napr:
+                sash_frn[skey] = (frn_name, tname, napr)
+
+            for kv in slot['k_aliases']:
+                sashes_by_kon_izd.setdefault((zk, kv, izd), []).append(skey)
+                sashes_by_kon_ro.setdefault((zk, kv, rama_id, obj_id), []).append((izd, skey))
+
+        # 3b. Если для копии NUMIZDELIE > 1 не нашлась запись BASE8 по её CODE_DETAL — берём от min(NUMIZDELIE)
+        for skey, slot in sashes.items():
+            if skey in sash_frn:
+                continue
+            zk, rama_id, obj_id = slot['zk'], slot['rama_id'], slot['obj_id']
+            for kv in slot['k_aliases']:
+                peers = sorted(sashes_by_kon_ro.get((zk, kv, rama_id, obj_id), []), key=lambda x: x[0])
+                for _p_izd, p_skey in peers:
+                    if p_skey in sash_frn:
+                        sash_frn[skey] = sash_frn[p_skey]
+                        break
+                if skey in sash_frn:
+                    break
+
+        # 3c. Если в конструкции ровно 1 створка и запись BASE8 без CODE_DETAL — используем её
+        for (zk, kv, _izd), sk_list in sashes_by_kon_izd.items():
+            if len(sk_list) == 1 and sk_list[0] not in sash_frn:
+                best_single = None
+                for r8 in b8_all_by_kon.get((zk, kv), []):
+                    best_single = _merge_b8_best(best_single, r8)
+                if best_single is not None:
+                    nm = clean_str(best_single.get('NAME'))
+                    tn = clean_str(best_single.get('TYPENAME'))
+                    np_ = clean_str(best_single.get('NAPRNAME'))
+                    if nm or tn or np_:
+                        sash_frn[sk_list[0]] = (nm, tn, np_)
+
+        def _summarize_sashes(sk_list):
+            if not sk_list:
+                return None
+            ordered = sorted(
+                sk_list,
+                key=lambda sk: (
+                    sashes[sk]['min_x'] if sashes[sk]['min_x'] is not None else 1e9,
+                    sashes[sk]['rama_id'],
+                    sashes[sk]['obj_id'],
+                ),
+            )
+            entries = [sash_frn[sk] for sk in ordered if sk in sash_frn]
+            if not entries:
+                return None
+            if len(entries) == 1:
+                return entries[0]
+            uniq_entries = list(dict.fromkeys(entries))
+            if len(uniq_entries) == 1:
+                return uniq_entries[0]
+            uniq_names = list(dict.fromkeys(nm for nm, _t, _n in entries if nm))
+            sum_name = " / ".join(uniq_names)
+            open_parts = []
+            for _nm, t_val, n_val in entries:
+                lbl = _format_opening_pair(t_val, n_val)
+                if lbl:
+                    open_parts.append(lbl)
+            if not open_parts:
+                return (sum_name, '', '')
+            return (sum_name, " / ".join(open_parts), '')
+
+        # 4. Назначаем фурнитуру каждой детали в parts
+        for p in parts:
+            zk = clean_str(p.get('ZAKNUM'))
+            if not zk or zk == 'DEMO-123':
+                continue
+            kv = _to_int_safe(p.get('KONID'))
+            if kv is None:
+                kv = _to_int_safe(p.get('KONNUM'))
+            if kv is None:
+                continue
+
+            if ((zk, kv) not in b8_all_by_kon) and ((zk, kv) not in b7_has_kon):
+                continue
+
+            izd = _to_int_safe(p.get('NUMIZDELIE')) or 1
+            rama_id = _to_int_safe(p.get('RAMAID')) or 0
+            obj_id = _to_int_safe(p.get('OBJID')) or 0
+            el = _to_int_safe(p.get('ELEMID'))
+            bc_norm = _norm_bc(p.get('DETAL'))
+            cd_base = _norm_cd_base(p.get('CODE_DETAL'))
+            ptype = _to_int_safe(p.get('PROFILTYPE')) or 0
+            gri = clean_str(p.get('GRI')).lower()
+            is_sash_part = (ptype == 2) or (gri == 's')
+
+            chosen = None
+            if is_sash_part:
+                skey = None
+                if bc_norm:
+                    skey = b7_bc_to_sash.get((zk, bc_norm))
+                if skey is None and el is not None:
+                    skey = b7_el_to_sash.get((zk, kv, izd, el))
+                if skey is None and (zk, kv, izd, rama_id, obj_id) in sashes:
+                    skey = (zk, kv, izd, rama_id, obj_id)
+                if skey is None and cd_base:
+                    skey = b7_cd_to_sash.get((zk, kv, cd_base))
+                if skey is None:
+                    peers = sorted(sashes_by_kon_ro.get((zk, kv, rama_id, obj_id), []), key=lambda x: x[0])
+                    if peers:
+                        skey = peers[0][1]
+
+                if skey is not None and skey in sash_frn:
+                    chosen = sash_frn[skey]
+                elif skey is None:
+                    direct_r8 = (
+                        b8_by_kon_izd_cd.get((zk, kv, izd, cd_base))
+                        or b8_by_kon_cd.get((zk, kv, cd_base))
+                        or b8_by_kon_obj.get((zk, kv, rama_id, obj_id))
+                    ) if (cd_base or obj_id) else None
+                    if direct_r8 is not None:
+                        chosen = (
+                            clean_str(direct_r8.get('NAME')),
+                            clean_str(direct_r8.get('TYPENAME')),
+                            clean_str(direct_r8.get('NAPRNAME')),
+                        )
+                    else:
+                        inf_t, inf_n = _infer_opening_from_sash_bars([p])
+                        if inf_t or inf_n:
+                            chosen = ('', inf_t, inf_n)
+            else:
+                sk_list = sashes_by_kon_izd.get((zk, kv, izd), [])
+                if not sk_list:
+                    same_kon = [
+                        (i_v, sl) for (z_k, k_v, i_v), sl in sashes_by_kon_izd.items()
+                        if z_k == zk and k_v == kv and sl
+                    ]
+                    if same_kon:
+                        same_kon.sort(key=lambda x: x[0])
+                        sk_list = same_kon[0][1]
+                if sk_list:
+                    chosen = _summarize_sashes(sk_list)
+
+            if chosen is not None:
+                p['FRN_NAME'], p['FRN_TYPENAME'], p['FRN_NAPRNAME'] = chosen
+                resolved_keys.add((zk, kv))
+            elif (zk, kv) in b7_has_kon and (zk, kv) not in b8_all_by_kon:
+                resolved_keys.add((zk, kv))
+            elif is_sash_part and (zk, kv) in b8_all_by_kon:
+                p['FRN_NAME'], p['FRN_TYPENAME'], p['FRN_NAPRNAME'] = '', '', ''
+                resolved_keys.add((zk, kv))
+    except Exception as e:
+        print(f"⚠ Ошибка чтения фурнитуры BASE8: {e}")
+    finally:
+        if conn_s:
+            try:
+                conn_s.close()
+            except Exception:
+                pass
+    return resolved_keys
 
 
 def _is_door_sash(sash_bars, open_info=None):
@@ -473,9 +997,9 @@ def _find_highlighted_part_ids(parsed, current_rec):
     if not current_rec or not parsed:
         return set()
 
-    rec_bc = clean_str(current_rec.get('DETAL'))
+    rec_bc = _norm_bc(current_rec.get('DETAL'))
     if rec_bc:
-        bc_hits = [id(p) for p, _, _ in parsed if clean_str(p.get('BARCODE')) == rec_bc]
+        bc_hits = [id(p) for p, _, _ in parsed if _norm_bc(p.get('BARCODE')) == rec_bc]
         if bc_hits:
             return set(bc_hits)
 
@@ -665,21 +1189,33 @@ def fetch_geometries_for_parts(parts):
 
             openings_by_key = {}
             try:
+                cur.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`BASE8`")
+                b8_cols = {c['Field'].upper(): c['Field'] for c in cur.fetchall()}
+                sel_nid = f", `{b8_cols['NAMEID']}` AS NAMEID" if 'NAMEID' in b8_cols else ", NULL AS NAMEID"
+                ord_nid = f" ORDER BY `{b8_cols['NAMEID']}` ASC" if 'NAMEID' in b8_cols else ""
                 cur.execute(
-                    f"SELECT ZAKNUM, KONID, KONNUM, CODE_DETAL, TYPENAME, NAPRNAME, NAME "
-                    f"FROM `{SRC_DB}`.`BASE8` WHERE ZAKNUM IN ({ph})",
+                    f"SELECT ZAKNUM, KONID, KONNUM, CODE_DETAL, TYPENAME, NAPRNAME, NAME{sel_nid} "
+                    f"FROM `{SRC_DB}`.`BASE8` WHERE ZAKNUM IN ({ph}){ord_nid}",
                     tuple(zaknums),
                 )
+                best_b8_raw = {}
                 for b8 in cur.fetchall():
                     zk = clean_str(b8.get('ZAKNUM'))
-                    kid = b8.get('KONID') if b8.get('KONID') is not None else b8.get('KONNUM')
-                    cd = clean_str(b8.get('CODE_DETAL'))
-                    if zk and kid is not None and cd:
-                        openings_by_key.setdefault((zk, kid), {})[cd] = {
-                            'type': clean_str(b8.get('TYPENAME')).upper(),
-                            'napr': clean_str(b8.get('NAPRNAME')),
-                            'name': clean_str(b8.get('NAME')),
-                        }
+                    cd_b = _norm_cd_base(b8.get('CODE_DETAL'))
+                    if not zk or not cd_b:
+                        continue
+                    for kv_raw in (b8.get('KONID'), b8.get('KONNUM')):
+                        kv = _to_int_safe(kv_raw)
+                        if kv is None:
+                            continue
+                        rk = (zk, kv, cd_b)
+                        best_b8_raw[rk] = _merge_b8_best(best_b8_raw.get(rk), b8)
+                for (zk, kv, cd_b), b8 in best_b8_raw.items():
+                    openings_by_key.setdefault((zk, kv), {})[cd_b] = {
+                        'type': clean_str(b8.get('TYPENAME')).upper(),
+                        'napr': clean_str(b8.get('NAPRNAME')),
+                        'name': clean_str(b8.get('NAME')),
+                    }
             except Exception:
                 pass
 
@@ -928,12 +1464,21 @@ def draw_vector_sketch(c, geom_data, L, current_rec=None, box_rect=None):
     show_dims = bool(int(L.get('vec_show_dims', 1)))
     line_w = max(0.25, float(L.get('vec_line_w', 0.7)))
     open_lw = max(0.25, float(L.get('vec_open_line_w', 0.55)))
+    raw_hlw = L.get('vec_highlight_line_w')
+    if raw_hlw in (None, ''):
+        highlight_lw = line_w * 3.0
+    else:
+        try:
+            highlight_lw = max(0.25, float(raw_hlw))
+        except (ValueError, TypeError):
+            highlight_lw = line_w * 3.0
+    hl_pad = max(1.0 * mm, highlight_lw * 0.55)
 
     if box_rect is not None:
         bx, by, bw, bh = box_rect
         pad_l = (3.2 * mm) if show_dims else (0.8 * mm)
         pad_b = (3.2 * mm) if show_dims else (0.8 * mm)
-        pad_r, pad_t = 0.8 * mm, 0.8 * mm
+        pad_r, pad_t = hl_pad, hl_pad
         scale = min(max(bw - pad_l - pad_r, 6.0 * mm) / w_mm, max(bh - pad_b - pad_t, 6.0 * mm) / h_mm)
         draw_w, draw_h = w_mm * scale, h_mm * scale
         x0 = bx + pad_l + (bw - pad_l - pad_r - draw_w) / 2.0
@@ -945,7 +1490,7 @@ def draw_vector_sketch(c, geom_data, L, current_rec=None, box_rect=None):
         box_w = float(L.get('img_max_w', 30.0)) * mm
         pad_l = (2.8 * mm) if show_dims else (0.5 * mm)
         pad_b = (3.2 * mm) if show_dims else (0.8 * mm)
-        pad_r, pad_t = 0.6 * mm, 0.8 * mm
+        pad_r, pad_t = hl_pad, hl_pad
         scale = min(max(box_w - pad_l - pad_r, 6.0 * mm) / w_mm, max(box_h - pad_b - pad_t, 6.0 * mm) / h_mm)
         draw_w, draw_h = w_mm * scale, h_mm * scale
         x0 = img_right - pad_r - draw_w
@@ -966,39 +1511,51 @@ def draw_vector_sketch(c, geom_data, L, current_rec=None, box_rect=None):
                 p_bl, p_tr = to_pt(box_mm[0], box_mm[1]), to_pt(box_mm[2], box_mm[3])
                 _pdf_draw_sandwich_hatch(c, p_bl[0], p_bl[1], p_tr[0], p_tr[1])
 
-        # 1. Профили: рама/порог (1) -> импост/штульп (3) -> створка (2)
-        for target_ptype in (1, 3, 2):
-            for p, poly, _base in parsed:
-                if int(p.get('PROFILTYPE') or 0) != target_ptype:
-                    continue
-                is_current = id(p) in highlighted_ids
-                is_porog = (target_ptype == 1 and 'порог' in clean_str(p.get('MATNAME')).lower())
+        # 1. Профили (2 прохода): сначала обычные (1->3->2), затем выделенные ПОВЕРХ с заливкой и толщиной vec_highlight_line_w
+        for draw_highlighted in (False, True):
+            for target_ptype in (1, 3, 2):
+                for p, poly, _base in parsed:
+                    if int(p.get('PROFILTYPE') or 0) != target_ptype:
+                        continue
+                    is_current = id(p) in highlighted_ids
+                    if is_current != draw_highlighted:
+                        continue
+                    is_porog = (target_ptype == 1 and 'порог' in clean_str(p.get('MATNAME')).lower())
 
-                c.setStrokeColor(black)
-                c.setFillColor(black if is_current else white)
-                c.setLineWidth(line_w * (1.35 if (is_current or is_porog) else 1.0))
+                    c.setStrokeColor(black)
+                    c.setFillColor(black if is_current else white)
+                    c.setLineJoin(1)
+                    c.setLineCap(1 if is_current else 0)
+                    lw_eff = highlight_lw if is_current else (line_w * (1.35 if is_porog else 1.0))
+                    c.setLineWidth(lw_eff)
 
-                pts_pt = [to_pt(x, y) for x, y in poly]
-                if len(pts_pt) >= 3:
-                    _pdf_draw_polygon(c, pts_pt, stroke=1, fill=1)
-                elif len(pts_pt) == 2:
-                    c.setLineWidth(line_w * (2.2 if is_current else 1.0))
-                    c.line(pts_pt[0][0], pts_pt[0][1], pts_pt[1][0], pts_pt[1][1])
+                    pts_pt = [to_pt(x, y) for x, y in poly]
+                    if len(pts_pt) >= 3:
+                        _pdf_draw_polygon(c, pts_pt, stroke=1, fill=1)
+                    elif len(pts_pt) == 2:
+                        c.line(pts_pt[0][0], pts_pt[0][1], pts_pt[1][0], pts_pt[1][1])
+        c.setLineCap(0)
 
         # 2. Створки: линии открывания, ручки, петли
         sashes = {}
         for p, poly, base in parsed:
             if int(p.get('PROFILTYPE') or 0) == 2:
-                sashes.setdefault((p.get('RAMAID'), p.get('OBJID')), []).append((p, poly, base))
+                sk = (_to_int_safe(p.get('RAMAID')) or 0, _to_int_safe(p.get('OBJID')) or 0)
+                sashes.setdefault(sk, []).append((p, poly, base))
 
         sash_entries, door_sash_count = [], 0
         for _skey, sash_bars in sashes.items():
             open_info = handle_bar = fallback_open_type = None
+            best_oi_score = -1
             for p, poly, base in sash_bars:
-                cd_full = clean_str(p.get('CODE_DETAL'))
-                cd_base = cd_full.split()[0] if cd_full else ''
-                if cd_base in openings:
-                    open_info = openings[cd_base]
+                cd_base = _norm_cd_base(p.get('CODE_DETAL'))
+                if cd_base:
+                    cand_oi = openings.get(cd_base)
+                    if cand_oi is not None:
+                        sc = (2 if cand_oi.get('type') else 0) + (1 if cand_oi.get('napr') else 0)
+                        if sc > best_oi_score:
+                            open_info = cand_oi
+                            best_oi_score = sc
                 if _is_truthy_flag(p.get('RUCHKA')):
                     handle_bar = (p, poly, base)
                 if p.get('OPENTYPE') not in (None, '', '\\N'):
@@ -1026,17 +1583,15 @@ def draw_vector_sketch(c, geom_data, L, current_rec=None, box_rect=None):
             ix0, ix1 = (ux[1], ux[-2]) if len(ux) >= 4 else (sx_min + 55, sx_max - 55)
             iy0, iy1 = (uy[1], uy[-2]) if len(uy) >= 4 else (sy_min + 55, sy_max - 55)
 
-            tname = (open_info or {}).get('type', '')
-            napr = (open_info or {}).get('napr', '')
+            tname = clean_str((open_info or {}).get('type', '')).upper()
+            napr = clean_str((open_info or {}).get('napr', ''))
             if not tname and (fallback_open_type or handle_bar):
-                if fallback_open_type == 4:
-                    tname = 'О'
-                else:
-                    tname = 'П'
-                    if fallback_open_type == 2 or (handle_bar and clean_str(handle_bar[0].get('ORIENT')) == 'Л'):
-                        napr = 'Пр'
-                    elif fallback_open_type == 1 or (handle_bar and clean_str(handle_bar[0].get('ORIENT')) == 'П'):
-                        napr = 'Лв'
+                tname = 'О' if fallback_open_type == 4 else 'П'
+            if tname in ('П', 'ПО') and not napr:
+                if fallback_open_type == 2 or (handle_bar and clean_str(handle_bar[0].get('ORIENT')).upper() == 'Л'):
+                    napr = 'Пр'
+                elif fallback_open_type == 1 or (handle_bar and clean_str(handle_bar[0].get('ORIENT')).upper() == 'П'):
+                    napr = 'Лв'
 
             c.setDash()
             c.setStrokeColor(black)
@@ -1155,14 +1710,34 @@ def _enrich_parts_from_workshop(cur_ws, parts):
     except Exception:
         pass
 
+    # Сначала подтягиваем точный CODE_DETAL из CCALC.BASE7
+    _attach_code_detal_from_base7(parts)
+
     for p in parts:
         key = (clean_str(p.get('ZAKNUM')), p.get('KONID'))
-        f, t = frn_map.get(key, {}), tbl_map.get(key, {})
-        p['FRN_NAME'] = f.get('NAME')
-        p['FRN_TYPENAME'] = f.get('TYPENAME')
-        p['FRN_NAPRNAME'] = f.get('NAPRNAME')
+        t = tbl_map.get(key, {})
         p['SEAL_COLOR'] = t.get('SEAL')
         p['STAP_NAME'] = t.get('STAP')
+        p['FRN_NAME'] = ''
+        p['FRN_TYPENAME'] = ''
+        p['FRN_NAPRNAME'] = ''
+
+    # Привязываем фурнитуру и вид открывания СТРОГО по створке из CCALC.BASE8 + BASE7
+    resolved_frn_keys = _attach_hardware_from_base8(parts)
+
+    # Резерв: CCALC_FRN используется только если для (ZAKNUM, KONID) нет данных в BASE8/BASE7
+    for p in parts:
+        zk_p = clean_str(p.get('ZAKNUM'))
+        kv_p = _to_int_safe(p.get('KONID'))
+        if kv_p is None:
+            kv_p = _to_int_safe(p.get('KONNUM'))
+        if (zk_p, kv_p) in resolved_frn_keys:
+            continue
+        f = frn_map.get((zk_p, p.get('KONID')), {})
+        if f:
+            p['FRN_NAME'] = f.get('NAME')
+            p['FRN_TYPENAME'] = f.get('TYPENAME')
+            p['FRN_NAPRNAME'] = f.get('NAPRNAME')
 
     # Подтягиваем дату отгрузки и номер машины из CCALC.LIST11
     _attach_ship_car_from_list11(parts, zaknums)
@@ -1475,7 +2050,7 @@ def fetch_parts(zaknums):
                 cur_s.execute(
                     f"SELECT ZAKNUM, KONNAME, NUMIZDELIE, BARCODE AS DETAL, BARCODEIZD AS BCI, "
                     f"PROFILTYPE, COALESCE(KONID, KONNUM) AS KONID, RAMAID, MATNAME, MATART, "
-                    f"ELEMID, OBJID, MATCOLOR, LENGTH, ZAKID, ANGLE_L, ANGLE_R, STAR, "
+                    f"ELEMID, OBJID, CODE_DETAL, MATCOLOR, LENGTH, ZAKID, ANGLE_L, ANGLE_R, STAR, "
                     f"ORIENT, ORIENT2, IMPOST, RUCHKA, ZAMOK, DUGA "
                     f"FROM `{SRC_DB}`.`BASE7` WHERE ZAKNUM IN ({ph}) AND PROFILTYPE IN (1, 2, 3) "
                     f"AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%уплотн%'",
@@ -1525,12 +2100,22 @@ def fetch_parts(zaknums):
                     k = (clean_str(p.get('ZAKNUM')), p.get('KONID'))
                     p['GRI'] = _infer_gri(p.get('PROFILTYPE'), p.get('MATNAME'))
                     p['PRIMPROIZV'] = prim_map.get(k, '')
-                    f8 = frn_map.get(k, {})
+                    p['FRN_NAME'] = ''
+                    p['FRN_TYPENAME'] = ''
+                    p['FRN_NAPRNAME'] = ''
+                    p['SEAL_COLOR'] = seal_map.get(k)
+                    p['STAP_NAME'] = stap_map.get(k)
+            resolved_frn_keys = _attach_hardware_from_base8(parts)
+            for p in parts:
+                zk_p = clean_str(p.get('ZAKNUM'))
+                kv_p = _to_int_safe(p.get('KONID'))
+                if (zk_p, kv_p) in resolved_frn_keys:
+                    continue
+                f8 = frn_map.get((zk_p, p.get('KONID')), {})
+                if f8:
                     p['FRN_NAME'] = f8.get('NAME')
                     p['FRN_TYPENAME'] = f8.get('TYPENAME')
                     p['FRN_NAPRNAME'] = f8.get('NAPRNAME')
-                    p['SEAL_COLOR'] = seal_map.get(k)
-                    p['STAP_NAME'] = stap_map.get(k)
             _attach_ship_car_from_list11(parts, z_list)
             return parts
         finally:
@@ -1568,13 +2153,13 @@ def fetch_parts_by_raskroi(raskroi_num):
             if zaknums:
                 cur_src.execute(
                     f"SELECT ZAKNUM, KONID, KONNUM, NUMIZDELIE, ELEMID, OBJID, RAMAID, BARCODE, "
-                    f"ORIENT, ORIENT2, RUCHKA, ZAMOK, DUGA, PROFILTYPE, MATNAME, MATCOLOR, "
+                    f"CODE_DETAL, ORIENT, ORIENT2, RUCHKA, ZAMOK, DUGA, PROFILTYPE, MATNAME, MATCOLOR, "
                     f"LENGTH, ANGLE_L, ANGLE_R FROM `{SRC_DB}`.`BASE7` "
                     f"WHERE ZAKNUM IN ({ph}) AND PROFILTYPE IN (1, 2, 3)",
                     tuple(zaknums),
                 )
                 for b7 in cur_src.fetchall():
-                    zk, bc = clean_str(b7.get('ZAKNUM')), clean_str(b7.get('BARCODE'))
+                    zk, bc = clean_str(b7.get('ZAKNUM')), _norm_bc(b7.get('BARCODE'))
                     if bc:
                         b7_by_bc[(zk, bc)] = b7
                     b7_by_key[(zk, b7.get('KONID'), b7.get('ELEMID'))] = b7
@@ -1602,7 +2187,7 @@ def fetch_parts_by_raskroi(raskroi_num):
                     tuple(zaknums),
                 )
                 for w in cur_dst.fetchall():
-                    zk, det = clean_str(w.get('ZAKNUM')), clean_str(w.get('DETAL'))
+                    zk, det = clean_str(w.get('ZAKNUM')), _norm_bc(w.get('DETAL'))
                     if det:
                         ws_by_detal[(zk, det)] = w
                     ws_by_key[(zk, w.get('KONID'), w.get('ELEMID'))] = w
@@ -1612,18 +2197,22 @@ def fetch_parts_by_raskroi(raskroi_num):
                 zk = clean_str(r.get('ZAKNUM'))
                 kid = r.get('KONID') if r.get('KONID') is not None else r.get('KONNUM')
                 el, bc = r.get('ELEMID'), clean_str(r.get('BARCODE'))
+                bc_norm = _norm_bc(bc)
 
-                ws = (ws_by_detal.get((zk, bc)) if bc else None) or ws_by_key.get((zk, kid, el))
-                b7 = (b7_by_bc.get((zk, bc)) if bc else None) or b7_by_key.get((zk, kid, el)) or {}
+                ws = (ws_by_detal.get((zk, bc_norm)) if bc_norm else None) or ws_by_key.get((zk, kid, el))
+                b7 = (b7_by_bc.get((zk, bc_norm)) if bc_norm else None) or b7_by_key.get((zk, kid, el)) or {}
 
                 if ws:
                     rec = dict(ws)
+                    if not clean_str(rec.get('CODE_DETAL')) and clean_str(b7.get('CODE_DETAL')):
+                        rec['CODE_DETAL'] = clean_str(b7.get('CODE_DETAL'))
                 else:
                     rec = {
                         'ZAKNUM': zk, 'KONID': kid, 'KONNUM': r.get('KONNUM') or b7.get('KONNUM'),
                         'NUMIZDELIE': b7.get('NUMIZDELIE') or 1,
                         'OBJID': r.get('OBJID') or b7.get('OBJID'),
                         'ELEMID': el, 'RAMAID': r.get('RAMAID') or b7.get('RAMAID'), 'DETAL': bc,
+                        'CODE_DETAL': clean_str(b7.get('CODE_DETAL')),
                         'PROFILTYPE': r.get('PROFILTYPE') or b7.get('PROFILTYPE'),
                         'GRI': _infer_gri(r.get('PROFILTYPE'), r.get('MATNAME')),
                         'MATART': r.get('MATART'), 'MATNAME': r.get('MATNAME') or b7.get('MATNAME'),
@@ -1886,15 +2475,12 @@ def draw_label(c, rec, cfg=None, geom_cache=None):
     c.drawString(left_x, L['y_l1'] * mm, zak)
     zak_w = c.stringWidth(zak, FONT_BOLD, L['sz_zaknum'])
 
-    gri = str(rec.get('GRI') or '').strip().lower()
-    letter = str((rec.get('ORIENT2') if gri == '3' else rec.get('ORIENT')) or '').strip()
-    role = (
-        f"K{rec.get('KONID') or ''}.{rec.get('OBJID') or ''}"
-        + (f" {letter}" if letter else "")
-        + ('Рчк' if _is_truthy_flag(rec.get('RUCHKA')) else '')
-    )
-    c.setFont(FONT_BOLD, L['sz_role'])
-    c.drawString(left_x + zak_w + c.stringWidth(' ', FONT_BOLD, L['sz_role']), L['y_l1'] * mm, role)
+    role = _format_role_label(rec)
+    role_x = left_x + zak_w + c.stringWidth(' ', FONT_BOLD, L['sz_role'])
+    max_role_w = max(14.0 * mm, (lw - 1.0 * mm) - role_x)
+    sz_role = _fit_font_size(c, role, FONT_BOLD, float(L['sz_role']), 10.0, max_role_w)
+    sketch_start_x = img_right - float(L.get('img_max_w', 30.0)) * mm
+    _draw_text_over_sketch(c, role_x, L['y_l1'] * mm, role, FONT_BOLD, sz_role, sketch_start_x)
 
     matname = shorten_text(rec.get('MATNAME'))
     c.setFont(FONT_BOLD, L['sz_matname'])
@@ -1935,7 +2521,9 @@ def draw_label(c, rec, cfg=None, geom_cache=None):
             c.drawString(last_x + gap, last_y, orient)
         else:
             y_or = y_pos[len(lines)] if len(lines) < len(y_pos) else y_pos[-1] - 3 * mm
-            c.drawString(txt_x, y_or, orient)
+            sz_or_fit = _fit_font_size(c, orient, FONT_BOLD, sz_or, 6.5, frn_max_w)
+            c.setFont(FONT_BOLD, sz_or_fit)
+            c.drawString(txt_x, y_or, _fit_single_line(c, orient, FONT_BOLD, sz_or_fit, frn_max_w))
 
     seal = clean_color(rec.get('SEAL_COLOR'))
     raw_stap = (rec.get('STAP_NAME') or '').strip()
@@ -2061,6 +2649,14 @@ def draw_label_a4(c, x, y, rec, cfg=None, geom_cache=None):
         a4_sketch_cfg = dict(L)
         a4_sketch_cfg['vec_line_w'] = max(0.75, float(L.get('vec_line_w', 0.7)))
         a4_sketch_cfg['vec_open_line_w'] = max(0.55, float(L.get('vec_open_line_w', 0.55)))
+        raw_hlw_a4 = L.get('vec_highlight_line_w')
+        if raw_hlw_a4 in (None, ''):
+            a4_sketch_cfg['vec_highlight_line_w'] = a4_sketch_cfg['vec_line_w'] * 3.0
+        else:
+            try:
+                a4_sketch_cfg['vec_highlight_line_w'] = max(0.25, float(raw_hlw_a4))
+            except (ValueError, TypeError):
+                a4_sketch_cfg['vec_highlight_line_w'] = a4_sketch_cfg['vec_line_w'] * 3.0
         geom_data = (geom_cache or {}).get((clean_str(rec.get('ZAKNUM')), rec.get('KONID')))
         if not (geom_data and draw_vector_sketch(c, geom_data, a4_sketch_cfg, current_rec=rec, box_rect=sketch_box)):
             c.setStrokeColor(black)
@@ -2077,13 +2673,7 @@ def draw_label_a4(c, x, y, rec, cfg=None, geom_cache=None):
         p1_txt_x = p1_x + pad
         p1_max_w = p1_w - 2 * pad
 
-        gri = str(rec.get('GRI') or '').strip().lower()
-        letter = str((rec.get('ORIENT2') if gri == '3' else rec.get('ORIENT')) or '').strip()
-        role = (
-            f"K{rec.get('KONID') or ''}.{rec.get('OBJID') or ''}"
-            + (f" {letter}" if letter else "")
-            + ('Рчк' if _is_truthy_flag(rec.get('RUCHKA')) else '')
-        )
+        role = _format_role_label(rec)
         ship_car = clean_str(rec.get('SHIP_CAR'))
         role_with_ship = f"{role}  {ship_car}".strip() if ship_car else role
         sz_role = _fit_font_size(c, role_with_ship, FONT_BOLD, 16, 10, p1_max_w)
@@ -2480,6 +3070,8 @@ class LayoutEditorWindow:
             self.vars[key] = var
             if key in ('vec_line_w', 'vec_open_line_w'):
                 from_, to_, step = 0.2, 2.5, 0.05
+            elif key == 'vec_highlight_line_w':
+                from_, to_, step = 0.25, 8.0, 0.05
             elif key in ('print_offset_x', 'print_offset_y'):
                 from_, to_, step = -10.0, 10.0, 0.5
             elif key in ('vec_show_dims', 'vec_highlight_part', 'vec_show_infill'):
