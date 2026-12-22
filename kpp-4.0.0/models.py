@@ -79,6 +79,16 @@ class Detal:
     bci: str
     gri: str
     konid: Any
+    angle_l: Optional[float] = None
+    angle_r: Optional[float] = None
+    orient: str = ""
+    orient2: str = ""
+    ruchka: Any = None
+    objid: Any = None
+    ramaid: Any = None
+    elemid: Any = None
+    numizdelie: Optional[int] = None
+    profiltype: Optional[int] = None
 
     @property
     def is_impost(self) -> bool:
@@ -87,6 +97,25 @@ class Detal:
     @property
     def cut_length(self) -> int:
         return (self.length - 6) if self.length is not None else 0
+
+
+@dataclass(frozen=True)
+class LabelInfo:
+    """Полные данные по детали в формате этикетки модуля печати ERP (без QR-кода)."""
+    zaknum: str = ""
+    role: str = ""
+    detal_code: str = ""
+    matname: str = ""
+    matcolor: str = ""
+    length_mm: int = 0
+    angle_l: Optional[int] = None
+    angle_r: Optional[int] = None
+    frn_name: str = ""
+    frn_orient: str = ""
+    seal_color: str = ""
+    stap_name: str = ""
+    primproizv: str = ""
+    ship_car: str = ""
 
 
 @dataclass(frozen=True)

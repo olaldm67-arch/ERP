@@ -911,15 +911,21 @@ def _find_hinge_segment(sash_bars, handle_bar, tname, napr, sx_min, sx_max, sy_m
     }.get(hinge_orient)
 
 
-def _canvas_draw_handle(canvas, px_h, py_h, is_horizontal, is_door):
+def _canvas_draw_handle(canvas, px_h, py_h, is_horizontal, is_door, scale=None):
     """
-    Отрисовка ручки створки:
-      - окно: масштаб ×2 от базового (40 × 8 px), заливка чёрная (#000000);
-      - дверь: масштаб ×3 от базового (60 × 12 px), заливка тёмно-серая (#4b5563).
+    Отрисовка ручки створки в масштабе чертежа (px/мм), как в основной ERP:
+      - окно:  ~130 × 24 мм (заливка чёрная #000000);
+      - дверь: ~220 × 32 мм (заливка тёмно-серая #4b5563).
     """
-    scale = 3.0 if is_door else 2.0
-    half_len = 10.0 * scale
-    half_thk = 2.0 * scale
+    if scale is not None and scale > 0:
+        half_len_mm = 110.0 if is_door else 65.0
+        half_thk_mm = 16.0 if is_door else 12.0
+        half_len = max(6.0, half_len_mm * scale)
+        half_thk = max(2.0, half_thk_mm * scale)
+    else:
+        mult = 3.0 if is_door else 2.0
+        half_len = 10.0 * mult
+        half_thk = 2.0 * mult
     fill_col = "#4b5563" if is_door else "#000000"
 
     if is_horizontal:
@@ -932,7 +938,12 @@ def _canvas_draw_handle(canvas, px_h, py_h, is_horizontal, is_door):
     canvas.create_rectangle(x0, y0, x1, y1, fill=fill_col, outline="#0f172a", width=1.0)
 
 
-def _canvas_draw_hinges(canvas, p1_px, p2_px, count, is_door):
+def _canvas_draw_hinges(canvas, p1_px, p2_px, count, is_door, scale=None):
+    """
+    Отрисовка петель створки в масштабе чертежа (px/мм), как в основной ERP:
+      - дверь: ~45 × 22 мм (двойной элемент со смещением), отступ от края ~180 мм;
+      - окно:  ~70 × 16 мм с центральной белой риской.
+    """
     if count <= 0:
         return
     dx, dy = p2_px[0] - p1_px[0], p2_px[1] - p1_px[1]
@@ -944,9 +955,17 @@ def _canvas_draw_hinges(canvas, p1_px, p2_px, count, is_door):
     nx, ny = -uy, ux
 
     if is_door:
-        half_len = min(9.0, max(5.0, seg_px * 0.045))
-        half_thk, edge_ratio = 4.0, 0.10
-        t0 = min(edge_ratio, max(0.06, (half_len + 3.0) / seg_px))
+        if scale is not None and scale > 0:
+            half_len = max(3.0, min(22.5 * scale, seg_px * 0.08))
+            half_thk = max(2.0, 11.0 * scale)
+            gap_px = max(1.0, 4.0 * scale)
+            edge_px = max(half_len + 2.0, 180.0 * scale)
+            t0 = min(0.14, max(0.05, edge_px / seg_px))
+        else:
+            half_len = min(9.0, max(5.0, seg_px * 0.045))
+            half_thk = 4.0
+            gap_px = 1.0
+            t0 = min(0.10, max(0.06, (half_len + 3.0) / seg_px))
         t1 = 1.0 - t0
         ts = [0.5] if (count == 1 or t1 <= t0) else [t0 + i * (t1 - t0) / (count - 1) for i in range(count)]
 
@@ -967,13 +986,17 @@ def _canvas_draw_hinges(canvas, p1_px, p2_px, count, is_door):
             cx, cy = p1_px[0] + dx * t, p1_px[1] + dy * t
             # 1. Основной (нижний) прямоугольник петли
             _draw_door_rect(cx, cy)
-            # 2. Копия сверху: на 1 px выше основного и на полширины (half_thk) левее
-            cx_top = cx + up_x * (2.0 * half_len + 1.0) + left_x * half_thk
-            cy_top = cy + up_y * (2.0 * half_len + 1.0) + left_y * half_thk
+            # 2. Копия сверху: с зазором gap_px выше основного и на полширины (half_thk) левее
+            cx_top = cx + up_x * (2.0 * half_len + gap_px) + left_x * half_thk
+            cy_top = cy + up_y * (2.0 * half_len + gap_px) + left_y * half_thk
             _draw_door_rect(cx_top, cy_top)
     else:
-        half_len = min(min(12.0, max(7.0, seg_px * 0.064)), seg_px * 0.22)
-        half_thk = 2.5
+        if scale is not None and scale > 0:
+            half_len = max(3.5, min(35.0 * scale, seg_px * 0.22))
+            half_thk = max(1.5, 8.0 * scale)
+        else:
+            half_len = min(min(12.0, max(7.0, seg_px * 0.064)), seg_px * 0.22)
+            half_thk = 2.5
         t0, t1 = half_len / seg_px, 1.0 - half_len / seg_px
         ts = [0.5] if (count == 1 or t1 <= t0) else [t0, t1]
 
@@ -1397,7 +1420,7 @@ def draw_construction_on_canvas(canvas, data, active_barcode=None):
                 sum(pt[1] for pt in hpoly) / len(hpoly),
             )
             is_h_handle = clean_str(hp.get("ORIENT2")).upper() == "H"
-            _canvas_draw_handle(canvas, px_h, py_h, is_horizontal=is_h_handle, is_door=is_door)
+            _canvas_draw_handle(canvas, px_h, py_h, is_horizontal=is_h_handle, is_door=is_door, scale=scale)
 
         hinge_seg = _find_hinge_segment(sash_bars, handle_bar, tname, napr, sx_min, sx_max, sy_min, sy_max)
         if hinge_seg:
@@ -1410,7 +1433,7 @@ def draw_construction_on_canvas(canvas, data, active_barcode=None):
                 hinge_cnt = hinge_cnt if hinge_cnt > 0 else 3
             else:
                 hinge_cnt = 2
-            _canvas_draw_hinges(canvas, to_px(*hinge_seg[0]), to_px(*hinge_seg[1]), hinge_cnt, is_door)
+            _canvas_draw_hinges(canvas, to_px(*hinge_seg[0]), to_px(*hinge_seg[1]), hinge_cnt, is_door, scale=scale)
 
     # 5. Надписи заполнения поверх линий открывания
     for idx_inf, inf in enumerate(matched_infills):

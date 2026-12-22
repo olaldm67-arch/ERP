@@ -144,26 +144,101 @@ class WorkshopRepository:
     # === Детали и статистика =================================================
 
     def get_detal_full_info(self, cursor, detal_code: str) -> Optional[Detal]:
-        cursor.execute(
-            "SELECT ZAKNUM, KONNAME, PRIMPROIZV, MATNAME, MATCOLOR, LENGTH, BCI, GRI, KONID "
-            "FROM CCALC WHERE DETAL = %s",
-            (detal_code,),
-        )
-        row = cursor.fetchone()
-        if not row:
-            return None
-        return Detal(
-            code=detal_code,
-            zaknum=row[0],
-            konname=row[1],
-            primproizv=row[2],
-            matname=row[3],
-            matcolor=row[4],
-            length=row[5],
-            bci=row[6],
-            gri=row[7],
-            konid=row[8],
-        )
+        try:
+            cursor.execute(
+                "SELECT ZAKNUM, KONNAME, PRIMPROIZV, MATNAME, MATCOLOR, LENGTH, BCI, GRI, KONID, "
+                "ANGLE_L, ANGLE_R, ORIENT, ORIENT2, RUCHKA, OBJID, RAMAID, ELEMID, NUMIZDELIE, PROFILTYPE "
+                "FROM CCALC WHERE DETAL = %s",
+                (detal_code,),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return Detal(
+                code=detal_code,
+                zaknum=row[0],
+                konname=row[1],
+                primproizv=row[2],
+                matname=row[3],
+                matcolor=row[4],
+                length=row[5],
+                bci=row[6],
+                gri=row[7],
+                konid=row[8],
+                angle_l=row[9],
+                angle_r=row[10],
+                orient=str(row[11] or "").strip(),
+                orient2=str(row[12] or "").strip(),
+                ruchka=row[13],
+                objid=row[14],
+                ramaid=row[15],
+                elemid=row[16],
+                numizdelie=row[17],
+                profiltype=row[18],
+            )
+        except Exception:
+            cursor.execute(
+                "SELECT ZAKNUM, KONNAME, PRIMPROIZV, MATNAME, MATCOLOR, LENGTH, BCI, GRI, KONID "
+                "FROM CCALC WHERE DETAL = %s",
+                (detal_code,),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return Detal(
+                code=detal_code,
+                zaknum=row[0],
+                konname=row[1],
+                primproizv=row[2],
+                matname=row[3],
+                matcolor=row[4],
+                length=row[5],
+                bci=row[6],
+                gri=row[7],
+                konid=row[8],
+            )
+
+    def get_workshop_label_extras(self, cursor, zaknum: str, konid) -> dict:
+        """Читает уплотнитель/штапик из CCALC_TBL и резервную фурнитуру из CCALC_FRN в БД workshop."""
+        extras = {
+            "seal_color": "",
+            "stap_name": "",
+            "frn_name": "",
+            "frn_typename": "",
+            "frn_naprname": "",
+        }
+        if not zaknum:
+            return extras
+        try:
+            cursor.execute(
+                "SELECT "
+                "MIN(CASE WHEN MATNAME LIKE '%Уплотнение%' THEN MATCOLOR END) AS SEAL, "
+                "MIN(CASE WHEN MATNAME LIKE '%Штапик%' THEN MATNAME END) AS STAP "
+                "FROM CCALC_TBL WHERE ZAKNUM = %s AND KONID = %s",
+                (zaknum, konid),
+            )
+            row_t = cursor.fetchone()
+            if row_t:
+                extras["seal_color"] = str(row_t[0] or "").strip()
+                extras["stap_name"] = str(row_t[1] or "").strip()
+        except Exception:
+            pass
+
+        try:
+            cursor.execute(
+                "SELECT NAME, TYPENAME, NAPRNAME FROM CCALC_FRN "
+                "WHERE ZAKNUM = %s AND KONID = %s ORDER BY NAMEID DESC",
+                (zaknum, konid),
+            )
+            rows_f = cursor.fetchall()
+            if rows_f:
+                last_f = rows_f[-1]
+                extras["frn_name"] = str(last_f[0] or "").strip()
+                extras["frn_typename"] = str(last_f[1] or "").strip()
+                extras["frn_naprname"] = str(last_f[2] or "").strip()
+        except Exception:
+            pass
+        return extras
 
     def is_detal_registered_at_ip(self, cursor, detal_code: str, ip: int) -> bool:
         cursor.execute(

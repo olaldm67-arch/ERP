@@ -5,16 +5,18 @@ from dataclasses import dataclass
 from typing import Optional
 from database.connection import Database, DatabaseError
 from database.repository import WorkshopRepository
-from models import Workplace, Detal, Dimensions, ShiftStats, DetailGroup, ActionResult
+from models import Workplace, Detal, LabelInfo, Dimensions, ShiftStats, DetailGroup, ActionResult
+from services.label_info_service import build_label_info
 from log import log_message
 
 
 @dataclass(frozen=True)
 class DetalDisplayData:
-    """Данные для отображения карточки детали и картинки в UI."""
+    """Данные для отображения карточки детали (в формате этикетки ERP) и чертежа в UI."""
     detal: Detal
     dims: Optional[Dimensions]
     override_type: Optional[str] = None
+    label_info: Optional[LabelInfo] = None
 
 
 class DetalService:
@@ -25,13 +27,26 @@ class DetalService:
         DetailGroup.SASH.value: "СТВОРКИ",
     }
 
-    def __init__(self, db: Database, repo: WorkshopRepository):
+    def __init__(self, db: Database, repo: WorkshopRepository, cfg=None):
         self.db = db
         self.repo = repo
+        self.cfg = cfg
 
     def get_shift_stats(self, ip: int) -> ShiftStats:
         with self.db.transaction() as cursor:
             return self.repo.get_stats_for_shift(cursor, ip)
+
+    def _build_display_data(
+        self, cursor, detal: Detal, dims: Optional[Dimensions], override_type: Optional[str]
+    ) -> DetalDisplayData:
+        ws_extras = self.repo.get_workshop_label_extras(cursor, detal.zaknum, detal.konid)
+        label_info = build_label_info(self.cfg, detal, ws_extras=ws_extras)
+        return DetalDisplayData(
+            detal=detal,
+            dims=dims,
+            override_type=override_type,
+            label_info=label_info,
+        )
 
     def handle_detal_scan(self, code: str, workplace: Workplace) -> ActionResult:
         """
@@ -80,6 +95,7 @@ class DetalService:
                 # показываем её карточку и чертёж, чтобы работник мог свериться
                 if self.repo.is_detal_registered_at_ip(cursor, code, workplace.ip):
                     dims = self.repo.get_dimensions(cursor, detal.bci, target_gri)
+                    payload = self._build_display_data(cursor, detal, dims, override_type)
                     return ActionResult(
                         success=False,
                         message=(
@@ -87,7 +103,7 @@ class DetalService:
                             f"зарегистрирована на {workplace.name}."
                         ),
                         level="warn",
-                        payload=DetalDisplayData(detal, dims, override_type),
+                        payload=payload,
                     )
 
                 # 2. Другая деталь этого же изделия уже отсканирована
@@ -100,6 +116,7 @@ class DetalService:
                 )
                 if is_dup:
                     dims = self.repo.get_dimensions(cursor, detal.bci, target_gri)
+                    payload = self._build_display_data(cursor, detal, dims, override_type)
                     if workplace.is_universal:
                         dup_msg = (
                             f"Изделие с BCI={detal.bci} уже зарегистрировано на "
@@ -114,7 +131,7 @@ class DetalService:
                         success=False,
                         message=dup_msg,
                         level="warn",
-                        payload=DetalDisplayData(detal, dims, override_type),
+                        payload=payload,
                     )
 
                 # 3. Расчёт габаритов и регистрация
@@ -133,6 +150,7 @@ class DetalService:
                     f"(BCI={detal.bci}, GRI={detal.gri})"
                 )
 
+                payload = self._build_display_data(cursor, detal, dims, override_type)
                 return ActionResult(
                     success=True,
                     message=(
@@ -142,7 +160,7 @@ class DetalService:
                     ),
                     level="info",
                     timeout_ms=3000,
-                    payload=DetalDisplayData(detal, dims, override_type),
+                    payload=payload,
                 )
 
         except DatabaseError as e:

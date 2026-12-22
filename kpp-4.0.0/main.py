@@ -21,7 +21,7 @@ def main():
     db = Database(cfg)
     repo = WorkshopRepository()
     worker_service = WorkerService(db, repo, cfg)
-    detal_service = DetalService(db, repo)
+    detal_service = DetalService(db, repo, cfg)
 
     root = tk.Tk()
     Application(

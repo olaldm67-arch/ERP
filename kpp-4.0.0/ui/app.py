@@ -47,6 +47,7 @@ class Application:
         self._health_executor = ThreadPoolExecutor(max_workers=1)
 
         # Виджеты (инициализируются после подключения к БД)
+        self.workplace_label: Optional[tk.Label] = None
         self.info_label: Optional[tk.Label] = None
         self.detal_panel: Optional[DetalInfoPanel] = None
         self.stats_panel: Optional[StatsPanel] = None
@@ -54,12 +55,17 @@ class Application:
         self.status_indicator: Optional[StatusIndicator] = None
         self.image_viewer: Optional[ConstructionViewerPanel] = None
 
-        self.root.title("Учёт рабочего времени и деталей")
-        self.root.geometry("1920x1080+0+0")
+        profile_tag = f" [Ноутбук: {self.cfg.db_host}]" if self.cfg.profile == "laptop" else ""
+        self.root.title(f"Учёт рабочего времени и деталей{profile_tag}")
+        self._apply_window_geometry()
         self.root.bind("<Button-1>", self._on_window_click)
         self.root.bind("<FocusOut>", self._on_focus_out)
 
         log_message("=== Запуск программы ===")
+        log_message(
+            f"Профиль: {self.cfg.profile} | БД: {self.cfg.db_host}:{self.cfg.db_port}/{self.cfg.db_name} "
+            f"| CCALC: {self.cfg.ccalc_host}:{self.cfg.ccalc_port}/{self.cfg.ccalc_name}"
+        )
         log_message(f"Определён IP: {self.cfg.my_ip}")
 
         self.conn_dialog = ConnectionDialog(self.root, on_scan_callback=self._on_pre_connect_scan)
@@ -115,7 +121,81 @@ class Application:
 
     # === Построение интерфейса ===============================================
 
+    def _apply_window_geometry(self) -> None:
+        """Подстраивает окно под реальный экран (в т.ч. ноутбук с DPI-масштабированием)."""
+        sw = max(800, self.root.winfo_screenwidth())
+        sh = max(600, self.root.winfo_screenheight())
+        if sys.platform == "win32":
+            w = min(1920, sw)
+            h = min(1080, max(600, sh - 48))
+            self.root.geometry(f"{w}x{h}+0+0")
+            try:
+                self.root.state("zoomed")
+            except tk.TclError:
+                pass
+        else:
+            w = min(1920, sw)
+            h = min(1080, sh)
+            self.root.geometry(f"{w}x{h}+0+0")
+            try:
+                self.root.attributes("-zoomed", True)
+            except tk.TclError:
+                pass
+
+    def _update_window_title(self, occupied: int = 0) -> None:
+        profile_tag = f" [Ноутбук: {self.cfg.db_host}]" if self.cfg.profile == "laptop" else ""
+        if self.workplace is not None:
+            self.root.title(
+                f"Учёт рабочего времени и деталей{profile_tag}  —  "
+                f"{self.workplace.name} | Максимум сотрудников: {self.workplace.rab_max} | Занято: {occupied}"
+            )
+        else:
+            self.root.title(f"Учёт рабочего времени и деталей{profile_tag}")
+
     def _build_main_ui(self) -> None:
+        # Первая статусная строка во всю ширину окна:
+        # слева — название программы/профиль, в правом углу — рабочее место + максимум/занято
+        top_status_bar = tk.Frame(self.root, bg="#e2e8f0", padx=12, pady=4)
+        top_status_bar.pack(side=tk.TOP, fill=tk.X)
+        tk.Frame(self.root, height=1, bg="#cbd5e1").pack(side=tk.TOP, fill=tk.X)
+
+        profile_tag = f" [Ноутбук: {self.cfg.db_host}]" if self.cfg.profile == "laptop" else ""
+        tk.Label(
+            top_status_bar,
+            text=f"Учёт рабочего времени и деталей{profile_tag}",
+            font=("Arial", 12, "bold"),
+            fg="#334155",
+            bg="#e2e8f0",
+        ).pack(side=tk.LEFT)
+
+        self.info_label = tk.Label(
+            top_status_bar,
+            text=f"Максимум сотрудников: {self.workplace.rab_max} | Занято: 0",
+            font=("Arial", 13, "bold"),
+            fg="#1e293b",
+            bg="#e2e8f0",
+        )
+        self.info_label.pack(side=tk.RIGHT)
+
+        tk.Label(
+            top_status_bar,
+            text="|",
+            font=("Arial", 13, "bold"),
+            fg="#94a3b8",
+            bg="#e2e8f0",
+        ).pack(side=tk.RIGHT, padx=10)
+
+        self.workplace_label = tk.Label(
+            top_status_bar,
+            text=self.workplace.name,
+            font=("Arial", 15, "bold"),
+            fg="#1d4ed8",
+            bg="#e2e8f0",
+        )
+        self.workplace_label.pack(side=tk.RIGHT)
+
+        self._update_window_title(occupied=0)
+
         paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         paned.pack(fill=tk.BOTH, expand=True)
 
@@ -125,48 +205,40 @@ class Application:
         self.image_viewer = ConstructionViewerPanel(paned, self.cfg)
         paned.add(self.image_viewer, weight=3)
 
-        # Верхняя строка: название места и счётчик сотрудников
-        top_panel = tk.Frame(left_frame)
-        top_panel.pack(pady=5, fill=tk.X)
-
-        tk.Label(
-            top_panel, text=self.workplace.name, font=FONTS["title"], fg="blue"
-        ).pack(side=tk.LEFT, padx=20)
-
-        self.info_label = tk.Label(
-            top_panel,
-            text=f"Максимум сотрудников: {self.workplace.rab_max} | Занято: 0",
-            font=FONTS["f4"],
-        )
-        self.info_label.pack(side=tk.RIGHT, padx=20)
-
-        # Основные панели
-        self.detal_panel = DetalInfoPanel(left_frame)
-        self.detal_panel.pack(fill=tk.X, padx=10, pady=5)
-
-        self.stats_panel = StatsPanel(left_frame)
-        self.stats_panel.pack(fill=tk.X, padx=10, pady=5)
-
-        self.workers_table = WorkersTablePanel(left_frame)
-        self.workers_table.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
-
-        # Нижняя панель: статус, версия, поле сканера
+        # Нижняя панель закрепляется ПЕРВОЙ (side=tk.BOTTOM), чтобы строка ввода штрих-кода
+        # всегда оставалась видимой и не вытеснялась карточкой детали или таблицей на экранах ноутбуков.
         bottom_frame = tk.Frame(left_frame)
-        bottom_frame.pack(pady=10, fill=tk.X)
+        bottom_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=(4, 8))
 
         self.status_indicator = StatusIndicator(bottom_frame)
-        self.status_indicator.pack(side=tk.LEFT, padx=(10, 6))
+        self.status_indicator.pack(side=tk.LEFT, padx=(2, 6))
 
         tk.Label(
             bottom_frame, text=self.cfg.app_version, font=FONTS["f4"], fg="gray35"
         ).pack(side=tk.LEFT, padx=(0, 10))
 
-        self.entry = tk.Entry(bottom_frame, font=FONTS["f3"], width=25)
-        self.entry.pack(side=tk.RIGHT, padx=10)
+        tk.Label(bottom_frame, text="Штрих-код:", font=FONTS["f4"]).pack(side=tk.LEFT, padx=(4, 6))
+
+        self.entry = tk.Entry(bottom_frame, font=FONTS["f3"], width=18)
+        self.entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         self.entry.bind("<Return>", self._on_scan)
+        self.entry.bind("<KP_Enter>", self._on_scan)
+        self.entry.bind("<Control-KeyPress>", self._on_ctrl_key)
+        self.entry.bind("<Shift-Insert>", self._on_paste_clipboard)
+        self.entry.bind("<<Paste>>", self._on_paste_clipboard)
+        self.entry.bind("<Button-3>", self._on_entry_context_menu)
+        self.root.bind("<Control-KeyPress>", self._on_ctrl_key)
         self.entry.focus_set()
 
-        tk.Label(bottom_frame, text="Штрих-код:", font=FONTS["f4"]).pack(side=tk.RIGHT, padx=10)
+        # Карточка детали (начинается сразу сверху без прежней 2-й и 3-й строк)
+        self.detal_panel = DetalInfoPanel(left_frame)
+        self.detal_panel.pack(side=tk.TOP, fill=tk.X, padx=10, pady=(6, 4))
+
+        self.stats_panel = StatsPanel(left_frame)
+        self.stats_panel.pack(side=tk.TOP, fill=tk.X, padx=10, pady=3)
+
+        self.workers_table = WorkersTablePanel(left_frame)
+        self.workers_table.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(3, 4))
 
     def _start_background_loops(self) -> None:
         self.worker_service.close_stale_sessions(ip=self.workplace.ip, silent=False)
@@ -189,6 +261,52 @@ class Application:
 
     def _on_focus_out(self, _event) -> None:
         self.root.after(10, self._focus_entry)
+
+    def _on_ctrl_key(self, event):
+        """Обрабатывает Ctrl+V независимо от раскладки клавиатуры (EN/RU)."""
+        keysym = (getattr(event, "keysym", "") or "").lower()
+        keycode = getattr(event, "keycode", None)
+        if keysym in ("v", "cyrillic_em") or keycode == 86:
+            return self._on_paste_clipboard(event)
+        return None
+
+    def _on_paste_clipboard(self, _event=None):
+        """Вставляет текст из буфера обмена в поле штрих-кода (очищая переносы строк)."""
+        if self.entry is None or not self.entry.winfo_exists():
+            return "break"
+        try:
+            raw = self.root.clipboard_get()
+        except tk.TclError:
+            return "break"
+        text = "".join(str(raw).splitlines()).strip()
+        if not text:
+            return "break"
+        self.entry.focus_set()
+        try:
+            if self.entry.selection_present():
+                self.entry.delete(tk.SEL_FIRST, tk.SEL_LAST)
+        except tk.TclError:
+            pass
+        self.entry.insert(tk.INSERT, text)
+        return "break"
+
+    def _on_entry_context_menu(self, event):
+        """Контекстное меню ПКМ для поля штрих-кода (удобно на ноутбуке без сканера)."""
+        if self.entry is None or not self.entry.winfo_exists():
+            return "break"
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="Вставить (Ctrl+V)", command=self._on_paste_clipboard)
+        menu.add_command(
+            label="Вставить и отправить",
+            command=lambda: (self._on_paste_clipboard(), self._on_scan(None)),
+        )
+        menu.add_separator()
+        menu.add_command(label="Очистить", command=lambda: self.entry.delete(0, tk.END))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
 
     def _on_scan(self, _event) -> None:
         if self.entry is None:
@@ -221,7 +339,9 @@ class Application:
     ) -> None:
         if isinstance(result.payload, DetalDisplayData):
             data = result.payload
-            self.detal_panel.show_detal(data.detal, data.dims, data.override_type)
+            self.detal_panel.show_detal(
+                data.detal, data.dims, data.override_type, label_info=data.label_info
+            )
             self.image_viewer.show_detal(data.detal)
         elif not result.success and result.payload is None:
             self.detal_panel.clear()
@@ -238,6 +358,7 @@ class Application:
             self.info_label.config(
                 text=f"Максимум сотрудников: {self.workplace.rab_max} | Занято: {occupied}"
             )
+            self._update_window_title(occupied=occupied)
 
             stats = self.detal_service.get_shift_stats(self.workplace.ip)
             self.stats_panel.update_stats(stats)

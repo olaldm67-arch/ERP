@@ -82,7 +82,33 @@ class ConnectionDialog(tk.Toplevel):
         self.entry = tk.Entry(frame, font=FONTS["f1"], width=15)
         self.entry.pack(pady=10)
         self.entry.bind("<Return>", self._handle_enter)
+        self.entry.bind("<KP_Enter>", self._handle_enter)
+        self.entry.bind("<Control-KeyPress>", self._on_ctrl_key)
+        self.entry.bind("<Shift-Insert>", self._on_paste)
+        self.entry.bind("<<Paste>>", self._on_paste)
         self.entry.focus_set()
+
+    def _on_ctrl_key(self, event):
+        keysym = (getattr(event, "keysym", "") or "").lower()
+        keycode = getattr(event, "keycode", None)
+        if keysym in ("v", "cyrillic_em") or keycode == 86:
+            return self._on_paste(event)
+        return None
+
+    def _on_paste(self, _event=None):
+        try:
+            raw = self.clipboard_get()
+        except tk.TclError:
+            return "break"
+        text = "".join(str(raw).splitlines()).strip()
+        if text:
+            try:
+                if self.entry.selection_present():
+                    self.entry.delete(tk.SEL_FIRST, tk.SEL_LAST)
+            except tk.TclError:
+                pass
+            self.entry.insert(tk.INSERT, text)
+        return "break"
 
     def _handle_enter(self, _event) -> None:
         code = self.entry.get().strip()
