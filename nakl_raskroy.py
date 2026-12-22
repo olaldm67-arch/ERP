@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 12: nakl_raskroy.py (v7.1 / NAKL7.1-ERP — настраиваемая толщина линии выделения vec_highlight_line_w в макете)
+Модуль 12: nakl_raskroy.py (v7.4 / NAKL7.4-ERP — фурнитура на раме и импостах строго по своему изделию RAMAID, глухари без фурнитуры)
 Движок термоэтикеток (100x35 мм, HPRT LPG4) с чистой векторной генерацией эскизов
 из MySQL (`CCALC`.`BASE7`, `BASE8`, `BASE3`, `BASE6`) и прямой GDI-печатью:
   - контуры рам, порогов, импостов, штульпов, створок и арок (GEOMETRY);
@@ -26,6 +26,7 @@ from functools import lru_cache
 import tkinter as tk
 from tkinter import ttk, messagebox
 
+import config_db
 from config_db import (
     SRC_DB,
     DST_DB,
@@ -67,9 +68,137 @@ except ImportError:
     MISSING_DEPS.append("pypdfium2")
 
 
-VERSION = 'NAKL7.1-ERP'
+VERSION = 'NAKL7.4-ERP'
 DEFAULT_PRINTER = 'HPRT LPG4'
-LAYOUT_FILE = Path(__file__).with_name('label_layout.json')
+FIXED_WIN_ERP_DIR = Path(r'C:\ERP')
+
+
+def _is_temp_or_meipass_path(path: Path) -> bool:
+    """Возвращает True, если путь попадает во временную папку Temp/TMP или PyInstaller _MEIPASS."""
+    try:
+        p_norm = os.path.normcase(os.path.abspath(str(path)))
+    except Exception:
+        p_norm = str(path)
+
+    meipass = getattr(sys, '_MEIPASS', None)
+    if meipass:
+        try:
+            mp_norm = os.path.normcase(os.path.abspath(str(meipass)))
+            if p_norm == mp_norm or p_norm.startswith(mp_norm + os.sep):
+                return True
+        except Exception:
+            pass
+
+    # Проверка сегментов пути на PyInstaller _MEI* (регистронезависимо на всех ОС)
+    norm_slashed = p_norm.lower().replace('\\', '/')
+    segments = [seg for seg in norm_slashed.split('/') if seg]
+    if any(seg.startswith('_mei') for seg in segments):
+        return True
+
+    temp_roots = []
+    for env_k in ('TEMP', 'TMP', 'TMPDIR'):
+        ev = os.environ.get(env_k)
+        if ev:
+            temp_roots.append(ev)
+    try:
+        temp_roots.append(tempfile.gettempdir())
+    except Exception:
+        pass
+
+    for tr in temp_roots:
+        try:
+            tr_norm = os.path.normcase(os.path.abspath(str(tr)))
+            if p_norm == tr_norm or p_norm.startswith(tr_norm + os.sep):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _get_user_layout_path() -> Path:
+    """Резервный локальный путь в профиле пользователя (только если C:\ERP недоступна для записи)."""
+    if sys.platform == 'win32':
+        base = os.environ.get('LOCALAPPDATA') or os.environ.get('APPDATA')
+        base_dir = Path(base) if base else Path.home()
+        return base_dir / 'WindowERP' / 'label_layout.json'
+    return Path.home() / '.config' / 'WindowERP' / 'label_layout.json'
+
+
+def _get_layout_candidates() -> list:
+    """
+    Возвращает упорядоченный список постоянных (не временных) путей для label_layout.json:
+      - На Windows: всегда первым идёт C:\ERP\label_layout.json (при запуске .exe или если C:\ERP существует),
+        затем папка рядом с sys.executable, затем config_db.get_app_path (если он НЕ в Temp/_MEI),
+        затем %LOCALAPPDATA%\WindowERP\label_layout.json.
+      - Любые пути в Temp / _MEIPASS жёстко отфильтровываются.
+    """
+    raw_list = []
+    is_frozen = bool(getattr(sys, 'frozen', False))
+
+    if sys.platform == 'win32':
+        fixed_p = FIXED_WIN_ERP_DIR / 'label_layout.json'
+        if is_frozen or FIXED_WIN_ERP_DIR.exists():
+            raw_list.append(fixed_p)
+
+        if is_frozen:
+            try:
+                raw_list.append(Path(sys.executable).resolve().parent / 'label_layout.json')
+            except Exception:
+                pass
+        else:
+            try:
+                raw_list.append(Path(__file__).resolve().with_name('label_layout.json'))
+            except Exception:
+                pass
+            if fixed_p not in raw_list:
+                raw_list.append(fixed_p)
+    else:
+        if is_frozen:
+            try:
+                raw_list.append(Path(sys.executable).resolve().parent / 'label_layout.json')
+            except Exception:
+                pass
+        else:
+            try:
+                raw_list.append(Path(__file__).resolve().with_name('label_layout.json'))
+            except Exception:
+                pass
+
+    get_app_path_fn = getattr(config_db, 'get_app_path', None)
+    if callable(get_app_path_fn):
+        try:
+            p_cfg = Path(get_app_path_fn('label_layout.json'))
+            if str(p_cfg).strip():
+                raw_list.append(p_cfg)
+        except Exception:
+            pass
+
+    raw_list.append(_get_user_layout_path())
+
+    result = []
+    seen = set()
+    for p in raw_list:
+        if _is_temp_or_meipass_path(p):
+            continue
+        try:
+            key = os.path.normcase(os.path.abspath(str(p)))
+        except Exception:
+            key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(p)
+
+    if not result:
+        result.append(FIXED_WIN_ERP_DIR / 'label_layout.json' if sys.platform == 'win32' else _get_user_layout_path())
+    return result
+
+
+def _get_primary_layout_path() -> Path:
+    """Главный постоянный путь к label_layout.json (на Windows — C:\ERP\label_layout.json)."""
+    return _get_layout_candidates()[0]
+
+
+LAYOUT_FILE = _get_primary_layout_path()
 
 ORIENT_ORDER = {'Л': 0, 'П': 1, 'В': 2, 'Н': 3}
 
@@ -179,22 +308,88 @@ FONT_NAME, FONT_BOLD = 'LabelFont', 'LabelFont-Bold'
 _FONTS_REGISTERED = False
 
 
+def _pick_existing_layout_path():
+    """Выбирает актуальный существующий label_layout.json среди постоянных (не временных) путей."""
+    cands = _get_layout_candidates()
+    existing = []
+    for idx, p in enumerate(cands):
+        if p.is_file():
+            try:
+                mt = p.stat().st_mtime
+            except OSError:
+                mt = 0.0
+            # При равном времени модификации приоритет у первого (C:\ERP\label_layout.json)
+            existing.append((mt, -idx, p))
+    if existing:
+        existing.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return existing[0][2]
+    return None
+
+
 def load_layout():
-    """Загружает настройки из label_layout.json, отбрасывая устаревшие JPG-ключи."""
-    if LAYOUT_FILE.exists():
-        try:
-            raw = json.loads(LAYOUT_FILE.read_text(encoding='utf-8'))
-            if isinstance(raw, dict):
-                for k, v in raw.items():
-                    if k in DEFAULT_LAYOUT:
-                        LAYOUT[k] = v
-        except Exception as e:
-            print(f"Ошибка чтения конфига макета: {e}")
+    """Загружает настройки из C:\ERP\label_layout.json (или резервного постоянного пути), отбрасывая устаревшие ключи."""
+    global LAYOUT_FILE
+    src_path = _pick_existing_layout_path()
+    if src_path is None:
+        LAYOUT_FILE = _get_primary_layout_path()
+        return None
+    try:
+        raw = json.loads(src_path.read_text(encoding='utf-8-sig'))
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if k in DEFAULT_LAYOUT:
+                    LAYOUT[k] = v
+        LAYOUT_FILE = src_path
+        return src_path
+    except Exception as e:
+        print(f"Ошибка чтения конфига макета ({src_path}): {e}")
+        return None
 
 
 def save_layout():
+    """
+    Сохраняет настройки макета в постоянный файл label_layout.json:
+      1) На Windows — в первую очередь в C:\ERP\label_layout.json (автоматически создавая C:\ERP при необходимости);
+      2) Никогда не пишет во временную папку Temp или PyInstaller _MEIPASS;
+      3) При отсутствии прав на запись в основной каталог использует %LOCALAPPDATA%\WindowERP\label_layout.json.
+    Возвращает Path сохранённого файла.
+    """
+    global LAYOUT_FILE
     clean_cfg = {k: LAYOUT[k] for k in DEFAULT_LAYOUT}
-    LAYOUT_FILE.write_text(json.dumps(clean_cfg, indent=2, ensure_ascii=False), encoding='utf-8')
+    payload = json.dumps(clean_cfg, indent=2, ensure_ascii=False)
+
+    targets = _get_layout_candidates()
+    errors = []
+
+    for idx, target in enumerate(targets):
+        if _is_temp_or_meipass_path(target):
+            continue
+        tmp_target = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_target.write_text(payload, encoding='utf-8')
+            os.replace(str(tmp_target), str(target))
+            if not target.is_file():
+                raise OSError("Файл не появился на диске после записи")
+            LAYOUT_FILE = target
+
+            # Синхронизируем другие уже существующие копии (например, в %LOCALAPPDATA%), чтобы не перебивали при чтении
+            for other in targets[idx + 1:]:
+                try:
+                    if other.is_file() and os.path.normcase(os.path.abspath(str(other))) != os.path.normcase(os.path.abspath(str(target))):
+                        other.write_text(payload, encoding='utf-8')
+                except Exception:
+                    pass
+            return target
+        except Exception as e:
+            errors.append(f"{target}: {e}")
+            try:
+                if tmp_target.exists():
+                    tmp_target.unlink()
+            except Exception:
+                pass
+
+    raise OSError("Не удалось сохранить label_layout.json ни в один постоянный каталог:\n" + "\n".join(errors))
 
 
 def register_fonts():
@@ -484,23 +679,25 @@ def _format_opening_pair(tname, napr):
 def _attach_hardware_from_base8(parts):
     """
     Привязывает фурнитуру и вид/направление открывания (FRN_NAME, FRN_TYPENAME, FRN_NAPRNAME)
-    из CCALC.BASE8 строго к КАЖДОЙ створке конструкции (через связку створок BASE7):
+    из CCALC.BASE8 строго к КАЖДОЙ створке и КАЖДОМУ изделию (RAMAID) конструкции:
       • для деталей створки (PROFILTYPE = 2) — только фурнитура ИМЕННО этой створки;
-      • для рамы / импоста / штульпа / порога — сводка по всем створкам слева направо
-        (например: «ПО – Лв / ПО – Пр»), а при одной створке или одинаковом открывании — одна запись;
-      • для глухих конструкций без створок — поля остаются пустыми.
-    Возвращает множество ключей (ZAKNUM, KON_INT), по которым BASE8/BASE7 были успешно обработаны.
+      • для рамы / импоста / штульпа / порога — только фурнитура створок ЭТОГО ЖЕ изделия (RAMAID)
+        слева направо (для створочного импоста внутри одной створки — только этой створки);
+      • для рам и импостов глухих изделий (глухарей, где у RAMAID нет створок) и глухих конструкций —
+        фурнитура НЕ печатается (поля остаются пустыми).
+    Возвращает множество id(part) для деталей, по которым фурнитура окончательно определена
+    (чтобы резервный CCALC_FRN / frn_map не перезаписывал глухари чужой фурнитурой).
     """
-    resolved_keys = set()
+    resolved_part_ids = set()
     if not parts:
-        return resolved_keys
+        return resolved_part_ids
 
     zaknums = sorted({
         clean_str(p.get('ZAKNUM')) for p in parts
         if clean_str(p.get('ZAKNUM')) and clean_str(p.get('ZAKNUM')) != 'DEMO-123'
     })
     if not zaknums:
-        return resolved_keys
+        return resolved_part_ids
 
     conn_s = None
     try:
@@ -509,7 +706,7 @@ def _attach_hardware_from_base8(parts):
             cur_s.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`BASE8`")
             b8_cols = {c['Field'].upper(): c['Field'] for c in cur_s.fetchall()}
             if not b8_cols:
-                return resolved_keys
+                return resolved_part_ids
 
             b8_sel = [
                 f"`{b8_cols['ZAKNUM']}` AS ZAKNUM" if 'ZAKNUM' in b8_cols else "'' AS ZAKNUM",
@@ -531,11 +728,16 @@ def _attach_hardware_from_base8(parts):
             b8_by_kon_obj = {}     # (zk, k_val, rama_id, obj_id) -> best row
             b8_all_by_kon = {}     # (zk, k_val) -> list of rows
 
-            sashes = {}            # (zk, k_val, izd, rama_id, obj_id) -> {'bars': [...], 'min_x': float, 'cds': set}
+            sashes = {}            # (zk, k_val, izd, rama_id, obj_id) -> {'bars': [...], 'min_x': float, 'bbox': ..., 'cds': set}
             b7_bc_to_sash = {}     # (zk, bc_norm) -> skey
             b7_el_to_sash = {}     # (zk, k_val, izd, elem_id) -> skey
             b7_cd_to_sash = {}     # (zk, k_val, cd_base) -> skey
-            b7_has_kon = set()     # (zk, k_val)
+            b7_bc_to_rama = {}     # (zk, bc_norm) -> rama_id
+            b7_el_to_rama = {}     # (zk, k_val, izd, elem_id) -> rama_id
+            b7_el_to_rama_any = {} # (zk, k_val, elem_id) -> rama_id
+            b7_bc_to_mid = {}      # (zk, bc_norm) -> (mx, my) для створочных импостов
+            b7_el_to_mid = {}      # (zk, k_val, izd, elem_id) -> (mx, my)
+            b7_has_kon = set()     # (zk, k_val) — любая конструкция, присутствующая в BASE7 (в т.ч. глухари)
 
             chunk_size = 200
             for start in range(0, len(zaknums), chunk_size):
@@ -576,12 +778,13 @@ def _attach_hardware_from_base8(parts):
                             rk_o = (zk, kv, rama_8 if rama_8 is not None else 0, obj_8)
                             b8_by_kon_obj[rk_o] = _merge_b8_best(b8_by_kon_obj.get(rk_o), r8)
 
-                # 2. Загружаем все створки (PROFILTYPE=2) из BASE7 для точной группировки деталей одной створки
+                # 2. Загружаем профили (1=рама, 2=створка, 3=импост) из BASE7:
+                #    фиксируем наличие конструкции (включая глухари), точный RAMAID и группируем створки
                 cur_s.execute(
                     f"SELECT ZAKNUM, KONID, KONNUM, NUMIZDELIE, RAMAID, OBJID, ELEMID, "
-                    f"BARCODE, CODE_DETAL, ORIENT, RUCHKA, OPENTYPE, GEOMETRY, GEOMETRYB "
+                    f"PROFILTYPE, BARCODE, CODE_DETAL, ORIENT, RUCHKA, OPENTYPE, GEOMETRY, GEOMETRYB "
                     f"FROM `{SRC_DB}`.`BASE7` "
-                    f"WHERE ZAKNUM IN ({ph}) AND PROFILTYPE = 2 "
+                    f"WHERE ZAKNUM IN ({ph}) AND PROFILTYPE IN (1, 2, 3) "
                     f"AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%уплотн%'",
                     tuple(chunk),
                 )
@@ -602,12 +805,38 @@ def _attach_hardware_from_base8(parts):
                     rama_id = _to_int_safe(b7.get('RAMAID')) or 0
                     obj_id = _to_int_safe(b7.get('OBJID')) or 0
                     el = _to_int_safe(b7.get('ELEMID'))
+                    ptype = _to_int_safe(b7.get('PROFILTYPE')) or 0
                     bc_norm = _norm_bc(b7.get('BARCODE'))
                     cd_base = _norm_cd_base(b7.get('CODE_DETAL'))
 
+                    for kv in k_aliases:
+                        b7_has_kon.add((zk, kv))
+                    if bc_norm and rama_id > 0:
+                        b7_bc_to_rama[(zk, bc_norm)] = rama_id
+                    if el is not None and rama_id > 0:
+                        for kv in k_aliases:
+                            b7_el_to_rama[(zk, kv, izd, el)] = rama_id
+                            b7_el_to_rama_any.setdefault((zk, kv, el), rama_id)
+
+                    pts = parse_geometry_points(b7.get('GEOMETRY')) or parse_geometry_points(b7.get('GEOMETRYB'))
+
+                    if ptype == 3 and pts:
+                        mid = (
+                            sum(pt[0] for pt in pts) / len(pts),
+                            sum(pt[1] for pt in pts) / len(pts),
+                        )
+                        if bc_norm:
+                            b7_bc_to_mid[(zk, bc_norm)] = mid
+                        if el is not None:
+                            for kv in k_aliases:
+                                b7_el_to_mid[(zk, kv, izd, el)] = mid
+
+                    if ptype != 2:
+                        continue
+
                     skey = (zk, k_primary, izd, rama_id, obj_id)
                     slot = sashes.setdefault(skey, {
-                        'bars': [], 'cds': set(), 'min_x': None, 'k_aliases': k_aliases,
+                        'bars': [], 'cds': set(), 'min_x': None, 'bbox': None, 'k_aliases': k_aliases,
                         'zk': zk, 'k_primary': k_primary, 'izd': izd, 'rama_id': rama_id, 'obj_id': obj_id,
                     })
                     slot['bars'].append(b7)
@@ -620,18 +849,26 @@ def _attach_hardware_from_base8(parts):
                     if el is not None:
                         for kv in k_aliases:
                             b7_el_to_sash[(zk, kv, izd, el)] = skey
-                    for kv in k_aliases:
-                        b7_has_kon.add((zk, kv))
 
-                    pts = parse_geometry_points(b7.get('GEOMETRY')) or parse_geometry_points(b7.get('GEOMETRYB'))
                     if pts:
-                        mx = min(pt[0] for pt in pts)
+                        xs_p = [pt[0] for pt in pts]
+                        ys_p = [pt[1] for pt in pts]
+                        mx, my, Mx, My = min(xs_p), min(ys_p), max(xs_p), max(ys_p)
                         if slot['min_x'] is None or mx < slot['min_x']:
                             slot['min_x'] = mx
+                        if slot['bbox'] is None:
+                            slot['bbox'] = [mx, my, Mx, My]
+                        else:
+                            bb = slot['bbox']
+                            bb[0] = min(bb[0], mx)
+                            bb[1] = min(bb[1], my)
+                            bb[2] = max(bb[2], Mx)
+                            bb[3] = max(bb[3], My)
 
         # 3. Определяем точную запись (NAME, TYPENAME, NAPRNAME) для КАЖДОЙ створки
         sash_frn = {}
         sashes_by_kon_izd = {}
+        sashes_by_kon_izd_rama = {}
         sashes_by_kon_ro = {}
 
         for skey, slot in sashes.items():
@@ -670,6 +907,7 @@ def _attach_hardware_from_base8(parts):
 
             for kv in slot['k_aliases']:
                 sashes_by_kon_izd.setdefault((zk, kv, izd), []).append(skey)
+                sashes_by_kon_izd_rama.setdefault((zk, kv, izd, rama_id), []).append(skey)
                 sashes_by_kon_ro.setdefault((zk, kv, rama_id, obj_id), []).append((izd, skey))
 
         # 3b. Если для копии NUMIZDELIE > 1 не нашлась запись BASE8 по её CODE_DETAL — берём от min(NUMIZDELIE)
@@ -744,7 +982,6 @@ def _attach_hardware_from_base8(parts):
                 continue
 
             izd = _to_int_safe(p.get('NUMIZDELIE')) or 1
-            rama_id = _to_int_safe(p.get('RAMAID')) or 0
             obj_id = _to_int_safe(p.get('OBJID')) or 0
             el = _to_int_safe(p.get('ELEMID'))
             bc_norm = _norm_bc(p.get('DETAL'))
@@ -753,8 +990,20 @@ def _attach_hardware_from_base8(parts):
             gri = clean_str(p.get('GRI')).lower()
             is_sash_part = (ptype == 2) or (gri == 's')
 
+            rama_id = _to_int_safe(p.get('RAMAID')) or 0
+            if rama_id == 0:
+                if bc_norm and (zk, bc_norm) in b7_bc_to_rama:
+                    rama_id = b7_bc_to_rama[(zk, bc_norm)]
+                elif el is not None and (zk, kv, izd, el) in b7_el_to_rama:
+                    rama_id = b7_el_to_rama[(zk, kv, izd, el)]
+                elif el is not None and (zk, kv, el) in b7_el_to_rama_any:
+                    rama_id = b7_el_to_rama_any[(zk, kv, el)]
+
             chosen = None
+            has_unit_sashes = False
+
             if is_sash_part:
+                has_unit_sashes = True
                 skey = None
                 if bc_norm:
                     skey = b7_bc_to_sash.get((zk, bc_norm))
@@ -788,26 +1037,48 @@ def _attach_hardware_from_base8(parts):
                         if inf_t or inf_n:
                             chosen = ('', inf_t, inf_n)
             else:
-                sk_list = sashes_by_kon_izd.get((zk, kv, izd), [])
+                # Рама / импост / штульп / порог: берём ТОЛЬКО створки ЭТОГО ЖЕ изделия (rama_id)!
+                sk_list = sashes_by_kon_izd_rama.get((zk, kv, izd, rama_id), [])
                 if not sk_list:
-                    same_kon = [
-                        (i_v, sl) for (z_k, k_v, i_v), sl in sashes_by_kon_izd.items()
-                        if z_k == zk and k_v == kv and sl
+                    same_kon_rama = [
+                        (i_v, sl) for (z_k, k_v, i_v, r_v), sl in sashes_by_kon_izd_rama.items()
+                        if z_k == zk and k_v == kv and r_v == rama_id and sl
                     ]
-                    if same_kon:
-                        same_kon.sort(key=lambda x: x[0])
-                        sk_list = same_kon[0][1]
+                    if same_kon_rama:
+                        same_kon_rama.sort(key=lambda x: x[0])
+                        sk_list = same_kon_rama[0][1]
+
+                # Для створочного импоста (строго внутри контура одной створки) — только фурнитура этой створки
+                if len(sk_list) > 1 and (ptype == 3 or gri == '3'):
+                    m_low = clean_str(p.get('MATNAME')).lower()
+                    if 'штульп' not in m_low and 'порог' not in m_low:
+                        mid = (
+                            b7_bc_to_mid.get((zk, bc_norm)) if bc_norm else None
+                        ) or (
+                            b7_el_to_mid.get((zk, kv, izd, el)) if el is not None else None
+                        )
+                        if mid is not None:
+                            for sk in sk_list:
+                                bb = sashes[sk].get('bbox')
+                                if bb and (bb[0] + 10.0) <= mid[0] <= (bb[2] - 10.0) and (bb[1] + 10.0) <= mid[1] <= (bb[3] - 10.0):
+                                    sk_list = [sk]
+                                    break
+
                 if sk_list:
+                    has_unit_sashes = True
                     chosen = _summarize_sashes(sk_list)
 
             if chosen is not None:
                 p['FRN_NAME'], p['FRN_TYPENAME'], p['FRN_NAPRNAME'] = chosen
-                resolved_keys.add((zk, kv))
-            elif (zk, kv) in b7_has_kon and (zk, kv) not in b8_all_by_kon:
-                resolved_keys.add((zk, kv))
-            elif is_sash_part and (zk, kv) in b8_all_by_kon:
+                resolved_part_ids.add(id(p))
+            elif (not has_unit_sashes) and ((zk, kv) in b7_has_kon):
+                # Глухое изделие (глухарь без створок) — фурнитуру не печатаем и блокируем CCALC_FRN fallback
                 p['FRN_NAME'], p['FRN_TYPENAME'], p['FRN_NAPRNAME'] = '', '', ''
-                resolved_keys.add((zk, kv))
+                resolved_part_ids.add(id(p))
+            elif (zk, kv) in b8_all_by_kon:
+                # BASE8 по конструкции присутствует, но на эту створку/изделие фурнитуры нет
+                p['FRN_NAME'], p['FRN_TYPENAME'], p['FRN_NAPRNAME'] = '', '', ''
+                resolved_part_ids.add(id(p))
     except Exception as e:
         print(f"⚠ Ошибка чтения фурнитуры BASE8: {e}")
     finally:
@@ -816,8 +1087,7 @@ def _attach_hardware_from_base8(parts):
                 conn_s.close()
             except Exception:
                 pass
-    return resolved_keys
-
+    return resolved_part_ids
 
 def _is_door_sash(sash_bars, open_info=None):
     for p, _poly, _base in sash_bars:
@@ -1722,17 +1992,14 @@ def _enrich_parts_from_workshop(cur_ws, parts):
         p['FRN_TYPENAME'] = ''
         p['FRN_NAPRNAME'] = ''
 
-    # Привязываем фурнитуру и вид открывания СТРОГО по створке из CCALC.BASE8 + BASE7
-    resolved_frn_keys = _attach_hardware_from_base8(parts)
+    # Привязываем фурнитуру и вид открывания строго по створке и своему изделию (RAMAID) из BASE8 + BASE7
+    resolved_part_ids = _attach_hardware_from_base8(parts)
 
-    # Резерв: CCALC_FRN используется только если для (ZAKNUM, KONID) нет данных в BASE8/BASE7
+    # Резерв: CCALC_FRN используется только если по детали нет данных ни в BASE8, ни в BASE7
     for p in parts:
-        zk_p = clean_str(p.get('ZAKNUM'))
-        kv_p = _to_int_safe(p.get('KONID'))
-        if kv_p is None:
-            kv_p = _to_int_safe(p.get('KONNUM'))
-        if (zk_p, kv_p) in resolved_frn_keys:
+        if id(p) in resolved_part_ids:
             continue
+        zk_p = clean_str(p.get('ZAKNUM'))
         f = frn_map.get((zk_p, p.get('KONID')), {})
         if f:
             p['FRN_NAME'] = f.get('NAME')
@@ -2105,12 +2372,11 @@ def fetch_parts(zaknums):
                     p['FRN_NAPRNAME'] = ''
                     p['SEAL_COLOR'] = seal_map.get(k)
                     p['STAP_NAME'] = stap_map.get(k)
-            resolved_frn_keys = _attach_hardware_from_base8(parts)
+            resolved_part_ids = _attach_hardware_from_base8(parts)
             for p in parts:
-                zk_p = clean_str(p.get('ZAKNUM'))
-                kv_p = _to_int_safe(p.get('KONID'))
-                if (zk_p, kv_p) in resolved_frn_keys:
+                if id(p) in resolved_part_ids:
                     continue
+                zk_p = clean_str(p.get('ZAKNUM'))
                 f8 = frn_map.get((zk_p, p.get('KONID')), {})
                 if f8:
                     p['FRN_NAME'] = f8.get('NAME')
@@ -3063,10 +3329,19 @@ class LayoutEditorWindow:
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
 
+        def _on_wheel(ev):
+            if ev.delta:
+                canvas.yview_scroll(int(-1 * (ev.delta / 120)), 'units')
+        canvas.bind('<MouseWheel>', _on_wheel)
+        self.frame.bind('<MouseWheel>', _on_wheel)
+
         self.vars = {}
         for row, (key, title) in enumerate(LAYOUT_LABELS.items()):
-            ttk.Label(self.frame, text=title).grid(row=row, column=0, sticky='w', pady=2, padx=4)
-            var = tk.DoubleVar(value=float(LAYOUT[key]))
+            lbl = ttk.Label(self.frame, text=title)
+            lbl.grid(row=row, column=0, sticky='w', pady=2, padx=4)
+            lbl.bind('<MouseWheel>', _on_wheel)
+            init_val = int(LAYOUT[key]) if key in INT_KEYS else round(float(LAYOUT[key]), 2)
+            var = tk.StringVar(value=str(init_val))
             self.vars[key] = var
             if key in ('vec_line_w', 'vec_open_line_w'):
                 from_, to_, step = 0.2, 2.5, 0.05
@@ -3087,6 +3362,16 @@ class LayoutEditorWindow:
             )
             sp.grid(row=row, column=1, sticky='e', pady=2, padx=4)
             sp.bind('<Return>', lambda e: self.apply_live())
+            sp.bind('<FocusOut>', lambda e: self.apply_live())
+
+        self.lbl_path = ttk.Label(
+            self.win,
+            text=f'Файл макета: {LAYOUT_FILE}',
+            font=('Segoe UI', 8),
+            foreground='#475569',
+            padding=(10, 2),
+        )
+        self.lbl_path.pack(side=tk.BOTTOM, fill=tk.X)
 
         bar = ttk.Frame(self.win, padding=8)
         bar.pack(side=tk.BOTTOM, fill=tk.X)
@@ -3097,21 +3382,30 @@ class LayoutEditorWindow:
     def apply_live(self):
         for k, var in self.vars.items():
             try:
-                v = var.get()
-                LAYOUT[k] = int(v) if k in INT_KEYS else round(float(v), 2)
-            except tk.TclError:
+                raw_s = str(var.get()).replace(',', '.').strip()
+                if not raw_s:
+                    continue
+                v = float(raw_s)
+                LAYOUT[k] = int(round(v)) if k in INT_KEYS else round(v, 2)
+            except (tk.TclError, ValueError):
                 pass
         self.on_change()
 
     def save(self):
         self.apply_live()
-        save_layout()
-        messagebox.showinfo('Сохранено', f'Макет сохранен в {LAYOUT_FILE.name}', parent=self.win)
+        try:
+            saved_path = save_layout()
+        except Exception as e:
+            messagebox.showerror('Ошибка сохранения макета', str(e), parent=self.win)
+            return
+        self.lbl_path.configure(text=f'Файл макета: {saved_path}')
+        messagebox.showinfo('Сохранено', f'Макет сохранён:\n{saved_path}', parent=self.win)
 
     def reset(self):
         LAYOUT.update(DEFAULT_LAYOUT)
         for k, var in self.vars.items():
-            var.set(LAYOUT[k])
+            init_val = int(LAYOUT[k]) if k in INT_KEYS else round(float(LAYOUT[k]), 2)
+            var.set(str(init_val))
         self.on_change()
 
 
