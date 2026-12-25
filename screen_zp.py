@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 25: screen_zp.py (Версия 3.6 — сортировка по умолчанию по «Дата заявки» на всех 3 вкладках ЗП)
+Модуль 25: screen_zp.py (Версия 3.7 — накопительная фильтрация на всех 3 вкладках ЗП)
 Экран раздела «ЗП» (ZPFrame) для ERP управления производством ПВХ.
 Изменения v1.5:
   - Строка автосуммы «СУММА» вынесена в отдельный закреплённый внизу таблицы виджет
@@ -16,7 +16,7 @@ from datetime import date, datetime
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 
-from access_table_menu import eval_column_filter, show_access_cell_menu, show_base3_materials_dialog
+from access_table_menu import eval_column_filter, format_filter_short, merge_column_filter, show_access_cell_menu, show_base3_materials_dialog
 from config_db import MIN_SHIP_DATE, parse_db_date, format_date_obj, clean_str, ToolTip
 import zp_engine as ze
 import zp_izdel_engine as zie
@@ -1010,7 +1010,11 @@ class ZPConstructionsTab(ttk.Frame):
                     else:
                         disp_picked = [EMPTY_FILTER_LBL if k == "" else k for k in sorted(picked)]
                         raw_lbl = ", ".join(disp_picked[:3]) + ("..." if len(disp_picked) > 3 else "")
-                        self.column_filters[col_id] = {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"}
+                        self.column_filters[col_id] = merge_column_filter(
+                            self.column_filters.get(col_id),
+                            {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"},
+                            replace_same_in=True,
+                        )
                 elif op == "between":
                     d1 = parse_db_date(w_d1.get().strip())
                     d2 = parse_db_date(w_d2.get().strip())
@@ -1019,18 +1023,22 @@ class ZPConstructionsTab(ttk.Frame):
                         return
                     if d1 > d2:
                         d1, d2 = d2, d1
-                    self.column_filters[col_id] = {
-                        "op": "between", "value": (d1, d2),
-                        "raw": f"{format_date_obj(d1)}..{format_date_obj(d2)}", "label": "Период",
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {
+                            "op": "between", "value": (d1, d2),
+                            "raw": f"{format_date_obj(d1)}..{format_date_obj(d2)}", "label": "Период",
+                        },
+                    )
                 else:
                     d1 = parse_db_date(w_d1.get().strip())
                     if not d1:
                         messagebox.showwarning("Дата", "Некорректный формат даты.", parent=dlg)
                         return
-                    self.column_filters[col_id] = {
-                        "op": op, "value": d1, "raw": format_date_obj(d1), "label": var_mode.get(),
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": op, "value": d1, "raw": format_date_obj(d1), "label": var_mode.get()},
+                    )
                 self._render_rows()
                 dlg.destroy()
                 self.tree.focus_set()
@@ -1123,9 +1131,16 @@ class ZPConstructionsTab(ttk.Frame):
                 elif picked:
                     disp_picked = [EMPTY_FILTER_LBL if k == "" else k for k in sorted(picked, key=self._natural_zp_key)]
                     raw_lbl = ", ".join(disp_picked[:3]) + ("..." if len(disp_picked) > 3 else "")
-                    self.column_filters[col_id] = {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"}
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"},
+                        replace_same_in=True,
+                    )
                 elif q_txt:
-                    self.column_filters[col_id] = {"op": "contains", "value": q_txt.lower(), "raw": q_txt, "label": "Содержит"}
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": "contains", "value": q_txt.lower(), "raw": q_txt, "label": "Содержит"},
+                    )
                 else:
                     self.column_filters.pop(col_id, None)
                 self._render_rows()
@@ -1164,7 +1179,7 @@ class ZPConstructionsTab(ttk.Frame):
         self._render_rows(preserve_selection_ids=sel_ids)
 
     def _apply_access_filter(self, col_id, flt_dict):
-        self.column_filters[col_id] = flt_dict
+        self.column_filters[col_id] = merge_column_filter(self.column_filters.get(col_id), flt_dict)
         self._render_rows()
 
     def _render_rows(self, preserve_selection_ids=None, highlight_zaknums=None):
@@ -1184,7 +1199,7 @@ class ZPConstructionsTab(ttk.Frame):
 
         if self.column_filters:
             flt_parts = [
-                f"{title_by_col.get(cid, cid)}: {flt.get('raw') or flt.get('label', '')}"
+                f"{title_by_col.get(cid, cid)}: {format_filter_short(flt)}"
                 for cid, flt in self.column_filters.items()
             ]
             self.lbl_active_filters.configure(text="Фильтры: " + "  |  ".join(flt_parts))
@@ -1832,12 +1847,12 @@ class ZPConstructionsTab(ttk.Frame):
                 foreground="#15803d",
             )
         else:
-            self.column_filters[col_key] = {
-                "op": "in",
-                "value": {target_str},
-                "raw": disp_lbl,
-                "label": "Выбрано",
-            }
+            new_day_flt = (
+                {"op": "eq", "value": target_dt, "raw": disp_lbl, "label": "="}
+                if target_dt is not None
+                else {"op": "empty", "value": None, "raw": disp_lbl, "label": ""}
+            )
+            self.column_filters[col_key] = merge_column_filter(cur_flt, new_day_flt)
             self._render_rows()
             self.tree.focus_set()
             self.lbl_status.configure(
@@ -3010,9 +3025,20 @@ class ZPIzdelTab(ttk.Frame):
             if col_id in IZDEL_DATE_FILTER_COLS:
                 if not eval_column_filter(row.get(col_id), flt, col_type="date"):
                     return False
-            elif col_id == "ITEM_LABEL" and op == "in" and isinstance(target, set) and target.issubset({"Рама", "Створка"}):
+            elif col_id == "ITEM_LABEL":
                 raw_grp = "Рама" if clean_str(row.get("ITEM_TYPE")).upper() == "RAMA" else "Створка"
-                if raw_grp not in target:
+                def _match_item_lbl(f_obj):
+                    f_op = f_obj.get("op")
+                    f_val = f_obj.get("value")
+                    if f_op == "and":
+                        return all(_match_item_lbl(s) for s in (f_val or ()))
+                    if f_op == "or":
+                        subs = f_val or ()
+                        return any(_match_item_lbl(s) for s in subs) if subs else True
+                    if f_op == "in" and isinstance(f_val, set) and f_val.issubset({"Рама", "Створка"}):
+                        return raw_grp in f_val
+                    return eval_column_filter(row.get(col_id), f_obj, col_type="text")
+                if not _match_item_lbl(flt):
                     return False
             elif fmt_map.get(col_id) in ("int", "f2", "f3"):
                 if not eval_column_filter(row.get(col_id), flt, col_type="number"):
@@ -3183,10 +3209,14 @@ class ZPIzdelTab(ttk.Frame):
                         self.column_filters.pop(col_id, None)
                     else:
                         disp_p = [EMPTY_FILTER_LBL if k == "" else k for k in sorted(picked)]
-                        self.column_filters[col_id] = {
-                            "op": "in", "value": picked,
-                            "raw": ", ".join(disp_p[:3]) + ("..." if len(disp_p) > 3 else ""), "label": "Выбрано",
-                        }
+                        self.column_filters[col_id] = merge_column_filter(
+                            self.column_filters.get(col_id),
+                            {
+                                "op": "in", "value": picked,
+                                "raw": ", ".join(disp_p[:3]) + ("..." if len(disp_p) > 3 else ""), "label": "Выбрано",
+                            },
+                            replace_same_in=True,
+                        )
                 elif op == "between":
                     d1, d2 = parse_db_date(w_d1.get().strip()), parse_db_date(w_d2.get().strip())
                     if not d1 or not d2:
@@ -3194,16 +3224,22 @@ class ZPIzdelTab(ttk.Frame):
                         return
                     if d1 > d2:
                         d1, d2 = d2, d1
-                    self.column_filters[col_id] = {
-                        "op": "between", "value": (d1, d2),
-                        "raw": f"{format_date_obj(d1)}..{format_date_obj(d2)}", "label": "Период",
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {
+                            "op": "between", "value": (d1, d2),
+                            "raw": f"{format_date_obj(d1)}..{format_date_obj(d2)}", "label": "Период",
+                        },
+                    )
                 else:
                     d1 = parse_db_date(w_d1.get().strip())
                     if not d1:
                         messagebox.showwarning("Дата", "Некорректная дата.", parent=dlg)
                         return
-                    self.column_filters[col_id] = {"op": op, "value": d1, "raw": format_date_obj(d1), "label": var_mode.get()}
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": op, "value": d1, "raw": format_date_obj(d1), "label": var_mode.get()},
+                    )
                 self._render_rows()
                 dlg.destroy()
                 self.tree.focus_set()
@@ -3288,12 +3324,19 @@ class ZPIzdelTab(ttk.Frame):
                     self.column_filters.pop(col_id, None)
                 elif picked:
                     disp_p = [EMPTY_FILTER_LBL if k == "" else k for k in sorted(picked, key=self._natural_key)]
-                    self.column_filters[col_id] = {
-                        "op": "in", "value": picked,
-                        "raw": ", ".join(disp_p[:3]) + ("..." if len(disp_p) > 3 else ""), "label": "Выбрано",
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {
+                            "op": "in", "value": picked,
+                            "raw": ", ".join(disp_p[:3]) + ("..." if len(disp_p) > 3 else ""), "label": "Выбрано",
+                        },
+                        replace_same_in=True,
+                    )
                 elif qt:
-                    self.column_filters[col_id] = {"op": "contains", "value": qt.lower(), "raw": qt, "label": "Содержит"}
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": "contains", "value": qt.lower(), "raw": qt, "label": "Содержит"},
+                    )
                 else:
                     self.column_filters.pop(col_id, None)
                 self._render_rows()
@@ -3330,7 +3373,7 @@ class ZPIzdelTab(ttk.Frame):
         self._render_rows(preserve_selection_ids=sel_ids)
 
     def _apply_access_filter(self, col_id, flt_dict):
-        self.column_filters[col_id] = flt_dict
+        self.column_filters[col_id] = merge_column_filter(self.column_filters.get(col_id), flt_dict)
         self._render_rows()
 
     def _render_rows(self, preserve_selection_ids=None, highlight_zaknums=None):
@@ -3346,7 +3389,7 @@ class ZPIzdelTab(ttk.Frame):
             self.tree.heading(cid, text=flt_mark + base_title + arrow)
 
         if self.column_filters:
-            flt_parts = [f"{title_by_col.get(cid, cid)}: {flt.get('raw') or flt.get('label', '')}" for cid, flt in self.column_filters.items()]
+            flt_parts = [f"{title_by_col.get(cid, cid)}: {format_filter_short(flt)}" for cid, flt in self.column_filters.items()]
             self.lbl_active_filters.configure(text="Фильтры: " + "  |  ".join(flt_parts))
         else:
             self.lbl_active_filters.configure(text="")
@@ -3813,14 +3856,26 @@ class ZPIzdelTab(ttk.Frame):
         disp_lbl = target_str if target_str else EMPTY_FILTER_LBL
 
         cur_flt = self.column_filters.get(col_key)
-        is_same = bool(cur_flt and cur_flt.get("op") == "in" and cur_flt.get("value") == {target_str})
+        is_same = bool(
+            cur_flt
+            and (
+                (cur_flt.get("op") == "in" and cur_flt.get("value") == {target_str})
+                or (cur_flt.get("op") == "eq" and target_dt is not None and cur_flt.get("value") == target_dt)
+                or (cur_flt.get("op") == "empty" and target_dt is None)
+            )
+        )
         if is_same:
             self.column_filters.pop(col_key, None)
             self._render_rows()
             self.tree.focus_set()
             self.lbl_status.configure(text=f"✕ Снят фильтр «{col_title}» — показано {len(self.rows_displayed)} стр.", foreground="#15803d")
         else:
-            self.column_filters[col_key] = {"op": "in", "value": {target_str}, "raw": disp_lbl, "label": "Выбрано"}
+            new_day_flt = (
+                {"op": "eq", "value": target_dt, "raw": disp_lbl, "label": "="}
+                if target_dt is not None
+                else {"op": "empty", "value": None, "raw": disp_lbl, "label": ""}
+            )
+            self.column_filters[col_key] = merge_column_filter(cur_flt, new_day_flt)
             self._render_rows()
             self.tree.focus_set()
             self.lbl_status.configure(text=f"🔍 Фильтр «{col_title}» = {disp_lbl}: показано {len(self.rows_displayed)} стр. (мышь / Ctrl+A)", foreground="#1d4ed8")
@@ -4795,10 +4850,14 @@ class ZPNowTab(ttk.Frame):
                         self.column_filters.pop(col_id, None)
                     else:
                         disp_p = [EMPTY_FILTER_LBL if k == "" else k for k in sorted(picked)]
-                        self.column_filters[col_id] = {
-                            "op": "in", "value": picked,
-                            "raw": ", ".join(disp_p[:3]) + ("..." if len(disp_p) > 3 else ""), "label": "Выбрано",
-                        }
+                        self.column_filters[col_id] = merge_column_filter(
+                            self.column_filters.get(col_id),
+                            {
+                                "op": "in", "value": picked,
+                                "raw": ", ".join(disp_p[:3]) + ("..." if len(disp_p) > 3 else ""), "label": "Выбрано",
+                            },
+                            replace_same_in=True,
+                        )
                 elif op == "between":
                     d1, d2 = parse_db_date(w_d1.get().strip()), parse_db_date(w_d2.get().strip())
                     if not d1 or not d2:
@@ -4806,16 +4865,22 @@ class ZPNowTab(ttk.Frame):
                         return
                     if d1 > d2:
                         d1, d2 = d2, d1
-                    self.column_filters[col_id] = {
-                        "op": "between", "value": (d1, d2),
-                        "raw": f"{format_date_obj(d1)}..{format_date_obj(d2)}", "label": "Период",
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {
+                            "op": "between", "value": (d1, d2),
+                            "raw": f"{format_date_obj(d1)}..{format_date_obj(d2)}", "label": "Период",
+                        },
+                    )
                 else:
                     d1 = parse_db_date(w_d1.get().strip())
                     if not d1:
                         messagebox.showwarning("Дата", "Некорректная дата.", parent=dlg)
                         return
-                    self.column_filters[col_id] = {"op": op, "value": d1, "raw": format_date_obj(d1), "label": var_mode.get()}
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": op, "value": d1, "raw": format_date_obj(d1), "label": var_mode.get()},
+                    )
                 self._render_rows()
                 dlg.destroy()
                 self.tree.focus_set()
@@ -4896,12 +4961,19 @@ class ZPNowTab(ttk.Frame):
                     self.column_filters.pop(col_id, None)
                 elif picked:
                     disp_p = [EMPTY_FILTER_LBL if k == "" else k for k in sorted(picked, key=self._natural_key)]
-                    self.column_filters[col_id] = {
-                        "op": "in", "value": picked,
-                        "raw": ", ".join(disp_p[:3]) + ("..." if len(disp_p) > 3 else ""), "label": "Выбрано",
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {
+                            "op": "in", "value": picked,
+                            "raw": ", ".join(disp_p[:3]) + ("..." if len(disp_p) > 3 else ""), "label": "Выбрано",
+                        },
+                        replace_same_in=True,
+                    )
                 elif qt:
-                    self.column_filters[col_id] = {"op": "contains", "value": qt.lower(), "raw": qt, "label": "Содержит"}
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": "contains", "value": qt.lower(), "raw": qt, "label": "Содержит"},
+                    )
                 else:
                     self.column_filters.pop(col_id, None)
                 self._render_rows()
@@ -4938,7 +5010,7 @@ class ZPNowTab(ttk.Frame):
         self._render_rows(preserve_selection_ids=sel_ids)
 
     def _apply_access_filter(self, col_id, flt_dict):
-        self.column_filters[col_id] = flt_dict
+        self.column_filters[col_id] = merge_column_filter(self.column_filters.get(col_id), flt_dict)
         self._render_rows()
 
     def _render_rows(self, preserve_selection_ids=None, highlight_zaknums=None):
@@ -4951,7 +5023,7 @@ class ZPNowTab(ttk.Frame):
             self.tree.heading(cid, text=flt_mark + base_title + arrow)
 
         if self.column_filters:
-            flt_parts = [f"{title_by_col.get(cid, cid)}: {flt.get('raw') or flt.get('label', '')}" for cid, flt in self.column_filters.items()]
+            flt_parts = [f"{title_by_col.get(cid, cid)}: {format_filter_short(flt)}" for cid, flt in self.column_filters.items()]
             self.lbl_active_filters.configure(text="Фильтры: " + "  |  ".join(flt_parts))
         else:
             self.lbl_active_filters.configure(text="")
@@ -5357,14 +5429,26 @@ class ZPNowTab(ttk.Frame):
             target_str = format_date_obj(target_dt) if target_dt else ""
             disp_lbl = target_str if target_str else EMPTY_FILTER_LBL
             cur_flt = self.column_filters.get(col_key)
-            is_same = bool(cur_flt and cur_flt.get("op") == "in" and cur_flt.get("value") == {target_str})
+            is_same = bool(
+                cur_flt
+                and (
+                    (cur_flt.get("op") == "in" and cur_flt.get("value") == {target_str})
+                    or (cur_flt.get("op") == "eq" and target_dt is not None and cur_flt.get("value") == target_dt)
+                    or (cur_flt.get("op") == "empty" and target_dt is None)
+                )
+            )
             if is_same:
                 self.column_filters.pop(col_key, None)
                 self._render_rows()
                 self.tree.focus_set()
                 self.lbl_status.configure(text=f"✕ Снят фильтр «{col_title}» — показано {len(self.rows_displayed)} констр.", foreground="#15803d")
             else:
-                self.column_filters[col_key] = {"op": "in", "value": {target_str}, "raw": disp_lbl, "label": "Выбрано"}
+                new_day_flt = (
+                    {"op": "eq", "value": target_dt, "raw": disp_lbl, "label": "="}
+                    if target_dt is not None
+                    else {"op": "empty", "value": None, "raw": disp_lbl, "label": ""}
+                )
+                self.column_filters[col_key] = merge_column_filter(cur_flt, new_day_flt)
                 self._render_rows()
                 self.tree.focus_set()
                 self.lbl_status.configure(text=f"🔍 Фильтр «{col_title}» = {disp_lbl}: показано {len(self.rows_displayed)} констр. (мышь / Ctrl+A)", foreground="#1d4ed8")

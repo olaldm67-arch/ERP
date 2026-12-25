@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 11: screen_workshop.py (Версия 1.4 — контекстное меню MS Access: чертёж, фильтры и сортировка в «Заказы» и «Детали»)
+Модуль 11: screen_workshop.py (Версия 1.5 — накопительная фильтрация и полный сброс фильтров в «Заказы» и «Детали»)
 Экран «ЦЕХ» — анализ таблиц WORKER_TIME и DETAL_TIME в БД `workshop`.
 Изменения v1.3:
   - Для пользователя «Отгрузка» добавлено ограничение отображения заказов на вкладке «Заказы»
@@ -24,7 +24,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 import config_db
-from access_table_menu import eval_column_filter, show_access_cell_menu
+from access_table_menu import eval_column_filter, format_filter_short, merge_column_filter, show_access_cell_menu
 from config_db import (
     SRC_DB,
     DST_DB,
@@ -1217,7 +1217,7 @@ class WorkshopFrame(ttk.Frame):
         ry = y_root if y_root is not None else self.winfo_pointery()
 
         def _apply_f(cid, flt):
-            self.detals_column_filters[cid] = flt
+            self.detals_column_filters[cid] = merge_column_filter(self.detals_column_filters.get(cid), flt)
             self._render_detals_grid()
 
         def _clear_f(cid):
@@ -1259,7 +1259,7 @@ class WorkshopFrame(ttk.Frame):
         for c_idx, flt in self.detals_column_filters.items():
             if 0 <= c_idx < len(self.detals_headers_meta):
                 ct = self.detals_headers_meta[c_idx][0].replace("\n", " ")
-                parts.append(f"{ct}: {flt.get('raw') or flt.get('label', '')}")
+                parts.append(f"{ct}: {format_filter_short(flt)}")
         if parts:
             self.detals_filter_label.config(text="Фильтры: " + " | ".join(parts), fg="#0b4f9c")
             self.btn_reset_detals_filter.config(state=tk.NORMAL)
@@ -1356,7 +1356,7 @@ class WorkshopFrame(ttk.Frame):
             parts.append(f"МАШИНА: {self.orders_machine_filter}")
         for col_id, flt in self.orders_column_filters.items():
             meta_t = next((m[1].replace("\n", " ") for m in self.orders_columns_meta if m[0] == col_id), col_id)
-            parts.append(f"{meta_t}: {flt.get('raw') or flt.get('label', '')}")
+            parts.append(f"{meta_t}: {format_filter_short(flt)}")
         self.orders_active_filters_label.config(text=" | ".join(parts))
 
     def on_orders_double_click(self, row_idx: int, col_idx: int, row_values):
@@ -1451,7 +1451,7 @@ class WorkshopFrame(ttk.Frame):
         ry = y_root if y_root is not None else self.winfo_pointery()
 
         def _apply_f(cid, flt):
-            self.orders_column_filters[cid] = flt
+            self.orders_column_filters[cid] = merge_column_filter(self.orders_column_filters.get(cid), flt)
             self._render_orders_grid()
 
         def _clear_f(cid):
@@ -1800,6 +1800,7 @@ class WorkshopFrame(ttk.Frame):
                 pass
         self.orders_ship_date_filter = None
         self.orders_machine_filter = None
+        self.orders_column_filters.clear()
         self.orders_search_var.set("")
         if self._orders_search_job is not None:
             try:

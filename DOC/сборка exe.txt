@@ -1,1 +1,0 @@
-pyinstaller --onefile --noconsole --clean --collect-all mysql.connector main_erp.py

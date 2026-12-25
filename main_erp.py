@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 4 (Точка входа): main_erp.py (Версия 8.9 — сортировка по умолчанию по столбцу «Дата»)
+Модуль 4 (Точка входа): main_erp.py (Версия 9.0 — накопительная фильтрация по столбцам и датам)
 Главное окно приложения с авторизацией пользователей, разграничением прав доступа
 (CCALC.ERP_USERS по матрице 'роли.xlsx'), режимом «Только просмотр», верхней линейкой
 разделов с меню «Настройки» и информационным экраном «Заказы» (точечная коррекция
@@ -51,7 +51,7 @@ from auth_users import (
 )
 
 step("03.5. Importing access_table_menu")
-from access_table_menu import eval_column_filter, show_access_cell_menu, show_base3_materials_dialog
+from access_table_menu import eval_column_filter, format_filter_short, merge_column_filter, show_access_cell_menu, show_base3_materials_dialog
 
 step("03a. Importing sync_bus")
 import sync_bus
@@ -1614,7 +1614,11 @@ class WindowProductionERP(tk.Tk):
                     else:
                         disp_picked = [EMPTY_DATE_LBL if k == "" else k for k in sorted(picked)]
                         raw_lbl = ", ".join(disp_picked[:3]) + ("..." if len(disp_picked) > 3 else "")
-                        self.column_filters[col_id] = {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"}
+                        self.column_filters[col_id] = merge_column_filter(
+                            self.column_filters.get(col_id),
+                            {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"},
+                            replace_same_in=True,
+                        )
                 elif op == "between":
                     d1 = parse_db_date(w_d1.get().strip())
                     d2 = parse_db_date(w_d2.get().strip())
@@ -1623,18 +1627,24 @@ class WindowProductionERP(tk.Tk):
                         return
                     if d1 > d2:
                         d1, d2 = d2, d1
-                    self.column_filters[col_id] = {
-                        "op": "between", "value": (d1, d2),
-                        "raw": f"{format_date_obj(d1)}..{format_date_obj(d2)}", "label": "Период"
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {
+                            "op": "between", "value": (d1, d2),
+                            "raw": f"{format_date_obj(d1)}..{format_date_obj(d2)}", "label": "Период"
+                        },
+                    )
                 else:
                     d1 = parse_db_date(w_d1.get().strip())
                     if not d1:
                         messagebox.showwarning("Дата", "Некорректный формат даты.", parent=dlg)
                         return
-                    self.column_filters[col_id] = {
-                        "op": op, "value": d1, "raw": format_date_obj(d1), "label": var_mode.get()
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {
+                            "op": op, "value": d1, "raw": format_date_obj(d1), "label": var_mode.get()
+                        },
+                    )
                 self.refresh_orders_tree()
                 dlg.destroy()
 
@@ -1665,7 +1675,7 @@ class WindowProductionERP(tk.Tk):
             init_v1, init_v2 = "", ""
             if cur_flt and cur_flt["op"] == "between":
                 init_v1, init_v2 = str(cur_flt["value"][0]), str(cur_flt["value"][1])
-            elif cur_flt:
+            elif cur_flt and cur_flt.get("op") not in ("and", "or"):
                 init_v1 = cur_flt.get("raw", "")
 
             row_v1 = ttk.Frame(container)
@@ -1717,13 +1727,15 @@ class WindowProductionERP(tk.Tk):
                         return
                     if v1 > v2:
                         v1, v2 = v2, v1
-                    self.column_filters[col_id] = {
-                        "op": "between", "value": (v1, v2), "raw": f"{v1:g}..{v2:g}", "label": "От—до"
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": "between", "value": (v1, v2), "raw": f"{v1:g}..{v2:g}", "label": "От—до"},
+                    )
                 else:
-                    self.column_filters[col_id] = {
-                        "op": op, "value": v1, "raw": f"{v1:g}", "label": var_mode.get()
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": op, "value": v1, "raw": f"{v1:g}", "label": var_mode.get()},
+                    )
                 self.refresh_orders_tree()
                 dlg.destroy()
 
@@ -1801,11 +1813,16 @@ class WindowProductionERP(tk.Tk):
                 elif picked:
                     disp_picked = [EMPTY_LABEL if k == "" else k for k in sorted(picked, key=self._natural_key)]
                     raw_lbl = ", ".join(disp_picked[:3]) + ("..." if len(disp_picked) > 3 else "")
-                    self.column_filters[col_id] = {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"}
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"},
+                        replace_same_in=True,
+                    )
                 elif q_txt:
-                    self.column_filters[col_id] = {
-                        "op": "contains", "value": q_txt.lower(), "raw": q_txt, "label": "Содержит"
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": "contains", "value": q_txt.lower(), "raw": q_txt, "label": "Содержит"},
+                    )
                 else:
                     self.column_filters.pop(col_id, None)
                 self.refresh_orders_tree()
@@ -2729,7 +2746,7 @@ class WindowProductionERP(tk.Tk):
         self.refresh_orders_tree()
 
     def _apply_access_filter(self, col_id, flt_dict):
-        self.column_filters[col_id] = flt_dict
+        self.column_filters[col_id] = merge_column_filter(self.column_filters.get(col_id), flt_dict)
         self.refresh_orders_tree()
 
     @staticmethod
@@ -2868,7 +2885,7 @@ class WindowProductionERP(tk.Tk):
 
         if self.column_filters:
             active_txt = ", ".join(
-                f"{self.col_titles.get(c, c)} ({(f['label'] + ' ' if f.get('label') else '')}{f['raw']})"
+                f"{self.col_titles.get(c, c)} ({format_filter_short(f)})"
                 for c, f in self.column_filters.items()
             )
             self.lbl_vybor_status.configure(
@@ -2987,7 +3004,7 @@ class WindowProductionERP(tk.Tk):
             on_sort=self.sort_by_column_dir,
             on_apply_filter=(None if col_id == "status" else self._apply_access_filter),
             on_clear_col_filter=self._clear_column_filter,
-            on_clear_all_filters=self._clear_all_column_filters,
+            on_clear_all_filters=self.reset_all_filters,
             on_open_list_filter=self._open_column_filter_popup,
             list_filter_label=("📋 Фильтр по статусам (6 квадратов)..." if col_id == "status" else None),
             preview_label=f"🖼 Показать эскизы заказа ({zaknum})",

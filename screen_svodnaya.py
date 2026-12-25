@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 22: screen_svodnaya.py (v1.6 — сортировка по умолчанию по столбцу «Дата» в Очереди и Составе сводной)
+Модуль 22: screen_svodnaya.py (v1.7 — накопительная фильтрация по столбцам и датам во всех таблицах Сводной)
 Экран раздела «Сводная»:
   - Вкладки «Очередь (999)» и «Состав сводной» используют единую таблицу `SvodOrdersTable`
     с колонками, сортировками (ЛКМ по шапке), меню MS Access (ПКМ по ячейке: эскизы, фильтры, сортировка) и
@@ -23,7 +23,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-from access_table_menu import eval_column_filter, show_access_cell_menu, show_base3_materials_dialog
+from access_table_menu import eval_column_filter, format_filter_short, merge_column_filter, show_access_cell_menu, show_base3_materials_dialog
 import config_db
 from config_db import (
     clean_str,
@@ -186,7 +186,7 @@ class PacetNomEditorDialog(tk.Toplevel):
         self._render_tree()
 
     def _apply_access_filter(self, col_id, flt_dict):
-        self.column_filters[col_id] = flt_dict
+        self.column_filters[col_id] = merge_column_filter(self.column_filters.get(col_id), flt_dict)
         self._render_tree()
 
     def _clear_col_filter(self, col_id):
@@ -654,7 +654,7 @@ class SvodOrdersTable(ttk.Frame):
         self.refresh(restore_selection=list(self.tree.selection()))
 
     def _apply_access_filter(self, col_id, flt_dict):
-        self.column_filters[col_id] = flt_dict
+        self.column_filters[col_id] = merge_column_filter(self.column_filters.get(col_id), flt_dict)
         self.refresh()
 
     # ---------- ПКМ ПО ЯЧЕЙКЕ (МЕНЮ MS ACCESS: ЭСКИЗЫ, ФИЛЬТРЫ, СОРТИРОВКА) ----------
@@ -915,7 +915,11 @@ class SvodOrdersTable(ttk.Frame):
                     else:
                         disp_picked = [EMPTY_DATE_LBL if k == "" else k for k in sorted(picked)]
                         raw_lbl = ", ".join(disp_picked[:3]) + ("..." if len(disp_picked) > 3 else "")
-                        self.column_filters[col_id] = {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"}
+                        self.column_filters[col_id] = merge_column_filter(
+                            self.column_filters.get(col_id),
+                            {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"},
+                            replace_same_in=True,
+                        )
                 elif op == "between":
                     d1 = parse_db_date(w_d1.get().strip())
                     d2 = parse_db_date(w_d2.get().strip())
@@ -924,18 +928,24 @@ class SvodOrdersTable(ttk.Frame):
                         return
                     if d1 > d2:
                         d1, d2 = d2, d1
-                    self.column_filters[col_id] = {
-                        "op": "between", "value": (d1, d2),
-                        "raw": f"{format_date_obj(d1)}..{format_date_obj(d2)}", "label": "Период"
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {
+                            "op": "between", "value": (d1, d2),
+                            "raw": f"{format_date_obj(d1)}..{format_date_obj(d2)}", "label": "Период"
+                        },
+                    )
                 else:
                     d1 = parse_db_date(w_d1.get().strip())
                     if not d1:
                         messagebox.showwarning("Дата", "Некорректный формат даты.", parent=dlg)
                         return
-                    self.column_filters[col_id] = {
-                        "op": op, "value": d1, "raw": format_date_obj(d1), "label": var_mode.get()
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {
+                            "op": op, "value": d1, "raw": format_date_obj(d1), "label": var_mode.get()
+                        },
+                    )
                 self.refresh()
                 dlg.destroy()
 
@@ -966,7 +976,7 @@ class SvodOrdersTable(ttk.Frame):
             init_v1, init_v2 = "", ""
             if cur_flt and cur_flt["op"] == "between":
                 init_v1, init_v2 = str(cur_flt["value"][0]), str(cur_flt["value"][1])
-            elif cur_flt:
+            elif cur_flt and cur_flt.get("op") not in ("and", "or"):
                 init_v1 = cur_flt.get("raw", "")
 
             row_v1 = ttk.Frame(container)
@@ -1018,13 +1028,15 @@ class SvodOrdersTable(ttk.Frame):
                         return
                     if v1 > v2:
                         v1, v2 = v2, v1
-                    self.column_filters[col_id] = {
-                        "op": "between", "value": (v1, v2), "raw": f"{v1:g}..{v2:g}", "label": "От—до"
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": "between", "value": (v1, v2), "raw": f"{v1:g}..{v2:g}", "label": "От—до"},
+                    )
                 else:
-                    self.column_filters[col_id] = {
-                        "op": op, "value": v1, "raw": f"{v1:g}", "label": var_mode.get()
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": op, "value": v1, "raw": f"{v1:g}", "label": var_mode.get()},
+                    )
                 self.refresh()
                 dlg.destroy()
 
@@ -1099,11 +1111,16 @@ class SvodOrdersTable(ttk.Frame):
                 elif picked:
                     disp_picked = [EMPTY_LABEL if k == "" else k for k in sorted(picked, key=_natural_key)]
                     raw_lbl = ", ".join(disp_picked[:3]) + ("..." if len(disp_picked) > 3 else "")
-                    self.column_filters[col_id] = {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"}
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": "in", "value": picked, "raw": raw_lbl, "label": "Выбрано"},
+                        replace_same_in=True,
+                    )
                 elif q_txt:
-                    self.column_filters[col_id] = {
-                        "op": "contains", "value": q_txt.lower(), "raw": q_txt, "label": "Содержит"
-                    }
+                    self.column_filters[col_id] = merge_column_filter(
+                        self.column_filters.get(col_id),
+                        {"op": "contains", "value": q_txt.lower(), "raw": q_txt, "label": "Содержит"},
+                    )
                 else:
                     self.column_filters.pop(col_id, None)
                 self.refresh()
@@ -1238,7 +1255,7 @@ class SvodOrdersTable(ttk.Frame):
         if not self.column_filters:
             return ""
         return ", ".join(
-            f"{self.col_titles.get(c, c)} ({(f['label'] + ' ' if f.get('label') else '')}{f['raw']})"
+            f"{self.col_titles.get(c, c)} ({format_filter_short(f)})"
             for c, f in self.column_filters.items()
         )
 
@@ -1466,7 +1483,7 @@ class SvodnayaFrame(ttk.Frame):
             txt = st.get("base_footer", "")
             if filters:
                 title_map = {c[0]: c[1] for c in cols_spec}
-                f_parts = [f"{title_map.get(c, c)}: {f.get('raw') or f.get('label', '')}" for c, f in filters.items()]
+                f_parts = [f"{title_map.get(c, c)}: {format_filter_short(f)}" for c, f in filters.items()]
                 txt = f"{txt}  |  Показано: {len(filtered)} из {len(st['rows'])}  |  Фильтры: {', '.join(f_parts)}"
             lbl.configure(text=txt)
 
@@ -1508,7 +1525,7 @@ class SvodnayaFrame(ttk.Frame):
                 zaknum = clean_str(vals[zi])
 
         def _apply_f(cid, flt):
-            st["filters"][cid] = flt
+            st["filters"][cid] = merge_column_filter(st["filters"].get(cid), flt)
             self._render_report_table(table_key)
 
         def _clear_f(cid):

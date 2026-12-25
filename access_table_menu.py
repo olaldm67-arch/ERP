@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 29: access_table_menu.py (Версия 1.2 — просмотр материалов из CCALC.BASE3 для заказа/конструкции)
+Модуль 29: access_table_menu.py (Версия 1.3 — накопительная фильтрация merge_column_filter и составные условия И/ИЛИ)
 Универсальное контекстное меню фильтрации, сортировки и показа эскизов в стиле MS Access
 для таблиц ERP (Заказы, ЗП, ЦЕХ и др.).
 
@@ -72,16 +72,171 @@ def _shift_month(d, delta_months):
     return _month_bounds(y, m)
 
 
+def format_filter_short(flt) -> str:
+    """Краткое человекочитаемое описание фильтра (включая накопительные И / ИЛИ) для строки статуса."""
+    if not flt or not isinstance(flt, dict):
+        return ""
+    op = flt.get("op")
+    if op == "and":
+        parts = [format_filter_short(sub) for sub in (flt.get("value") or ())]
+        parts = [p for p in parts if p]
+        return " И ".join(parts) if parts else clean_str(flt.get("raw"))
+    if op == "or":
+        parts = [format_filter_short(sub) for sub in (flt.get("value") or ())]
+        parts = [p for p in parts if p]
+        return " ИЛИ ".join(parts) if parts else clean_str(flt.get("raw"))
+    lbl = clean_str(flt.get("label"))
+    raw = clean_str(flt.get("raw"))
+    if lbl and raw:
+        if lbl.lower() == raw.lower() or raw.startswith(lbl):
+            return raw
+        return f"{lbl} {raw}"
+    return raw or lbl
+
+
+def _clause_dedup_key(flt):
+    """Нормализованный хэшируемый ключ условия фильтра для исключения дублей при накоплении."""
+    if not isinstance(flt, dict):
+        return None
+    op = flt.get("op")
+    val = flt.get("value")
+    if isinstance(val, set):
+        val_k = ("set", tuple(sorted(str(x) for x in val)))
+    elif isinstance(val, (list, tuple)):
+        if op in ("and", "or"):
+            val_k = (op, tuple(_clause_dedup_key(sub) for sub in val))
+        else:
+            val_k = ("seq", tuple(val))
+    elif isinstance(val, dict):
+        val_k = ("dict", tuple(sorted((str(k), v) for k, v in val.items())))
+    else:
+        val_k = val
+    return (op, val_k)
+
+
+def _flatten_and_clauses(flt) -> list:
+    if not flt or not isinstance(flt, dict):
+        return []
+    if flt.get("op") == "and":
+        res = []
+        for sub in (flt.get("value") or ()):
+            res.extend(_flatten_and_clauses(sub))
+        return res
+    return [flt]
+
+
+def merge_column_filter(existing_flt, new_flt, replace_same_in: bool = False):
+    """
+    Накопительно объединяет существующий фильтр по столбцу с новым условием:
+      • разные условия по одному столбцу (например, ≥ 01.12.2026 и ≤ 15.12.2026,
+        ≠ 05.12 и ≠ 06.12, Содержит «А» и Не содержит «Б») объединяются через «И» (op='and');
+      • повторный выбор точного равенства (eq + eq, например = 10.12 и = 12.12) объединяется
+        через «ИЛИ» (op='or'), чтобы не получать пустое противоречие x == A И x == B;
+      • взаимоисключающие бинарные пары (empty/nonempty, flag_yes/flag_no) заменяют противоположность;
+      • дубликаты отбрасываются;
+      • если replace_same_in=True и оба условия — одиночные списки галочек (op='in'),
+        обновляется список галочек (сохраняя остальные условия, если они были).
+    """
+    if not new_flt:
+        return existing_flt
+    if not existing_flt:
+        return new_flt
+
+    if (
+        replace_same_in
+        and isinstance(existing_flt, dict)
+        and isinstance(new_flt, dict)
+        and existing_flt.get("op") == "in"
+        and new_flt.get("op") == "in"
+    ):
+        return new_flt
+
+    clauses = list(_flatten_and_clauses(existing_flt))
+    incoming = _flatten_and_clauses(new_flt)
+
+    opposite_binary = {
+        "empty": "nonempty",
+        "nonempty": "empty",
+        "flag_yes": "flag_no",
+        "flag_no": "flag_yes",
+    }
+
+    for inc in incoming:
+        inc_op = inc.get("op")
+        inc_key = _clause_dedup_key(inc)
+
+        if replace_same_in and inc_op == "in":
+            replaced_in = False
+            for idx, ex in enumerate(clauses):
+                if ex.get("op") == "in":
+                    clauses[idx] = inc
+                    replaced_in = True
+                    break
+            if replaced_in:
+                continue
+
+        if inc_op in opposite_binary:
+            opp = opposite_binary[inc_op]
+            clauses = [c for c in clauses if c.get("op") != opp]
+
+        # Защита от противоречия (eq + eq на одном столбце -> объединяем в OR)
+        if inc_op == "eq":
+            eq_idx = None
+            for idx, ex in enumerate(clauses):
+                if ex.get("op") == "eq":
+                    eq_idx = idx
+                    break
+                if ex.get("op") == "or" and all(sub.get("op") == "eq" for sub in (ex.get("value") or ())):
+                    eq_idx = idx
+                    break
+            if eq_idx is not None:
+                ex_eq = clauses[eq_idx]
+                or_items = list(ex_eq.get("value") or ()) if ex_eq.get("op") == "or" else [ex_eq]
+                existing_or_keys = {_clause_dedup_key(x) for x in or_items}
+                if inc_key not in existing_or_keys:
+                    or_items.append(inc)
+                    clauses[eq_idx] = {
+                        "op": "or",
+                        "value": or_items,
+                        "raw": " ИЛИ ".join(format_filter_short(x) for x in or_items),
+                        "label": "",
+                    }
+                continue
+
+        existing_keys = {_clause_dedup_key(c) for c in clauses}
+        if inc_key not in existing_keys:
+            clauses.append(inc)
+
+    if not clauses:
+        return None
+    if len(clauses) == 1:
+        return clauses[0]
+    return {
+        "op": "and",
+        "value": clauses,
+        "raw": " И ".join(format_filter_short(c) for c in clauses),
+        "label": "",
+    }
+
+
 def eval_column_filter(raw_val, flt, col_type="text", date_obj=None) -> bool:
     """
     Универсальная проверка соответствия значения ячейки словарю фильтра `flt`:
       flt = {"op": ..., "value": ..., "raw": ..., "label": ...}
+    Поддерживает накопительные составные фильтры: op='and' и op='or'.
     col_type: "date" | "number" | "text" | "flag"
     """
     if not flt:
         return True
     op = flt.get("op")
     target = flt.get("value")
+
+    if op == "and":
+        subs = target or ()
+        return all(eval_column_filter(raw_val, sub, col_type=col_type, date_obj=date_obj) for sub in subs)
+    if op == "or":
+        subs = target or ()
+        return any(eval_column_filter(raw_val, sub, col_type=col_type, date_obj=date_obj) for sub in subs) if subs else True
 
     if col_type == "flag":
         has_flag = bool(raw_val) and clean_str(raw_val) not in ("", "0", "Нет", "нет", "False", "false")
@@ -1055,7 +1210,7 @@ class Base3MaterialsDialog(tk.Toplevel):
         cdisp = clean_str(vals[c_idx] if c_idx < len(vals) else "")
 
         def _apply_f(col_id, flt):
-            self.column_filters[col_id] = flt
+            self.column_filters[col_id] = merge_column_filter(self.column_filters.get(col_id), flt)
             self._render_rows()
 
         def _clear_f(col_id):

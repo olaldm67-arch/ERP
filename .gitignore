@@ -1,4 +1,4 @@
-# === Python ===
+# === Python и сборка ===
 __pycache__/
 *.py[cod]
 *$py.class
@@ -6,6 +6,7 @@ __pycache__/
 .Python
 build/
 dist/
+*.exe
 *.egg-info/
 .pytest_cache/
 .mypy_cache/
@@ -22,30 +23,55 @@ ENV/
 *.swp
 *.swo
 
-# === Локальные настройки среды и кэш рабочей станции (Офис / Ноутбук) ===
+# === Рабочие папки с документами, черновиками, тестами, ЧПУ и логами ===
+DOC/
+DOP/
+logs/
+CNC_OUT/
+VERSION/
+
+# === Локальные настройки среды и макеты (Офис / Ноутбук) ===
 local_settings.json
 local_settings.json.*
 erp_settings.json
 profile_settings.json
 temp_profile_mapping.json
 rapid_barcode.json
-/label_layout.json
+label_layout.json
 
-# === Выгрузка ЧПУ и архивы резервных версий ===
-CNC_OUT/
-VERSION/
+# === Отчёты, документы, изображения, архивы и файлы БД ===
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+*.pdf
+*.doc
+*.docx
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.emf
+*.JPG
+*.JPEG
+*.PNG
 *.zip
 *.rar
 *.7z
+*.dbf
+*.DBF
+*.dbt
+*.DBT
+*.mdb
+*.MDB
+*.accdb
+*.sql
 
-# === Временные логи и отчёты (шаблоны в logs/*.xlsx и logs/label_layout.json сохраняются) ===
+# === Логи, временные файлы Windows/Office и случайные копии загрузок ===
 *.log
-logs/*.log
-logs/*.html
-logs/*.csv
-
-# === Служебные/временные файлы Windows, Excel и сборки бандлов ===
+*.html
 ~$*
+~WRL*
 *.tmp
 *.bak
 Thumbs.db
@@ -53,3 +79,12 @@ desktop.ini
 .DS_Store
 project_bundle.txt
 gemini-code-*.py
+* ([0-9]).py
+* ([0-9][0-9]).py
+
+# === Терминал цеха (kpp) ===
+kpp-*/logs/
+# Раскомментируйте строку ниже, если kpp-4.0.0 не должен храниться в репозитории ERP:
+# kpp-*/
+# Раскомментируйте строку ниже, чтобы не выгружать пароли БД из config.ini в публичный GitHub:
+# kpp-*/config.ini

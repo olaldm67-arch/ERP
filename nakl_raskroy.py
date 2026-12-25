@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 12: nakl_raskroy.py (v7.4 / NAKL7.4-ERP — фурнитура на раме и импостах строго по своему изделию RAMAID, глухари без фурнитуры)
+Модуль 12: nakl_raskroy.py (v7.7 / NAKL7.7-ERP — настраиваемый порог шрифта СП для поворота vec_infill_vert_fs в макете)
 Движок термоэтикеток (100x35 мм, HPRT LPG4) с чистой векторной генерацией эскизов
 из MySQL (`CCALC`.`BASE7`, `BASE8`, `BASE3`, `BASE6`) и прямой GDI-печатью:
   - контуры рам, порогов, импостов, штульпов, створок и арок (GEOMETRY);
   - подсветка текущей детали сплошной заливкой и настраиваемой толщиной линии (`vec_highlight_line_w`);
   - сплошные линии открывания (`vec_open_line_w`), ручки, оконные и дверные петли;
-  - отображение заполнения из BASE6 (сэндвич СД24/СД32, СП 1К/2К + -S<цвет> + -I);
+  - отображение заполнения из BASE6 (сэндвич СД24/СД32, СП <толщина>-1К/2К + -S<цвет> + -I);
   - прямая GDI-печать на Windows с калибровкой сдвига X/Y (`print_offset_x`, `print_offset_y`).
 """
 
@@ -68,7 +68,7 @@ except ImportError:
     MISSING_DEPS.append("pypdfium2")
 
 
-VERSION = 'NAKL7.4-ERP'
+VERSION = 'NAKL7.7-ERP'
 DEFAULT_PRINTER = 'HPRT LPG4'
 FIXED_WIN_ERP_DIR = Path(r'C:\ERP')
 
@@ -254,6 +254,7 @@ DEFAULT_LAYOUT = {
     "vec_show_dims": 1,
     "vec_highlight_part": 1,
     "vec_show_infill": 1,
+    "vec_infill_vert_fs": 4.0,
     "print_offset_x": 0.0,
     "print_offset_y": 0.0,
     "stroke_w": 1.2,
@@ -273,6 +274,7 @@ LAYOUT_LABELS = {
     "vec_highlight_line_w": "Эскиз: толщина линии выделения (pt)",
     "vec_highlight_part": "Эскиз: подсветка текущей детали (0/1)",
     "vec_show_infill": "Эскиз: показывать заполнение СП/СД (0/1)",
+    "vec_infill_vert_fs": "Эскиз: порог шрифта СП для поворота (pt)",
     "vec_show_dims": "Эскиз: показывать габариты (0/1)",
     "print_offset_x": "Печать: сдвиг по X (мм, - лево / + право)",
     "print_offset_y": "Печать: сдвиг по Y (мм, - вверх / + вниз)",
@@ -415,11 +417,72 @@ def register_fonts():
 
 
 # ================= ЗАПОЛНЕНИЯ (BASE6) И ГЕОМЕТРИЯ ПРОЁМОВ =================
+def _extract_glass_thickness_str(spname_raw, thickness=None):
+    """Извлекает толщину стеклопакета (мм) из BASE6.THICKNESS или строки SPNAME."""
+    if thickness is not None:
+        try:
+            tf = float(str(thickness).replace(',', '.').strip())
+            if tf > 0:
+                return str(int(round(tf)))
+        except (ValueError, TypeError):
+            pass
+
+    s = clean_str(spname_raw)
+    s_low = s.lower()
+    if not s_low:
+        return ''
+
+    # 1. Ведущая толщина в начале SPNAME (например: '* 32 (4-10-4-10-4)', '24 (4-16-4)', 'СПО 24 ...')
+    m_lead = re.match(r'^[\*\s]*(?:спд?|спо|сп)?\s*(\d{2})(?=\s|\(|мм|$)', s_low)
+    if m_lead:
+        v = int(m_lead.group(1))
+        if 10 <= v <= 64:
+            return str(v)
+
+    # 2. Вычисление толщины суммой слоёв формулы (4-16-4 -> 24, 4солар-10-4-10-4энерго -> 32)
+    m_par = re.search(r'\(([^)]+)\)', s_low)
+    formula = m_par.group(1) if m_par else s_low
+    parts_f = [tok.strip() for tok in formula.split('-') if tok.strip()]
+    if len(parts_f) >= 3:
+        vals = []
+        valid = True
+        for tok in parts_f:
+            # Игнорируем хвостовые метки вида '2к', '1к' вне скобок
+            if re.fullmatch(r'[123]\s*к', tok):
+                continue
+            m_tr = re.match(r'^(\d+)\.(\d+)\.(\d+)', tok)
+            if m_tr:
+                vals.append(float(m_tr.group(1)) + float(m_tr.group(2)) + float(m_tr.group(3)) * 0.38)
+                continue
+            m_num = re.match(r'^(\d+(?:[.,]\d+)?)', tok)
+            if not m_num:
+                valid = False
+                break
+            fv = float(m_num.group(1).replace(',', '.'))
+            if fv <= 0 or fv > 30:
+                valid = False
+                break
+            vals.append(fv)
+        if valid and len(vals) >= 3:
+            total = int(round(sum(vals)))
+            if 10 <= total <= 64:
+                return str(total)
+
+    # 3. Явное указание «XX мм»
+    m_mm = re.search(r'\b(\d{1,2})\s*мм\b', s_low)
+    if m_mm:
+        v = int(m_mm.group(1))
+        if 4 <= v <= 64:
+            return str(v)
+
+    return ''
+
+
 def format_infill_label(spname, colorname='', thickness=None):
     """
     Преобразует строку заполнения BASE6 в (kind, label):
       - Сэндвич: ('sandwich', 'СД24' / 'СД32' ...)
-      - Стеклопакет: ('glass', '1К' / '2К' + ['-S<БукваЦвета>'] + ['-I'])
+      - Стеклопакет: ('glass', '<толщина>-1К' / '<толщина>-2К' + ['-S<БукваЦвета>'] + ['-I'])
     """
     s = clean_str(spname)
     s_low = s.lower()
@@ -430,7 +493,7 @@ def format_infill_label(spname, colorname='', thickness=None):
         thick_str = ''
         if thickness is not None:
             try:
-                tf = float(thickness)
+                tf = float(str(thickness).replace(',', '.').strip())
                 if tf > 0:
                     thick_str = str(int(round(tf)))
             except (ValueError, TypeError):
@@ -457,6 +520,9 @@ def format_infill_label(spname, colorname='', thickness=None):
         else:
             kam = '1К'
 
+    thick_str = _extract_glass_thickness_str(s, thickness=thickness)
+    prefix = f"{thick_str}-" if thick_str else ''
+
     suffixes = []
     if re.search(r'(?:солар|solar|(?:\d|\s)сол(?:\.|[^а-яё]|$))', s_low):
         col_clean = re.sub(r'^[^A-Za-zА-Яа-яЁё]+', '', clean_str(colorname))
@@ -467,7 +533,7 @@ def format_infill_label(spname, colorname='', thickness=None):
     if re.search(r'(?:энерго|low-?e|\d+i\b)', s_low):
         suffixes.append("-I")
 
-    return 'glass', kam + ''.join(suffixes)
+    return 'glass', prefix + kam + ''.join(suffixes)
 
 
 def parse_geometry_points(geom_str):
@@ -1651,20 +1717,82 @@ def _pdf_draw_glass_slashes(c, cx, cy, box_w, box_h):
         c.restoreState()
 
 
-def _pdf_draw_infill_badge(c, x0, y0, x1, y1, kind, label):
+def _choose_infill_badge_layout(c, bw, bh, kind, label, vert_threshold=4.0):
+    """
+    Интеллектуальный выбор ориентации и кегля подписи заполнения (СП / СД):
+      - на широких и близких к квадрату проёмах (bh <= bw * 1.35) — всегда горизонтально;
+      - на высоких узких проёмах (bh > bw * 1.35) — вертикально (поворот 90° снизу вверх),
+        если горизонтальный шрифт мельче vert_threshold (по умолчанию 4.0 pt, задаётся в макете
+        vec_infill_vert_fs) и вертикальный даёт заметный выигрыш (>= +0.5 pt)
+        или если горизонтальная надпись не помещается по ширине проёма.
+    Возвращает кортеж: (is_vertical, font_sz, draw_v_slashes).
+    """
+    def _fit(avail_len, avail_thick):
+        fs = min(5.2, max(2.0, avail_thick))
+        while fs > 2.0 and c.stringWidth(label, FONT_BOLD, fs) > avail_len:
+            fs -= 0.25
+        fits = c.stringWidth(label, FONT_BOLD, fs) <= avail_len + 0.3
+        return fs, fits
+
+    # Горизонтальный вариант
+    max_w_h = max(2.0, bw - 0.9 * mm)
+    max_h_h = max(2.2, bh * (0.42 if kind == 'glass' else 0.52))
+    fs_h, fits_h = _fit(max_w_h, max_h_h)
+
+    # Вертикальный вариант (поворот +90°, чтение снизу вверх)
+    draw_v_slashes = (kind == 'glass' and bh >= 8.5 * mm and bw >= 3.2 * mm)
+    avail_len_v = max(2.0, bh - (3.4 * mm if draw_v_slashes else 0.9 * mm))
+    avail_thick_v = max(2.0, min(bw - 0.7 * mm, bw * 0.62))
+    fs_v, fits_v = _fit(avail_len_v, avail_thick_v)
+
+    use_vertical = False
+    if bh > bw * 1.35:
+        if (not fits_h and fits_v) or (fs_h < float(vert_threshold) and fs_v >= fs_h + 0.5):
+            use_vertical = True
+
+    if use_vertical:
+        return True, fs_v, draw_v_slashes
+    return False, fs_h, False
+
+
+def _pdf_draw_infill_badge(c, x0, y0, x1, y1, kind, label, vert_threshold=4.0):
     bw, bh = x1 - x0, y1 - y0
-    if bw < 2.4 * mm or bh < 2.2 * mm or not label:
+    if bw < 2.2 * mm or bh < 2.2 * mm or not label:
         return
     cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
 
-    max_txt_w = max(2.0, bw - 0.9 * mm)
-    max_txt_h = max(2.8, bh * (0.42 if kind == 'glass' else 0.52))
-    font_sz = min(5.2, max_txt_h)
-    while font_sz > 2.8 and c.stringWidth(label, FONT_BOLD, font_sz) > max_txt_w:
-        font_sz -= 0.25
-
+    is_vertical, font_sz, draw_v_slashes = _choose_infill_badge_layout(
+        c, bw, bh, kind, label, vert_threshold=vert_threshold
+    )
     txt_w = c.stringWidth(label, FONT_BOLD, font_sz)
     txt_h = font_sz * 0.85
+
+    if is_vertical:
+        if draw_v_slashes:
+            _pdf_draw_glass_slashes(c, cx, y1 - 1.55 * mm, bw, min(bh, bw * 1.5))
+            top_lim = y1 - 2.8 * mm
+            text_cy = (y0 + top_lim) / 2.0
+            max_pill_len = max(2.0, top_lim - y0 - 0.4 * mm)
+        else:
+            text_cy = cy
+            max_pill_len = max(2.0, bh - 0.4 * mm)
+
+        pill_len = min(max_pill_len, txt_w + 0.9 * mm)
+        pill_thk = min(bw - 0.35 * mm, txt_h + 0.6 * mm)
+
+        c.saveState()
+        try:
+            c.translate(cx, text_cy)
+            c.rotate(90)
+            c.setFillColor(white)
+            c.setStrokeColor(white)
+            c.rect(-pill_len / 2.0, -pill_thk / 2.0, pill_len, pill_thk, stroke=0, fill=1)
+            c.setFillColor(black)
+            c.setFont(FONT_BOLD, font_sz)
+            c.drawCentredString(0.0, -font_sz * 0.33, label)
+        finally:
+            c.restoreState()
+        return
 
     if kind == 'glass':
         if bh >= 6.0 * mm:
@@ -1743,6 +1871,14 @@ def draw_vector_sketch(c, geom_data, L, current_rec=None, box_rect=None):
         except (ValueError, TypeError):
             highlight_lw = line_w * 3.0
     hl_pad = max(1.0 * mm, highlight_lw * 0.55)
+    raw_ivfs = L.get('vec_infill_vert_fs')
+    if raw_ivfs in (None, ''):
+        infill_vert_fs = 4.0
+    else:
+        try:
+            infill_vert_fs = max(0.0, float(raw_ivfs))
+        except (ValueError, TypeError):
+            infill_vert_fs = 4.0
 
     if box_rect is not None:
         bx, by, bw, bh = box_rect
@@ -1915,7 +2051,10 @@ def draw_vector_sketch(c, geom_data, L, current_rec=None, box_rect=None):
         # 3. Значки и надписи заполнений (поверх линий открывания)
         for box_mm, kind, lbl in matched_infills:
             p_bl, p_tr = to_pt(box_mm[0], box_mm[1]), to_pt(box_mm[2], box_mm[3])
-            _pdf_draw_infill_badge(c, p_bl[0], p_bl[1], p_tr[0], p_tr[1], kind, lbl)
+            _pdf_draw_infill_badge(
+                c, p_bl[0], p_bl[1], p_tr[0], p_tr[1], kind, lbl,
+                vert_threshold=infill_vert_fs,
+            )
 
         # 4. Габариты
         if show_dims:
@@ -3347,6 +3486,8 @@ class LayoutEditorWindow:
                 from_, to_, step = 0.2, 2.5, 0.05
             elif key == 'vec_highlight_line_w':
                 from_, to_, step = 0.25, 8.0, 0.05
+            elif key == 'vec_infill_vert_fs':
+                from_, to_, step = 0.0, 6.0, 0.1
             elif key in ('print_offset_x', 'print_offset_y'):
                 from_, to_, step = -10.0, 10.0, 0.5
             elif key in ('vec_show_dims', 'vec_highlight_part', 'vec_show_infill'):
