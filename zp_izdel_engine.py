@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 28: zp_izdel_engine.py (Версия 2.0 — Все 5 этапов: Цех 1..4 + Погрузка)
+Модуль 28: zp_izdel_engine.py (Версия 2.1 — Точное армирование по BASE7 ELEMID-1, резина по GEOMETRY, дренаж по правилам CNC)
 Движок расчёта сдельной ЗП по изделиям и справочник расценок (`CCALC.ZP_RATES`),
 таблица изделий (`CCALC.ZP_IZDEL`) и настройка ПК фиксации (`CCALC.ZP_STAGE_CFG`).
 
@@ -8,7 +8,7 @@
   1. Цех 1 «Подготовка» (Рама и Створка отдельно, 2 ПК фиксации):
      • Пила (кол-во деталей рамы, створки, импоста; белый / цветной)
      • Армирование (оконный металл м, дверной металл м, копыта / 8, замки)
-     • Дренажи (отверстия W0301 из cutting_engine, оконные/нажимные/офисные ручки)
+     • Дренажи (правила CNC: W0201 / W1801 / W1101 / W1601 по рамам, створкам и импостам; оконные/нажимные/офисные ручки)
      • Сварка (сварные углы без углов с порогом; рама/створка × белый/цветной)
      • Зачистка (углы; рама/створка × белый/цветной)
   2. Цех 2 «Импост / Резина» (Рама и Створка отдельно, 2 ПК фиксации):
@@ -47,6 +47,11 @@ try:
     from cutting_engine import enrich_parts_with_works
 except Exception:
     enrich_parts_with_works = None
+
+try:
+    import cnc_engine as _cnc_mod
+except Exception:
+    _cnc_mod = None
 
 
 # Стандартные артикулы армирования импоста (нормализуются: верхний регистр, русская Р -> латинская R)
@@ -1015,6 +1020,223 @@ def _distribute_float_by_weights(total_val, weights):
     return [total_val * (max(0.0, float(w)) / w_sum) for w in weights]
 
 
+# ================= РАСЧЁТ РЕЗИНЫ ПО GEOMETRY (BASE7) И ДРЕНАЖЕЙ ПО ПРАВИЛАМ CNC =================
+_RU_ORIENT_TO_EN = {'В': 'T', 'Н': 'B', 'Л': 'L', 'П': 'R', 'V': 'V', 'H': 'H'}
+
+
+def _calc_bar_trapezoid_bases_mm(bar_row):
+    """
+    Извлекает длины оснований трапеции (верхнее/короткое, нижнее/длинное) в мм из BASE7.GEOMETRY:
+      - для 4-угольника (трапеции/прямоугольника): находит пару параллельных оснований и возвращает (min, max);
+      - для многоточечной дуги (>4 точек): использует длину наружной дуги (GEOMETRYB) и длину внутренней дуги;
+      - при отсутствии GEOMETRY возвращает (LENGTH, LENGTH).
+    """
+    fallback_len = ze._to_float(bar_row.get('LENGTH'), 0.0)
+    poly = ze._parse_geometry_points(bar_row.get('GEOMETRY'))
+
+    def _dist(p1, p2):
+        return math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+
+    if len(poly) == 4:
+        e0 = _dist(poly[0], poly[1])
+        e1 = _dist(poly[1], poly[2])
+        e2 = _dist(poly[2], poly[3])
+        e3 = _dist(poly[3], poly[0])
+
+        def _is_parallel(a, b, c, d):
+            vx1, vy1 = b[0] - a[0], b[1] - a[1]
+            vx2, vy2 = d[0] - c[0], d[1] - c[1]
+            l1, l2 = math.hypot(vx1, vy1), math.hypot(vx2, vy2)
+            if l1 < 1e-6 or l2 < 1e-6:
+                return False
+            return (abs(vx1 * vy2 - vy1 * vx2) / (l1 * l2)) < 0.08
+
+        p02 = _is_parallel(poly[0], poly[1], poly[2], poly[3])
+        p13 = _is_parallel(poly[1], poly[2], poly[3], poly[0])
+        if p02 and not p13:
+            return min(e0, e2), max(e0, e2)
+        if p13 and not p02:
+            return min(e1, e3), max(e1, e3)
+        if (e0 + e2) >= (e1 + e3):
+            return min(e0, e2), max(e0, e2)
+        return min(e1, e3), max(e1, e3)
+
+    if len(poly) > 4:
+        n = len(poly)
+        edge_lens = [_dist(poly[i], poly[(i + 1) % n]) for i in range(n)]
+        perim = sum(edge_lens)
+        base_pts = ze._parse_geometry_points(bar_row.get('GEOMETRYB'))
+        l_out = (
+            sum(_dist(base_pts[i], base_pts[i + 1]) for i in range(len(base_pts) - 1))
+            if len(base_pts) >= 2 else fallback_len
+        )
+        if l_out <= 0.0:
+            l_out = fallback_len
+        # Оценка внутренней дуги: вычитаем наружную дугу и 2 торца профиля
+        end_bevels = sorted(edge_lens)[:2] if len(edge_lens) >= 4 else [56.6, 56.6]
+        l_in = max(0.0, perim - l_out - sum(end_bevels))
+        if l_in <= 0.0 or l_in > l_out * 1.15:
+            l_in = l_out
+        return min(l_in, l_out), max(l_in, l_out)
+
+    return fallback_len, fallback_len
+
+
+def _calc_item_rezina_m(item_type, pvc_bars, imp_bars):
+    """
+    Подсчёт резины (м.п.) по геометрии BASE7 для каждого куска:
+      • Рама (pvc_bars, без порога): трапеция — берём только верхнее (меньшее/внутреннее) основание;
+      • Створка (pvc_bars): трапеция — берём верхнее и нижнее основания (short + long);
+      • Импост (imp_bars): двойная длина (2 * LENGTH, либо short + long из GEOMETRY).
+    """
+    total_mm = 0.0
+    for b in (pvc_bars or ()):
+        b_short, b_long = _calc_bar_trapezoid_bases_mm(b)
+        if item_type == 'STVORKA':
+            total_mm += (b_short + b_long)
+        else:
+            total_mm += b_short
+
+    for b in (imp_bars or ()):
+        l_mm = ze._to_float(b.get('LENGTH'), 0.0)
+        if l_mm > 0.0:
+            total_mm += 2.0 * l_mm
+        else:
+            b_short, b_long = _calc_bar_trapezoid_bases_mm(b)
+            total_mm += (b_short + b_long)
+
+    return total_mm / 1000.0
+
+
+def _resolve_bar_cnc_location(bar_row, ptype):
+    """Определяет ориентацию профиля (T/B/L/R/H/V) по правилам cnc_engine.py."""
+    orient_ru = clean_str(bar_row.get('ORIENT')).upper()
+    orient2 = clean_str(bar_row.get('ORIENT2')).upper()
+    code_det = clean_str(bar_row.get('CODE_DETAL'))
+    if not orient_ru and code_det:
+        last_tok = code_det.split()[-1].upper()
+        if last_tok in ('В', 'Н', 'Л', 'П'):
+            orient_ru = last_tok
+    if ptype in (1, 2):
+        loc_map = getattr(_cnc_mod, 'RU_ORIENT_TO_EN', _RU_ORIENT_TO_EN)
+        return loc_map.get(orient_ru, 'L' if orient2 == 'V' else 'T')
+    if orient2 in ('H', 'V'):
+        return orient2
+    p1, p2 = _bar_endpoints(bar_row)
+    if p1 is not None and p2 is not None:
+        return 'H' if abs(p2[0] - p1[0]) >= abs(p2[1] - p1[1]) else 'V'
+    return 'V'
+
+
+def _count_cnc_drainage_for_bar(bar_row, note_dn=False):
+    """
+    Подсчитывает количество дренажных и вентиляционных отверстий на одном профиле
+    строго по правилам cnc_engine.py (W0201, W1801, W1101, W1601):
+      • Рама (сторона B / низ):   W1101 (фальц 45°) + W0201/W1801 (наружу)
+      • Створка (стороны T и B):  W0201 (наружу) + W1601 (фальц створки 45°)
+      • Импост горизонтальный H:  W1101 (фальц 45°) + W1801 (наружу)
+      • Импост вертикальный V:    W0201 (наружу)
+    Пороги и штульпы дренажных отверстий не имеют.
+    """
+    ptype = int(bar_row.get('PROFILTYPE') or 0)
+    if ptype not in (1, 2, 3):
+        return 0
+    m_low = clean_str(bar_row.get('MATNAME')).lower()
+    if 'порог' in m_low or 'штульп' in m_low or 'shtulp' in m_low or 'уплотн' in m_low:
+        return 0
+
+    l_mm = ze._to_float(bar_row.get('LENGTH'), 0.0)
+    l_10 = int(round(l_mm * 10.0))
+    if l_10 <= 0:
+        return 0
+
+    loc = _resolve_bar_cnc_location(bar_row, ptype)
+    w0301_pos = []
+    for w in (bar_row.get('w0301_list') or ()):
+        p_val = None
+        if isinstance(w, dict):
+            if w.get('pos_mm') is not None:
+                p_val = int(round(float(w['pos_mm']) * 10.0))
+            elif w.get('sob_code'):
+                mw = re.match(r'W0301/00/(\d+)/', str(w['sob_code']))
+                if mw:
+                    p_val = int(mw.group(1))
+        if p_val is not None and 0 < p_val < l_10:
+            w0301_pos.append(p_val)
+
+    if _cnc_mod is not None:
+        fn_0201_r = _cnc_mod.compute_w0201_rama
+        fn_0201_s = _cnc_mod.compute_w0201_stvorka
+        fn_0201_i = _cnc_mod.compute_w0201_impost
+        fn_1101 = _cnc_mod.compute_w1101_positions
+        fn_1601 = _cnc_mod.compute_w1601_positions
+    else:
+        # Автономный резерв, полностью идентичный cnc_engine.py (v5.8)
+        def fn_0201_r(L, w0301):
+            if L < 3800:
+                return []
+            pos = [1900, L - 1900]
+            if w0301:
+                sw = sorted(w0301)
+                pos.extend(sw)
+                for i in range(len(sw) - 1):
+                    if sw[i + 1] - sw[i] > 11000:
+                        pos.append((sw[i] + sw[i + 1]) // 2)
+            else:
+                if L > 22000:
+                    sp = L - 3800
+                    pos.extend([1900 + sp // 3, 1900 + 2 * sp // 3])
+                elif L > 11000:
+                    pos.append(L // 2)
+            return sorted(set(p for p in pos if 0 < p < L))
+
+        def fn_0201_s(L):
+            return [1950, L - 1950] if L >= 3900 else []
+
+        def fn_0201_i(L):
+            return [1850, L - 1850] if L >= 3700 else []
+
+        def fn_1101(L, w0301):
+            if L < 2200:
+                return []
+            pos = [1100, L - 1100]
+            if w0301:
+                for p in w0301:
+                    pos.extend([p - 750, p + 750])
+            else:
+                if L > 22000:
+                    sp = L - 2200
+                    pos.extend([1100 + sp // 3, 1100 + 2 * sp // 3])
+                elif L > 11000:
+                    pos.append(L // 2)
+            return sorted(set(p for p in pos if 0 < p < L))
+
+        def fn_1601(L):
+            if L < 2600:
+                return []
+            pos = [1300, L - 1300]
+            if L > 11000:
+                pos.append(L // 2)
+            return sorted(set(pos))
+
+    total = 0
+    if ptype == 1:
+        if loc == 'B':
+            total += len([p for p in fn_1101(l_10, w0301_pos) if 0 < p < l_10])
+            total += len([p for p in fn_0201_r(l_10, w0301_pos) if 0 < p < l_10])
+    elif ptype == 2:
+        if loc in ('T', 'B'):
+            total += len([p for p in fn_0201_s(l_10) if 0 < p < l_10])
+            total += len([p for p in fn_1601(l_10) if 0 < p < l_10])
+    elif ptype == 3:
+        if loc == 'H':
+            total += len([p for p in fn_1101(l_10, w0301_pos) if 0 < p < l_10])
+            total += len([p for p in fn_0201_i(l_10) if 0 < p < l_10])
+        elif loc == 'V':
+            total += len([p for p in fn_0201_i(l_10) if 0 < p < l_10])
+    return total
+
+
 # ================= ОСНОВНОЙ РАСЧЁТ ИЗДЕЛИЙ (ЦЕХ 1..4 + ПОГРУЗКА) =================
 def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
                                  b7_rows, b3_rows, b6_rows, b8_rows,
@@ -1053,12 +1275,16 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
     r_arm_dver = rules.get('ARM_DVER_M')
 
     # 2. Группируем профили BASE7: Рамы, Створки, Импосты, Штульпы, Пороги, Армирование
+    #    Для точной привязки армирования по (KONID, NUMIZDELIE, RAMAID, OBJID, ELEMID - 1)
+    #    индексируем все родительские профили (PROFILTYPE 1/2/3).
     ramas = {}        # (izd, rid) -> dict
     stvs = {}         # (izd, rid, oid) -> dict
     imposts = []      # (izd, rid, oid, bar_row)
     shtulps = []      # (izd, rid, bar_row)
-    arm_rows = []     # (izd, rid, oid, matart, matname, is_dver, length_m)
-    impost_obj_keys = set()  # (izd, rid, oid) импостов для точной привязки их армирования
+    arm_rows = []     # (konid_row, izd, rid, oid, elemid, matart, matname, is_dver, length_m)
+    profile_by_kon_elem = {}  # (konid_row, izd, rid, oid, elemid) -> (kind, key)
+    profile_by_elem = {}      # (izd, rid, oid, elemid) -> (kind, key)
+    impost_obj_keys = set()   # (izd, rid, oid) импостов (резерв при отсутствии ELEMID)
 
     for r in b7_rows:
         ptype = int(r.get('PROFILTYPE') or 0)
@@ -1068,16 +1294,18 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
         if 'уплотн' in m_low:
             continue
 
+        konid_row = int(r.get('KONID') or 0) or konid
         izd = int(r.get('NUMIZDELIE') or 1)
         rid = int(r.get('RAMAID') or 0)
         oid = int(r.get('OBJID') or 0)
+        elemid = int(r.get('ELEMID') or 0)
         length_m = ze._to_float(r.get('LENGTH'), 0.0) / 1000.0
         bc = clean_str(r.get('BARCODE'))
 
         if ptype == 0:
             if 'арм' in m_low and 'саморез' not in m_low and 'винт' not in m_low:
                 is_dv = ze._rule_matches(r_arm_dver, mname, normalizer=ze._norm_dim_text)
-                arm_rows.append((izd, rid, oid, matart, mname, is_dv, length_m))
+                arm_rows.append((konid_row, izd, rid, oid, elemid, matart, mname, is_dv, length_m))
             continue
 
         if ptype == 1:
@@ -1091,6 +1319,9 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
                 rec_r['porog_bars'].append(r)
             else:
                 rec_r['pvc_bars'].append(r)
+                if elemid > 0:
+                    profile_by_kon_elem[(konid_row, izd, rid, oid, elemid)] = ('RAMA', (izd, rid))
+                    profile_by_elem[(izd, rid, oid, elemid)] = ('RAMA', (izd, rid))
             if bc:
                 rec_r['barcodes'].add(bc)
 
@@ -1103,6 +1334,9 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
                 'barcodes': set(),
             })
             rec_s['bars'].append(r)
+            if elemid > 0:
+                profile_by_kon_elem[(konid_row, izd, rid, oid, elemid)] = ('STV', (izd, rid, oid))
+                profile_by_elem[(izd, rid, oid, elemid)] = ('STV', (izd, rid, oid))
             if bc:
                 rec_s['barcodes'].add(bc)
             cd_base = clean_str(r.get('CODE_DETAL')).split()[0] if clean_str(r.get('CODE_DETAL')) else ''
@@ -1126,9 +1360,15 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
                     rec_r['barcodes'].add(bc)
             elif 'штульп' in m_low or 'shtulp' in m_low:
                 shtulps.append((izd, rid, r))
+                if elemid > 0:
+                    profile_by_kon_elem[(konid_row, izd, rid, oid, elemid)] = ('SHTULP', (izd, rid))
+                    profile_by_elem[(izd, rid, oid, elemid)] = ('SHTULP', (izd, rid))
             else:
                 imposts.append((izd, rid, oid, r))
                 impost_obj_keys.add((izd, rid, oid))
+                if elemid > 0:
+                    profile_by_kon_elem[(konid_row, izd, rid, oid, elemid)] = ('IMP', (izd, rid, oid))
+                    profile_by_elem[(izd, rid, oid, elemid)] = ('IMP', (izd, rid, oid))
 
     # 3. Распределяем импосты (в створку или в раму) и запоминаем принадлежность каждого импоста
     stv_bboxes = {skey: _bar_bbox(sdata['bars']) for skey, sdata in stvs.items()}
@@ -1179,45 +1419,61 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
         if bc:
             shtulp_barcodes_by_unit.setdefault(target_u, set()).add(bc)
 
-    # 4. Распределяем армирование BASE7 (PROFILTYPE=0): отдельно металл импоста (станд./ост.) и металл рамы/створки
-    has_b7_arm = bool(arm_rows)
+    # 4. Распределяем армирование BASE7 (PROFILTYPE=0) строго по (KONID, NUMIZDELIE, RAMAID, OBJID, ELEMID - 1):
+    #    • родитель Рама (PROFILTYPE=1)   -> Цех 1 (arm_std_m / arm_dver_m этой рамы);
+    #    • родитель Створка (PROFILTYPE=2)-> Цех 1 (arm_std_m / arm_dver_m этой створки);
+    #    • родитель Импост (PROFILTYPE=3) -> Цех 2 (imp_arm_std_m / imp_arm_other_m владельца импоста);
+    #    • армирование соединителей/доборок (RAMAID=0 / родитель не в 1..3) НЕ приписывается рамам и импостам.
+    has_b7_arm = False
     has_b7_imp_arm = False
 
-    for izd, rid, oid, matart, mname, is_dv, length_m in arm_rows:
-        is_std_imp = is_std_impost_arming(matart, mname)
-        is_imp_arm = is_std_imp or ((izd, rid, oid) in impost_obj_keys) or ('имп' in mname.lower())
+    for konid_row, izd, rid, oid, elemid, matart, mname, is_dv, length_m in arm_rows:
+        parent = None
+        if elemid > 0:
+            parent = (
+                profile_by_kon_elem.get((konid_row, izd, rid, oid, elemid - 1))
+                or profile_by_elem.get((izd, rid, oid, elemid - 1))
+            )
+            if parent is None:
+                # Армирование не относится к раме/створке/импосту (например, соединитель/угловой профиль RAMAID=0)
+                continue
+        else:
+            # Резерв только для устаревших записей без ELEMID (и строго при rid > 0)
+            if rid <= 0:
+                continue
+            if (izd, rid, oid) in impost_obj_keys:
+                parent = ('IMP', (izd, rid, oid))
+            elif (izd, rid, oid) in stvs:
+                parent = ('STV', (izd, rid, oid))
+            elif (izd, rid) in ramas:
+                parent = ('RAMA', (izd, rid))
+            else:
+                continue
 
-        if is_imp_arm:
+        p_kind, p_key = parent
+        if p_kind == 'IMP':
+            has_b7_arm = True
             has_b7_imp_arm = True
-            imp_key = 'imp_arm_std_m' if is_std_imp else 'imp_arm_other_m'
-            owner = impost_owner_by_obj.get((izd, rid, oid))
+            imp_key = 'imp_arm_std_m' if is_std_impost_arming(matart, mname) else 'imp_arm_other_m'
+            owner = impost_owner_by_obj.get(p_key)
             if owner is not None:
                 kind_o, key_o = owner
                 (stvs if kind_o == 'STV' else ramas)[key_o][imp_key] += length_m
             elif (izd, rid) in ramas:
                 ramas[(izd, rid)][imp_key] += length_m
-            else:
-                same_r = [k for k in ramas.keys() if k[0] == izd]
-                if same_r:
-                    ramas[same_r[0]][imp_key] += length_m
-                else:
-                    same_s = [k for k in stvs.keys() if k[0] == izd]
-                    if same_s:
-                        stvs[same_s[0]][imp_key] += length_m
-        else:
+        elif p_kind == 'STV':
+            has_b7_arm = True
             field_key = 'arm_dver_m' if is_dv else 'arm_std_m'
-            if (izd, rid, oid) in stvs:
-                stvs[(izd, rid, oid)][field_key] += length_m
-            elif (izd, rid) in ramas:
-                ramas[(izd, rid)][field_key] += length_m
-            else:
-                same_r = [k for k in ramas.keys() if k[0] == izd]
-                if same_r:
-                    ramas[same_r[0]][field_key] += length_m
-                else:
-                    same_s = [k for k in stvs.keys() if k[0] == izd]
-                    if same_s:
-                        stvs[same_s[0]][field_key] += length_m
+            stvs[p_key][field_key] += length_m
+        elif p_kind == 'RAMA':
+            has_b7_arm = True
+            field_key = 'arm_dver_m' if is_dv else 'arm_std_m'
+            ramas[p_key][field_key] += length_m
+        elif p_kind == 'SHTULP':
+            has_b7_arm = True
+            field_key = 'arm_dver_m' if is_dv else 'arm_std_m'
+            if p_key in ramas:
+                ramas[p_key][field_key] += length_m
 
     # 5. Читаем BASE3: резервное армирование, металл импоста, брус, резина, копыта, замки, ручки, петли дверные
     arm_std_b3 = arm_dver_b3 = imp_arm_std_b3 = imp_arm_other_b3 = 0.0
@@ -1290,8 +1546,10 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
                 return mc
         return b4_color or b1_color or ''
 
-    def _count_w0301(bars_list):
-        return sum(len(b.get('w0301_list') or []) for b in bars_list)
+    note_dn = 'DN' in clean_str(b4.get('PRIMPROIZV'))
+
+    def _count_cnc_dren(bars_list):
+        return sum(_count_cnc_drainage_for_bar(b, note_dn=note_dn) for b in bars_list)
 
     def _bars_len_m(bars_list):
         return sum(ze._to_float(b.get('LENGTH'), 0.0) / 1000.0 for b in bars_list)
@@ -1323,7 +1581,8 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
         welded = count_welded_corners(pvc_bars, has_porog=has_porog)
         saw_rama = len(pvc_bars)
         saw_imp = len(imp_bars)
-        dren_cnt = _count_w0301(pvc_bars + imp_bars)
+        dren_cnt = _count_cnc_dren(pvc_bars + imp_bars)
+        rezina_m_geom = _calc_item_rezina_m('RAMA', pvc_bars, imp_bars)
 
         sash_n = len(unit_sashes)
         u_lbl = f"Рама {rid} ({sash_n} ств.)" if sash_n > 0 else f"Рама {rid} (глух.)"
@@ -1372,7 +1631,7 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
             'IMP_ARM_OTHER_M': round(rdata['imp_arm_other_m'], 3),
             'POROG_POINTS_CNT': len(porog_bars) * 2,
             'BRUS_M': 0.0,
-            'REZINA_M': 0.0,
+            'REZINA_M': round(rezina_m_geom, 3),
             'PAINT_CORNERS_1S_CNT': int(welded) if lam_side == 1 else 0,
             'PAINT_CORNERS_2S_CNT': int(welded) if lam_side == 2 else 0,
             # Цех 3, 4, Погрузка (заполняются ниже для всех якорных строк)
@@ -1413,7 +1672,8 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
         welded = count_welded_corners(s_bars, has_porog=False)
         saw_stv = len(s_bars)
         saw_imp = len(imp_bars)
-        dren_cnt = _count_w0301(s_bars + imp_bars)
+        dren_cnt = _count_cnc_dren(s_bars + imp_bars)
+        rezina_m_geom = _calc_item_rezina_m('STVORKA', s_bars, imp_bars)
 
         lbl = f"Створка {rid}.{oid}" if rid > 0 else f"Створка {oid}"
 
@@ -1464,7 +1724,7 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
             'IMP_ARM_OTHER_M': round(sdata['imp_arm_other_m'], 3),
             'POROG_POINTS_CNT': 0,
             'BRUS_M': 0.0,
-            'REZINA_M': 0.0,
+            'REZINA_M': round(rezina_m_geom, 3),
             'PAINT_CORNERS_1S_CNT': int(welded) if lam_side == 1 else 0,
             'PAINT_CORNERS_2S_CNT': int(welded) if lam_side == 2 else 0,
             # Цех 3, 4, Погрузка
@@ -1518,7 +1778,7 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
             for it, val in zip(std_t, _distribute_float_by_weights(arm_std_b3, [x['_prof_m'] for x in std_t])):
                 it['ARM_STD_M'] = round(val, 3)
 
-    if not has_b7_imp_arm and (imp_arm_std_b3 > 0.0 or imp_arm_other_b3 > 0.0):
+    if (not has_b7_arm) and (not has_b7_imp_arm) and (imp_arm_std_b3 > 0.0 or imp_arm_other_b3 > 0.0):
         imp_t = [it for it in items_out if it['SAW_IMP_CNT'] > 0]
         if imp_t:
             if imp_arm_std_b3 > 0.0:
@@ -1528,7 +1788,7 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
                 for it, val in zip(imp_t, _distribute_float_by_weights(imp_arm_other_b3, [x['_imp_m'] for x in imp_t])):
                     it['IMP_ARM_OTHER_M'] = round(val, 3)
 
-    # 8. Цех 2: Подставочный брус (низ рамы без порога) и Резина (пропорционально периметру рамы/створки)
+    # 8. Цех 2: Подставочный брус (низ рамы без порога) и резерв Резины (только если нет геометрии BASE7)
     if brus_m_b3 > 0.0:
         brus_ramas = [it for it in items_out if it['ITEM_TYPE'] == 'RAMA' and not it['_has_porog']]
         if not brus_ramas:
@@ -1537,7 +1797,7 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
             for it, val in zip(brus_ramas, _distribute_float_by_weights(brus_m_b3, [x['_bottom_m'] or x['_prof_m'] for x in brus_ramas])):
                 it['BRUS_M'] = round(val, 3)
 
-    if rezina_m_b3 > 0.0:
+    if sum(it['REZINA_M'] for it in items_out) <= 1e-6 and rezina_m_b3 > 0.0:
         for it, val in zip(items_out, _distribute_float_by_weights(rezina_m_b3, [x['_prof_m'] for x in items_out])):
             it['REZINA_M'] = round(val, 3)
 
@@ -1724,7 +1984,7 @@ def calculate_and_save_zp_izdel(zaknums, date_ship_map=None, date_zay_map=None, 
             "LENGTH", "ANGLE_L", "ANGLE_R", "ORIENT", "ORIENT2",
             _opt(b7_cols, "GEOMETRYB", "''"), _opt(b7_cols, "GEOMETRY", "''"),
         ])
-        b4_sel_sql = ", ".join(["ZAKNUM", "KONNUM", "KONID", "COLOR", "KOLVO", _opt(b4_cols, "VES", "0")])
+        b4_sel_sql = ", ".join(["ZAKNUM", "KONNUM", "KONID", "COLOR", "KOLVO", _opt(b4_cols, "VES", "0"), _opt(b4_cols, "PRIMPROIZV", "''")])
         b6_sel_sql = ", ".join([
             "ZAKNUM", "KONNUM", "KONID", _opt(b6_cols, "RAMAID", "0"),
             "SPNAME", "L", "H", "PLMKV", "KOLVO", _opt(b6_cols, "VES", "0"),
