@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 28: zp_izdel_engine.py (Версия 2.1 — Точное армирование по BASE7 ELEMID-1, резина по GEOMETRY, дренаж по правилам CNC)
+Модуль 28: zp_izdel_engine.py (Версия 2.3 — Вкладка «Все цеха» без Погрузки с привязкой ЗП № из «ЗП сейчас»)
 Движок расчёта сдельной ЗП по изделиям и справочник расценок (`CCALC.ZP_RATES`),
 таблица изделий (`CCALC.ZP_IZDEL`) и настройка ПК фиксации (`CCALC.ZP_STAGE_CFG`).
 
@@ -65,12 +65,13 @@ LOAD_HEAVY_KG_THRESHOLD = 100.0
 
 # ================= ОПИСАНИЕ РЕЖИМОВ ПРОСМОТРА (ЦЕХОВ) =================
 WORKSHOP_VIEWS = [
-    ("PREP",    "Цех 1: Подготовка",        "ZP_NUM",   "STAGE1_DATE", "STAGE1_DONE", "SUM_PREP_TOTAL",  False),
-    ("IMP",     "Цех 2: Импост / Резина",   "ZP_NUM_2", "STAGE2_DATE", "STAGE2_DONE", "SUM_IMP_TOTAL",   False),
-    ("FURN",    "Цех 3: Фурнитура",         "ZP_NUM_3", "STAGE3_DATE", "STAGE3_DONE", "SUM_FURN_TOTAL",  True),
-    ("GLAZE",   "Цех 4: Штапиковка / ОТК",  "ZP_NUM_4", "STAGE4_DATE", "STAGE4_DONE", "SUM_GLAZE_TOTAL", True),
-    ("LOAD",    "Погрузка",                 "ZP_NUM_5", "STAGE5_DATE", "STAGE5_DONE", "SUM_LOAD_TOTAL",  True),
-    ("SUMMARY", "Сводка (Все цеха)",        "ZP_NUM",   "STAGE4_DATE", "STAGE4_DONE", "SUM_ALL_TOTAL",   True),
+    ("PREP",     "Цех 1: Подготовка",        "ZP_NUM",     "STAGE1_DATE", "STAGE1_DONE", "SUM_PREP_TOTAL",  False),
+    ("IMP",      "Цех 2: Импост / Резина",   "ZP_NUM_2",   "STAGE2_DATE", "STAGE2_DONE", "SUM_IMP_TOTAL",   False),
+    ("FURN",     "Цех 3: Фурнитура",         "ZP_NUM_3",   "STAGE3_DATE", "STAGE3_DONE", "SUM_FURN_TOTAL",  True),
+    ("GLAZE",    "Цех 4: Штапиковка / ОТК",  "ZP_NUM_4",   "STAGE4_DATE", "STAGE4_DONE", "SUM_GLAZE_TOTAL", True),
+    ("LOAD",     "Погрузка",                 "ZP_NUM_5",   "STAGE5_DATE", "STAGE5_DONE", "SUM_LOAD_TOTAL",  True),
+    ("ALL_WORK", "Все цеха",                 "ZP_NOW_NUM", "STAGE4_DATE", "STAGE4_DONE", "SUM_ALL_NO_LOAD", False),
+    ("SUMMARY",  "Сводка (Все цеха)",        "ZP_NUM",     "STAGE4_DATE", "STAGE4_DONE", "SUM_ALL_TOTAL",   True),
 ]
 WORKSHOP_VIEW_MAP = {v[0]: v for v in WORKSHOP_VIEWS}
 
@@ -186,6 +187,69 @@ ZP_IZDEL_COLUMNS_BY_VIEW = {
         ("LOAD_GT100_CNT",    "Свыше 100 кг шт",   96, "int"),
         ("SUM_LOAD_TOTAL",    "Погрузка ₽",        96, "f2"),
     ],
+    "ALL_WORK": [
+        ("ZP_NOW_NUM",           "ЗП №",             72, "zpnum"),
+        ("ZAKNUM",               "Заказ",           104, "str"),
+        ("KONNUM",               "Констр.",          56, "int"),
+        ("NUMIZDELIE",           "Экз.",             44, "int"),
+        ("ITEM_LABEL",           "Изделие",          90, "str"),
+        ("COLOR_GROUP",          "Бел/Цв",           72, "str"),
+        ("LAM_LABEL",            "Ламинация",        82, "str"),
+        ("COLOR",                "Цвет",            102, "str"),
+        ("DATE_ZAY",             "Дата заявки",      82, "date"),
+        ("DATE_SHIP",            "Отгрузка",         82, "date"),
+        # --- Цех 1: Подготовка ---
+        ("SAW_RAMA_CNT",         "Пила рама",        66, "int"),
+        ("SAW_STV_CNT",          "Пила ств.",        64, "int"),
+        ("SAW_IMP_CNT",          "Пила имп.",        64, "int"),
+        ("SUM_SAW",              "Пила ₽",           72, "f2"),
+        ("ARM_STD_M",            "Арм. окн м",       74, "f3"),
+        ("ARM_DVER_M",           "Арм. дв м",        72, "f3"),
+        ("KOPYTA_VAL",           "Копыта/8",         66, "f3"),
+        ("ZAMKI_CNT",            "Замки",            54, "int"),
+        ("SUM_ARM",              "Арм. ₽",           72, "f2"),
+        ("DRENAZH_CNT",          "Дрен./вент.",      74, "int"),
+        ("RUCHKA_OKN_CNT",       "Ручка окн",        68, "int"),
+        ("NAZHIM_CNT",           "Нажимн.",          62, "int"),
+        ("OFIS_RUCHKA_CNT",      "Офисн. р.",        66, "int"),
+        ("SUM_DREN",             "Дрен. ₽",          72, "f2"),
+        ("WELD_CORNERS_CNT",     "Сварка угл.",      74, "int"),
+        ("SUM_WELD",             "Сварка ₽",         74, "f2"),
+        ("CLEAN_CORNERS_CNT",    "Зачист. угл.",     76, "int"),
+        ("SUM_CLEAN",            "Зачист. ₽",        74, "f2"),
+        ("SUM_PREP_TOTAL",       "Итого Цех 1 ₽",    94, "f2"),
+        # --- Цех 2: Импост / Резина ---
+        ("IMP_JOINTS_CNT",       "Импост т.с.",      76, "int"),
+        ("IMP_ARM_STD_M",        "Мет. имп. стд м",  92, "f3"),
+        ("IMP_ARM_OTHER_M",      "Мет. имп. ост м",  92, "f3"),
+        ("POROG_POINTS_CNT",     "Пороги ×2",        72, "int"),
+        ("SUM_IMPOST",           "Импост ₽",         76, "f2"),
+        ("BRUS_M",               "Подставочн. м",    88, "f3"),
+        ("SUM_BRUS",             "Подст. ₽",         74, "f2"),
+        ("REZINA_M",             "Резина м",         76, "f3"),
+        ("SUM_REZINA",           "Резина ₽",         74, "f2"),
+        ("PAINT_CORNERS_1S_CNT", "Покр. 1-ст угл",   88, "int"),
+        ("PAINT_CORNERS_2S_CNT", "Покр. 2-ст угл",   88, "int"),
+        ("SUM_PAINT",            "Покраска ₽",       80, "f2"),
+        ("SUM_IMP_TOTAL",        "Итого Цех 2 ₽",    96, "f2"),
+        # --- Цех 3: Фурнитура ---
+        ("FURN_KOMPL_CNT",       "Компл. фурн.",     86, "int"),
+        ("PETLI_DVER_CNT",       "Петли дв.",        74, "int"),
+        ("OTVETKA_ZAMOK_CNT",    "Ответка зам.",     86, "int"),
+        ("SHTULP_POINTS_CNT",    "Штульп ×2",        78, "int"),
+        ("SUM_FURN_TOTAL",       "Итого Цех 3 ₽",   100, "f2"),
+        # --- Цех 4: Штапиковка / ОТК ---
+        ("SP_LE25_CNT",          "СП ≤25 кг шт",     86, "int"),
+        ("SP_GT25_CNT",          "СП >25 кг шт",     86, "int"),
+        ("SENDVICH_PERIM_M",     "Сэндв. перим. м",  96, "f3"),
+        ("SUM_SHTAP",            "Штапик. ₽",        82, "f2"),
+        ("OTK_GLUHAR_CNT",       "ОТК глух.",        74, "int"),
+        ("OTK_STV_CNT",          "ОТК со ств.",      82, "int"),
+        ("SUM_OTK",              "ОТК ₽",            78, "f2"),
+        ("SUM_GLAZE_TOTAL",      "Итого Цех 4 ₽",   100, "f2"),
+        # --- Общий итог без Погрузки ---
+        ("SUM_ALL_NO_LOAD",      "Итого Все цеха ₽", 110, "f2"),
+    ],
     "SUMMARY": [
         ("ZP_NUM",            "ЗП № (Ц1)",         74, "zpnum"),
         ("ZAKNUM",            "Заказ",            108, "str"),
@@ -213,8 +277,9 @@ FIRST_SUM_COL_BY_VIEW = {
     "IMP":     "IMP_JOINTS_CNT",
     "FURN":    "FURN_KOMPL_CNT",
     "GLAZE":   "SP_LE25_CNT",
-    "LOAD":    "UNIT_VES_KG",
-    "SUMMARY": "UNIT_VES_KG",
+    "LOAD":     "UNIT_VES_KG",
+    "ALL_WORK": "SAW_RAMA_CNT",
+    "SUMMARY":  "UNIT_VES_KG",
 }
 FIRST_SUM_IZDEL_COL = FIRST_SUM_COL_BY_VIEW["PREP"]
 
@@ -1522,7 +1587,7 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
                     rezina_m_b3 += qty
 
         if ze._is_sht_edizm(edizm):
-            if ze._rule_matches(r_kopyta, matname):
+            if ze._rule_matches(r_kopyta, name_and_art):
                 kopyta_raw += qty
             if razdel == 'фурнитура' and ze._rule_matches(r_zamki, matname):
                 zamki_raw += qty
@@ -2354,6 +2419,38 @@ def fetch_zp_izdel_rows_for_zaknums(zaknums):
                 )
                 rows.extend(cur.fetchall())
 
+        # Подтягиваем «ЗП №» из «ЗП сейчас» / «ЗП Конструкции» (таблица CCALC.ZP) для вкладки «Все цеха»
+        zp_now_by_knum = {}
+        zp_now_by_kid = {}
+        zp_now_by_zak = {}
+        try:
+            with conn.cursor(dictionary=True, buffered=True) as cur_z:
+                cur_z.execute(f"SHOW TABLES FROM `{SRC_DB}` LIKE 'ZP'")
+                if cur_z.fetchone():
+                    for i in range(0, len(clean_zaks), 250):
+                        batch = clean_zaks[i:i + 250]
+                        ph = ", ".join(["%s"] * len(batch))
+                        cur_z.execute(
+                            f"SELECT `ZAKNUM`, `KONNUM`, `KONID`, `ZP_NUM` "
+                            f"FROM `{SRC_DB}`.`ZP` "
+                            f"WHERE `ZAKNUM` IN ({ph}) AND TRIM(COALESCE(`ZP_NUM`, '')) != ''",
+                            tuple(batch),
+                        )
+                        for zr in cur_z.fetchall():
+                            zk_z = clean_str(zr.get('ZAKNUM'))
+                            zn_z = clean_str(zr.get('ZP_NUM'))
+                            if not zk_z or not zn_z:
+                                continue
+                            kn_z = int(zr.get('KONNUM') or 0)
+                            ki_z = int(zr.get('KONID') or 0)
+                            if kn_z > 0:
+                                zp_now_by_knum[(zk_z, kn_z)] = zn_z
+                            if ki_z > 0:
+                                zp_now_by_kid[(zk_z, ki_z)] = zn_z
+                            zp_now_by_zak.setdefault(zk_z, set()).add(zn_z)
+        except Exception:
+            pass
+
         # Агрегируем суммы Цеха 1 и Цеха 2 по собранному изделию (рама + все её створки) для вкладки «Сводка»
         unit_prep_sum = {}
         unit_imp_sum = {}
@@ -2363,13 +2460,30 @@ def fetch_zp_izdel_rows_for_zaknums(zaknums):
             unit_imp_sum[uk] = unit_imp_sum.get(uk, 0.0) + ze._to_float(r.get('SUM_IMP_TOTAL'), 0.0)
 
         for r in rows:
+            zk_r = clean_str(r.get('ZAKNUM'))
+            kn_r = int(r.get('KONNUM') or 0)
+            ki_r = int(r.get('KONID') or 0)
+            zp_now_val = zp_now_by_knum.get((zk_r, kn_r)) or zp_now_by_kid.get((zk_r, ki_r)) or ''
+            if not zp_now_val:
+                z_set = zp_now_by_zak.get(zk_r)
+                if z_set and len(z_set) == 1:
+                    zp_now_val = next(iter(z_set))
+            r['ZP_NOW_NUM'] = zp_now_val
+
             r['COLOR_GROUP'] = ze.COLORED_LABEL if int(r.get('IS_COLORED') or 0) else ze.WHITE_LABEL
             r['LAM_LABEL'] = lamination_label(r.get('LAM_SIDE'))
-            uk = (clean_str(r.get('ZAKNUM')), int(r.get('KONNUM') or 0), int(r.get('NUMIZDELIE') or 1), int(r.get('RAMAID') or 0))
+            uk = (zk_r, kn_r, int(r.get('NUMIZDELIE') or 1), int(r.get('RAMAID') or 0))
             u_prep = round(unit_prep_sum.get(uk, 0.0), 2)
             u_imp = round(unit_imp_sum.get(uk, 0.0), 2)
             r['UNIT_SUM_PREP'] = u_prep
             r['UNIT_SUM_IMP'] = u_imp
+            r['SUM_ALL_NO_LOAD'] = round(
+                ze._to_float(r.get('SUM_PREP_TOTAL'), 0.0)
+                + ze._to_float(r.get('SUM_IMP_TOTAL'), 0.0)
+                + ze._to_float(r.get('SUM_FURN_TOTAL'), 0.0)
+                + ze._to_float(r.get('SUM_GLAZE_TOTAL'), 0.0),
+                2,
+            )
             r['SUM_ALL_TOTAL'] = round(
                 u_prep + u_imp
                 + ze._to_float(r.get('SUM_FURN_TOTAL'), 0.0)
@@ -2676,7 +2790,11 @@ def export_zp_izdel_to_excel(rows, filepath, view_code='PREP', rates_map=None):
             c.alignment = Alignment(horizontal="center")
         rp = 4
         for rcode, rinfo in rates_map.items():
-            if view_code != 'SUMMARY' and clean_str(rinfo.get('workshop_code')) != view_code:
+            w_code = clean_str(rinfo.get('workshop_code'))
+            if view_code == 'ALL_WORK':
+                if w_code not in ('PREP', 'IMP', 'FURN', 'GLAZE'):
+                    continue
+            elif view_code != 'SUMMARY' and w_code != view_code:
                 continue
             for ci, v in enumerate((
                 rinfo.get('workshop_name', ''),

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 25: screen_zp.py (Версия 3.7 — накопительная фильтрация на всех 3 вкладках ЗП)
+Модуль 25: screen_zp.py (Версия 3.8 — вкладка «Все цеха» без Погрузки в «ЗП Изделия» с привязкой ЗП № из «ЗП сейчас»)
 Экран раздела «ЗП» (ZPFrame) для ERP управления производством ПВХ.
 Изменения v1.5:
   - Строка автосуммы «СУММА» вынесена в отдельный закреплённый внизу таблицы виджет
@@ -2152,9 +2152,9 @@ class ZPRatesDialog(tk.Toplevel):
         top.pack(side=tk.TOP, fill=tk.X)
 
         ttk.Label(top, text="Цех:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 4))
-        ws_names = ["Все цеха"] + [v[1] for v in zie.WORKSHOP_VIEWS if v[0] != "SUMMARY"]
+        ws_names = ["Все цеха"] + [v[1] for v in zie.WORKSHOP_VIEWS if v[0] not in ("SUMMARY", "ALL_WORK")]
         init_ws_lbl = "Все цеха"
-        if self.initial_workshop and self.initial_workshop in zie.WORKSHOP_VIEW_MAP and self.initial_workshop != "SUMMARY":
+        if self.initial_workshop and self.initial_workshop in zie.WORKSHOP_VIEW_MAP and self.initial_workshop not in ("SUMMARY", "ALL_WORK"):
             init_ws_lbl = zie.WORKSHOP_VIEW_MAP[self.initial_workshop][1]
 
         self.var_ws_filter = tk.StringVar(value=init_ws_lbl)
@@ -2548,7 +2548,7 @@ class ZPStageWorkplacesDialog(tk.Toplevel):
 # ==============================================================================
 IZDEL_DATE_FILTER_COLS = {"DATE_ZAY", "DATE_SHIP", "STAGE1_DATE", "STAGE2_DATE", "STAGE3_DATE", "STAGE4_DATE", "STAGE5_DATE"}
 IZDEL_FILTERABLE_COLS = (
-    {"ZP_NUM", "ZP_NUM_2", "ZP_NUM_3", "ZP_NUM_4", "ZP_NUM_5", "ZAKNUM", "ITEM_LABEL", "UNIT_LABEL", "COLOR_GROUP", "LAM_LABEL"}
+    {"ZP_NUM", "ZP_NUM_2", "ZP_NUM_3", "ZP_NUM_4", "ZP_NUM_5", "ZP_NOW_NUM", "ZAKNUM", "ITEM_LABEL", "UNIT_LABEL", "COLOR_GROUP", "LAM_LABEL"}
     | IZDEL_DATE_FILTER_COLS
 )
 IZDEL_TOTAL_ROW_IID = "zpi_total_row"
@@ -2562,7 +2562,7 @@ class ZPIzdelTab(ttk.Frame):
         self.on_back_to_vybor = on_back_to_vybor
         self.orders_provider = orders_provider
 
-        self.active_view = "PREP"   # PREP | IMP | FURN | GLAZE | LOAD | SUMMARY
+        self.active_view = "PREP"   # PREP | IMP | FURN | GLAZE | LOAD | ALL_WORK | SUMMARY
         self.orders_dates_map = {}
         self.orders_ship_map = {}
         self.orders_zay_map = {}
@@ -2794,9 +2794,9 @@ class ZPIzdelTab(ttk.Frame):
             else:
                 btn.configure(bg="#cbd5e1", fg="#0f172a", activebackground="#94a3b8", activeforeground="#0f172a")
 
-        # В «Сводке» нельзя присваивать ЗП № (он свой для каждого цеха)
-        is_sum = (self.active_view == "SUMMARY")
-        st_zp = tk.DISABLED if (self._read_only or is_sum) else tk.NORMAL
+        # В «Все цеха» ЗП № подтягивается из «ЗП сейчас», а в «Сводке» у каждого цеха свой ЗП №
+        is_readonly_zp = self.active_view in ("SUMMARY", "ALL_WORK")
+        st_zp = tk.DISABLED if (self._read_only or is_readonly_zp) else tk.NORMAL
         self.btn_assign_zp.configure(state=st_zp)
         self.btn_clr_zp.configure(state=st_zp)
 
@@ -2828,7 +2828,7 @@ class ZPIzdelTab(ttk.Frame):
         self._apply_workshop_columns()
         self._update_ws_buttons_style()
         self._render_rows()
-        if view_code != "SUMMARY":
+        if view_code not in ("SUMMARY", "ALL_WORK"):
             self.fill_next_zp_num(silent=True)
 
     # ================== СИНХРОНИЗАЦИЯ СТРОКИ «СУММА» ==================
@@ -3254,7 +3254,7 @@ class ZPIzdelTab(ttk.Frame):
                 raw_vals = sorted({clean_str(r.get(col_id)) for r in source_rows}, key=lambda s: (s != "", self._natural_key(s)))
             display_vals = [EMPTY_FILTER_LBL if v == "" else v for v in raw_vals]
 
-            is_zp_col = col_id in zie.ALLOWED_ZP_NUM_COLS
+            is_zp_col = (col_id in zie.ALLOWED_ZP_NUM_COLS) or (col_id == "ZP_NOW_NUM")
             if is_zp_col:
                 pr = ttk.Frame(container)
                 pr.pack(fill=tk.X, pady=(0, 6))
@@ -3543,6 +3543,15 @@ class ZPIzdelTab(ttk.Frame):
                     f"ИТОГО: {sums['SUM_LOAD_TOTAL']:.2f} ₽"
                 )
             )
+        elif self.active_view == "ALL_WORK":
+            self.lbl_totals.configure(
+                text=(
+                    f"ВСЕ ЦЕХА без Погрузки ({len(rows)} изд. | ЗП № из «ЗП сейчас»)  ||  "
+                    f"Цех 1: {sums['SUM_PREP_TOTAL']:.2f} ₽ • Цех 2: {sums['SUM_IMP_TOTAL']:.2f} ₽ • "
+                    f"Цех 3: {sums['SUM_FURN_TOTAL']:.2f} ₽ • Цех 4: {sums['SUM_GLAZE_TOTAL']:.2f} ₽  ==>  "
+                    f"ИТОГО: {sums['SUM_ALL_NO_LOAD']:.2f} ₽"
+                )
+            )
         else:
             self.lbl_totals.configure(
                 text=(
@@ -3566,7 +3575,7 @@ class ZPIzdelTab(ttk.Frame):
                 messagebox.showerror("Ошибка БД", str(e), parent=self)
 
     def assign_zp_num_to_selected(self):
-        if self._read_only or self.active_view == "SUMMARY":
+        if self._read_only or self.active_view in ("SUMMARY", "ALL_WORK"):
             return
         selected_rows = self._selected_data_rows()
         if not selected_rows:
@@ -3612,7 +3621,7 @@ class ZPIzdelTab(ttk.Frame):
         )
 
     def clear_zp_num_from_selected(self):
-        if self._read_only or self.active_view == "SUMMARY":
+        if self._read_only or self.active_view in ("SUMMARY", "ALL_WORK"):
             return
         zp_col = self._cur_zp_col()
         selected_rows = self._selected_data_rows()
@@ -5723,11 +5732,16 @@ class ZPFrame(ttk.Frame):
                 self.tab_now.reload_table(auto_calc_new=False)
         elif tab is self.tab_constructions and self.tab_constructions._loaded_once and not self.tab_constructions._busy:
             self.tab_constructions.reload_table(auto_calc_new=False)
-        elif tab is self.tab_izdel and not self.tab_izdel._loaded_once:
-            self.tab_izdel.on_activate(
-                selected_zaknums=self._last_selected_zaknums,
-                orders_source=self._last_orders_source,
-            )
+        elif tab is self.tab_izdel:
+            if not self.tab_izdel._loaded_once:
+                self.tab_izdel.on_activate(
+                    selected_zaknums=self._last_selected_zaknums,
+                    orders_source=self._last_orders_source,
+                )
+            elif not self.tab_izdel._busy:
+                # Синхронизируем актуальные ЗП № из «ЗП сейчас» для вкладки «Все цеха»
+                sel_ids = {r['id'] for r in self.tab_izdel._selected_data_rows()}
+                self.tab_izdel.reload_table(preserve_selection_ids=sel_ids, auto_calc_new=False, sync_workshop=False)
 
     def on_activate(self, selected_zaknums=None, orders_source=None):
         self._last_selected_zaknums = list(selected_zaknums or [])

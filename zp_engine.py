@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 24: zp_engine.py (Версия 2.0 — в «ЗП сейчас» столбец «ИТОГО» размещён между «Отгрузка» и «Цвет»)
+Модуль 24: zp_engine.py (Версия 2.1 — в учёт копыт KOPYTA_DVER_SHT добавлен артикул 34026-11040 и поиск по MATART+MATNAME)
 Движок расчёта показателей заработной платы (таблицы CCALC.ZP и CCALC.ZP_RULES).
 Изменения v1.6:
   - Москитные сетки из BASE10 разделены на оконные (`MS_SHT`, «М/С окн шт») и дверные
@@ -133,8 +133,8 @@ DEFAULT_ZP_RULES = [
      "Колпачки водоотвода из BASE3 (в расчете умножается на 2)"),
     ("PETLI_DVER_SHT",    "BASE3",          "MATNAME_CONTAINS", "петля дверн", "м/с|моск|накладк|колпач|винт|саморез",
      "Дверные петли по наличию 'Петля дверн' в BASE3.MATNAME"),
-    ("KOPYTA_DVER_SHT",   "BASE3",          "MATNAME_CONTAINS", "копыто", "",
-     "Угловые соединители двери (копыта) из BASE3 (в расчете делится на 2)"),
+    ("KOPYTA_DVER_SHT",   "BASE3",          "MATNAME_CONTAINS", "копыто|34026-11040", "",
+     "Угловые соединители двери (копыта) из BASE3 по названию или артикулу 34026-11040 (в расчете делится на 2)"),
     ("ZAMKI_DVER_SHT",    "BASE3",          "MATNAME_CONTAINS", "замок",
      "туалет|планк|ответн|сердцев|цилиндр|ключ|накладк|винт|саморез|армир",
      "Дверные замки в RAZDEL='фурнитура', шт."),
@@ -557,6 +557,21 @@ def ensure_zp_tables(conn=None):
                 """,
                 DEFAULT_ZP_RULES,
             )
+
+            # Авто-миграция правила KOPYTA_DVER_SHT: добавляем артикул 34026-11040 в существующую БД
+            cur.execute(
+                f"SELECT `pattern_text` FROM `{SRC_DB}`.`ZP_RULES` WHERE `field_code` = 'KOPYTA_DVER_SHT'"
+            )
+            row_kop = cur.fetchone()
+            if row_kop is not None:
+                cur_pat = clean_str(row_kop[0])
+                if '34026-11040' not in cur_pat.lower():
+                    new_pat = f"{cur_pat}|34026-11040" if cur_pat else "копыто|34026-11040"
+                    cur.execute(
+                        f"UPDATE `{SRC_DB}`.`ZP_RULES` SET `pattern_text` = %s WHERE `field_code` = 'KOPYTA_DVER_SHT'",
+                        (new_pat,),
+                    )
+
             conn.commit()
     finally:
         if own_conn and conn:
@@ -1540,7 +1555,7 @@ def _compute_single_construction_zp(zk, knum, date_ship, b4, b1_color,
                 drenazh_raw += qty
             if _rule_matches(r_petli, matname):
                 petli_dver_sht += qty
-            if _rule_matches(r_kopyta, matname):
+            if _rule_matches(r_kopyta, name_and_art):
                 kopyta_raw += qty
             if razdel == 'фурнитура' and _rule_matches(r_zamki, matname):
                 zamki_dver_sht += qty
