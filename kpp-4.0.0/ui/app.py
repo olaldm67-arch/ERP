@@ -10,13 +10,14 @@ from tkinter import ttk
 
 from config import AppConfig, FONTS
 from database.connection import Database
-from models import Workplace, ActionResult
+from models import Workplace, Detal, ActionResult, WorksSummary
 from services.worker_service import WorkerService
 from services.detal_service import DetalService, DetalDisplayData
-from ui.dialogs import ConnectionDialog, show_auto_popup
+from services.works_service import WorksService
+from ui.dialogs import ConnectionDialog, WorkplaceSelectDialog, show_auto_popup
 from ui.widgets import (
     DetalInfoPanel,
-    StatsPanel,
+    WorksTablePanel,
     WorkersTablePanel,
     StatusIndicator,
 )
@@ -42,15 +43,26 @@ class Application:
         self.detal_service = detal_service
 
         self.workplace: Optional[Workplace] = None
+        self._real_ip: int = int(cfg.my_ip)
+        self._modal_open: bool = False
         self.entry: Optional[tk.Entry] = None
         self.conn_dialog: Optional[ConnectionDialog] = None
         self._health_executor = ThreadPoolExecutor(max_workers=1)
+        self._works_executor = ThreadPoolExecutor(max_workers=1)
+        self._works_req_id = 0
+        self._current_detal: Optional[Detal] = None
+        self._layout_job = None
+        self._fitting_layout = False
+        self.works_service = WorksService(cfg)
 
         # Виджеты (инициализируются после подключения к БД)
+        self.left_frame: Optional[ttk.Frame] = None
+        self.bottom_frame: Optional[tk.Frame] = None
+        self.btn_switch_workplace: Optional[tk.Button] = None
         self.workplace_label: Optional[tk.Label] = None
         self.info_label: Optional[tk.Label] = None
         self.detal_panel: Optional[DetalInfoPanel] = None
-        self.stats_panel: Optional[StatsPanel] = None
+        self.works_panel: Optional[WorksTablePanel] = None
         self.workers_table: Optional[WorkersTablePanel] = None
         self.status_indicator: Optional[StatusIndicator] = None
         self.image_viewer: Optional[ConstructionViewerPanel] = None
@@ -142,11 +154,26 @@ class Application:
             except tk.TclError:
                 pass
 
+    def _is_ip_spoofed(self) -> bool:
+        return self.workplace is not None and self.workplace.ip != self._real_ip
+
+    def _update_workplace_header(self) -> None:
+        if self.workplace is None or self.workplace_label is None:
+            return
+        if self._is_ip_spoofed():
+            self.workplace_label.config(
+                text=f"{self.workplace.name} [IP {self.workplace.ip}]",
+                fg="#b45309",
+            )
+        else:
+            self.workplace_label.config(text=self.workplace.name, fg="#1d4ed8")
+
     def _update_window_title(self, occupied: int = 0) -> None:
         profile_tag = f" [Ноутбук: {self.cfg.db_host}]" if self.cfg.profile == "laptop" else ""
         if self.workplace is not None:
+            spoof_tag = f" [подмена IP: {self.workplace.ip}]" if self._is_ip_spoofed() else ""
             self.root.title(
-                f"Учёт рабочего времени и деталей{profile_tag}  —  "
+                f"Учёт рабочего времени и деталей{profile_tag}{spoof_tag}  —  "
                 f"{self.workplace.name} | Максимум сотрудников: {self.workplace.rab_max} | Занято: {occupied}"
             )
         else:
@@ -194,21 +221,42 @@ class Application:
         )
         self.workplace_label.pack(side=tk.RIGHT)
 
+        # Временная кнопка настройки (подмена IP) — СТРОГО скрыта на цеховых ПК 201..206
+        if not self.cfg.is_shop_terminal:
+            self.btn_switch_workplace = tk.Button(
+                top_status_bar,
+                text="⚙ Смена рабочего места",
+                font=("Arial", 10, "bold"),
+                bg="#fef3c7",
+                fg="#92400e",
+                activebackground="#fde68a",
+                activeforeground="#78350f",
+                relief=tk.GROOVE,
+                bd=1,
+                padx=8,
+                pady=1,
+                cursor="hand2",
+                command=self._open_workplace_switcher,
+            )
+            self.btn_switch_workplace.pack(side=tk.RIGHT, padx=(0, 12))
+
         self._update_window_title(occupied=0)
 
         paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         paned.pack(fill=tk.BOTH, expand=True)
 
         left_frame = ttk.Frame(paned)
+        self.left_frame = left_frame
         paned.add(left_frame, weight=1)
 
         self.image_viewer = ConstructionViewerPanel(paned, self.cfg)
         paned.add(self.image_viewer, weight=3)
 
         # Нижняя панель закрепляется ПЕРВОЙ (side=tk.BOTTOM), чтобы строка ввода штрих-кода
-        # всегда оставалась видимой и не вытеснялась карточкой детали или таблицей на экранах ноутбуков.
+        # всегда оставалась видимой и не вытеснялась карточкой детали или таблицами.
         bottom_frame = tk.Frame(left_frame)
-        bottom_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=(4, 8))
+        self.bottom_frame = bottom_frame
+        bottom_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=(2, 6))
 
         self.status_indicator = StatusIndicator(bottom_frame)
         self.status_indicator.pack(side=tk.LEFT, padx=(2, 6))
@@ -230,15 +278,17 @@ class Application:
         self.root.bind("<Control-KeyPress>", self._on_ctrl_key)
         self.entry.focus_set()
 
-        # Карточка детали (начинается сразу сверху без прежней 2-й и 3-й строк)
-        self.detal_panel = DetalInfoPanel(left_frame)
-        self.detal_panel.pack(side=tk.TOP, fill=tk.X, padx=10, pady=(6, 4))
+        # Карточка детали + таблица работ + таблица сотрудников (6 строк), все без прокрутки
+        self.detal_panel = DetalInfoPanel(left_frame, on_layout_change=self._schedule_fit_left_panels)
+        self.detal_panel.pack(side=tk.TOP, fill=tk.X, padx=8, pady=(4, 2))
 
-        self.stats_panel = StatsPanel(left_frame)
-        self.stats_panel.pack(side=tk.TOP, fill=tk.X, padx=10, pady=3)
+        self.works_panel = WorksTablePanel(left_frame)
+        self.works_panel.pack(side=tk.TOP, fill=tk.X, padx=8, pady=2)
 
         self.workers_table = WorkersTablePanel(left_frame)
-        self.workers_table.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(3, 4))
+        self.workers_table.pack(side=tk.TOP, fill=tk.X, padx=8, pady=(2, 2))
+
+        left_frame.bind("<Configure>", lambda _e: self._schedule_fit_left_panels())
 
     def _start_background_loops(self) -> None:
         self.worker_service.close_stale_sessions(ip=self.workplace.ip, silent=False)
@@ -252,15 +302,64 @@ class Application:
     # === Обработка ввода и фокуса ============================================
 
     def _focus_entry(self) -> None:
+        if self._modal_open:
+            return
         if self.entry is not None and self.entry.winfo_exists():
             self.entry.focus_set()
 
     def _on_window_click(self, event) -> None:
+        if self._modal_open:
+            return
+        if self.btn_switch_workplace is not None and event.widget == self.btn_switch_workplace:
+            return
         if self.entry is not None and event.widget != self.entry:
             self._focus_entry()
 
     def _on_focus_out(self, _event) -> None:
-        self.root.after(10, self._focus_entry)
+        if not self._modal_open:
+            self.root.after(10, self._focus_entry)
+
+    def _open_workplace_switcher(self) -> None:
+        """Открывает диалог выбора рабочего места (подмена IP). Запрещено на ПК 201..206."""
+        if self.cfg.is_shop_terminal or self.workplace is None:
+            return
+        try:
+            workplaces = self.worker_service.get_all_workplaces()
+        except Exception as e:
+            self._notify(f"Не удалось загрузить список рабочих мест: {e}", level="error")
+            return
+        if not workplaces:
+            self._notify("В таблице WORKPLACE не найдено ни одного рабочего места.", level="warn")
+            return
+
+        self._modal_open = True
+
+        def _on_close():
+            self._modal_open = False
+            self.root.after(20, self._focus_entry)
+
+        WorkplaceSelectDialog(
+            self.root,
+            workplaces=workplaces,
+            current_ip=self.workplace.ip,
+            real_ip=self._real_ip,
+            on_select=self._switch_workplace,
+            on_close=_on_close,
+        )
+
+    def _switch_workplace(self, new_wp: Workplace) -> None:
+        if self.cfg.is_shop_terminal or self.workplace is None:
+            return
+        if new_wp.ip == self.workplace.ip:
+            return
+        old_wp = self.workplace
+        self.workplace = new_wp
+        log_message(
+            f"Смена рабочего места (подмена IP): {old_wp.name} (IP {old_wp.ip}) -> "
+            f"{new_wp.name} (IP {new_wp.ip}, GR={new_wp.gr}, RAB_MAX={new_wp.rab_max})"
+        )
+        self._update_workplace_header()
+        self._refresh_dashboard()
 
     def _on_ctrl_key(self, event):
         """Обрабатывает Ctrl+V независимо от раскладки клавиатуры (EN/RU)."""
@@ -337,17 +436,24 @@ class Application:
         refresh_workers: bool = False,
         refresh_stats: bool = False,
     ) -> None:
+        need_works_refresh = False
         if isinstance(result.payload, DetalDisplayData):
             data = result.payload
+            self._current_detal = data.detal
             self.detal_panel.show_detal(
                 data.detal, data.dims, data.override_type, label_info=data.label_info
             )
             self.image_viewer.show_detal(data.detal)
-        elif not result.success and result.payload is None:
+            need_works_refresh = True
+        elif not result.success and result.payload is None and not refresh_workers:
+            self._current_detal = None
             self.detal_panel.clear()
+            need_works_refresh = True
 
         if refresh_workers or refresh_stats:
             self._refresh_dashboard()
+        elif need_works_refresh:
+            self._refresh_works_async()
 
         self._notify(result.message, level=result.level, timeout_ms=result.timeout_ms)
 
@@ -355,26 +461,156 @@ class Application:
         try:
             workers, occupied = self.worker_service.get_dashboard_data(self.workplace.ip)
             self.workers_table.update_workers(workers)
+            self._schedule_fit_left_panels()
             self.info_label.config(
                 text=f"Максимум сотрудников: {self.workplace.rab_max} | Занято: {occupied}"
             )
             self._update_window_title(occupied=occupied)
 
-            stats = self.detal_service.get_shift_stats(self.workplace.ip)
-            self.stats_panel.update_stats(stats)
+            self._refresh_works_async()
         except Exception as e:
             log_message(f"Ошибка обновления панели: {e}")
+
+    def _refresh_works_async(self) -> None:
+        """Обновляет таблицу работ (За ед. / За день / За месяц) в фоновом потоке."""
+        if self.workplace is None or self.works_panel is None:
+            return
+        self._works_req_id += 1
+        req_id = self._works_req_id
+        wp = self.workplace
+        cur_det = self._current_detal
+
+        def _worker():
+            try:
+                return self.works_service.get_works_summary(wp, current_detal=cur_det)
+            except Exception as exc:
+                log_message(f"Ошибка расчёта таблицы работ: {exc}")
+                return None
+
+        def _on_done(future):
+            if not self.root.winfo_exists():
+                return
+            summary = future.result()
+            if summary is not None:
+                self.root.after(0, lambda: self._apply_works_summary(req_id, summary))
+
+        fut = self._works_executor.submit(_worker)
+        fut.add_done_callback(_on_done)
+
+    def _apply_works_summary(self, req_id: int, summary: WorksSummary) -> None:
+        if req_id != self._works_req_id:
+            return
+        if self.works_panel is not None and self.works_panel.winfo_exists():
+            self.works_panel.update_works(summary)
+            self._schedule_fit_left_panels()
+
+    def _schedule_fit_left_panels(self) -> None:
+        """Планирует пересчёт шрифтов и высоты строк левой панели (без прокрутки)."""
+        if self._fitting_layout or self.left_frame is None:
+            return
+        if self._layout_job is not None:
+            try:
+                self.root.after_cancel(self._layout_job)
+            except tk.TclError:
+                pass
+        self._layout_job = self.root.after(35, self._fit_left_panels)
+
+    @staticmethod
+    def _compute_left_layout_params(
+        avail_h: int,
+        n_works: int,
+        n_workers: int,
+        detal_heights_by_scale: list[tuple[float, int]],
+        tables_chrome: int = 112,
+    ) -> tuple[float, int, int, int]:
+        """
+        Подбирает (detal_scale, row_h, body_font_sz, head_font_sz) так, чтобы:
+          • карточка детали (8 строк),
+          • ВСЕ строки таблицы работ (n_works),
+          • ВСЕ строки таблицы сотрудников (минимум 6)
+        гарантированно помещались в avail_h без полос прокрутки.
+        """
+        total_rows = max(1, int(n_works) + int(n_workers))
+        chosen_scale = detal_heights_by_scale[-1][0]
+        chosen_row_h = 16
+
+        for scale, detal_h in detal_heights_by_scale:
+            tables_h = max(0, avail_h - detal_h - tables_chrome)
+            row_h = tables_h // total_rows
+            chosen_scale = scale
+            chosen_row_h = row_h
+            if row_h >= 21:
+                break
+
+        row_h = max(14, min(32, int(chosen_row_h)))
+        body_sz = max(7, min(14, int(row_h * 0.48)))
+        head_sz = max(7, min(13, body_sz))
+        return chosen_scale, row_h, body_sz, head_sz
+
+    def _fit_left_panels(self) -> None:
+        """Динамически подстраивает шрифт карточки и высоту строк таблиц под реальную высоту окна."""
+        self._layout_job = None
+        if (
+            self._fitting_layout
+            or self.left_frame is None
+            or self.detal_panel is None
+            or self.works_panel is None
+            or self.workers_table is None
+            or self.bottom_frame is None
+        ):
+            return
+        if not self.left_frame.winfo_exists():
+            return
+
+        total_h = self.left_frame.winfo_height()
+        if total_h < 200:
+            return
+
+        self._fitting_layout = True
+        try:
+            self.left_frame.update_idletasks()
+            bottom_h = max(36, self.bottom_frame.winfo_reqheight() + 10)
+            avail_h = max(160, total_h - bottom_h - 14)
+
+            n_works = self.works_panel.row_count
+            n_workers = self.workers_table.row_count
+
+            # Измеряем высоту карточки детали для ступеней масштаба, останавливаясь на первом комфортном
+            scales = (1.0, 0.92, 0.84, 0.76, 0.68, 0.60)
+            measured: list[tuple[float, int]] = []
+            for sc in scales:
+                self.detal_panel.apply_font_scale(sc)
+                self.detal_panel.update_idletasks()
+                dh = self.detal_panel.winfo_reqheight()
+                measured.append((sc, dh))
+                # Быстрый выход, если при текущем масштабе таблицы уже получают >= 21 px на строку
+                if (avail_h - dh - 112) // max(1, n_works + n_workers) >= 21:
+                    break
+
+            best_scale, row_h, body_sz, head_sz = self._compute_left_layout_params(
+                avail_h=avail_h,
+                n_works=n_works,
+                n_workers=n_workers,
+                detal_heights_by_scale=measured,
+                tables_chrome=112,
+            )
+            self.detal_panel.apply_font_scale(best_scale)
+            self.works_panel.set_density(row_h=row_h, font_sz=body_sz, head_sz=head_sz)
+            self.workers_table.set_density(row_h=row_h, font_sz=body_sz, head_sz=head_sz)
+        finally:
+            self._fitting_layout = False
 
     # === Фоновые циклы =======================================================
 
     def _loop_auto_update(self) -> None:
         if self.db.ensure_connected():
-            self.worker_service.close_stale_sessions(ip=self.workplace.ip, silent=True)
+            if not self._is_ip_spoofed():
+                self.worker_service.close_stale_sessions(ip=self.workplace.ip, silent=True)
             self._refresh_dashboard()
         self.root.after(self.cfg.auto_update_ms, self._loop_auto_update)
 
     def _loop_idle_check(self) -> None:
-        if self.worker_service.check_idle_and_close_if_needed(self.workplace.ip):
+        if (not self._is_ip_spoofed()) and self.worker_service.check_idle_and_close_if_needed(self.workplace.ip):
             self._refresh_dashboard()
             self.shutdown_system()
             return
@@ -422,6 +658,7 @@ class Application:
     def shutdown_system(self) -> None:
         log_message("=== Завершение программы ===")
         self._health_executor.shutdown(wait=False)
+        self._works_executor.shutdown(wait=False)
         if self.image_viewer and self.image_viewer.winfo_exists():
             self.image_viewer.destroy()
         self.db.close()

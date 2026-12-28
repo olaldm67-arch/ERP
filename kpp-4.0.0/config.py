@@ -14,6 +14,10 @@ _CONFIG_PATH = os.path.join(_BASE_DIR, "config.ini")
 _LOCAL_SETTINGS_PATH = os.path.join(_BASE_DIR, "local_settings.json")
 
 
+# Диапазон IP цеховых терминалов (201..206), на которых кнопка подмены IP полностью скрыта
+SHOP_TERMINAL_IPS = frozenset(range(201, 207))
+
+
 @dataclass(frozen=True)
 class AppConfig:
     platform: str
@@ -44,6 +48,7 @@ class AppConfig:
     idle_after_hour: int
     idle_timeout_sec: int
     idle_check_ms: int
+    is_shop_terminal: bool = False
 
 
 FONTS = {
@@ -188,6 +193,46 @@ def _detect_local_ip_octet(target_host: str, target_port: int = 3306) -> int:
     return 0
 
 
+def _detect_all_local_octets(target_host: str, target_port: int = 3306) -> set[int]:
+    """Возвращает множество последних октетов всех реальных не-loopback IPv4 адресов текущего ПК."""
+    octets: set[int] = set()
+    for ip_str in _get_local_ips():
+        try:
+            octets.add(int(ip_str.split(".")[-1]))
+        except Exception:
+            pass
+
+    route_oct = _detect_local_ip_octet(target_host, target_port)
+    if route_oct > 0:
+        octets.add(route_oct)
+
+    if sys.platform == "linux":
+        try:
+            out = subprocess.run(
+                ["hostname", "-I"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            for tok in out.split():
+                if "." in tok and not tok.startswith("127."):
+                    try:
+                        octets.add(int(tok.split(".")[-1]))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    return octets
+
+
+def is_shop_terminal_machine(my_ip: int, local_octets: set[int]) -> bool:
+    """
+    Возвращает True, если программа запущена на цеховом компьютере (IP .201 .. .206).
+    Проверяет и итоговый стартовый my_ip, и все реальные сетевые интерфейсы ПК.
+    """
+    if int(my_ip or 0) in SHOP_TERMINAL_IPS:
+        return True
+    return bool(set(local_octets or ()) & SHOP_TERMINAL_IPS)
+
+
 def load_config(
     config_path: str = _CONFIG_PATH,
     local_settings_path: str = _LOCAL_SETTINGS_PATH,
@@ -286,6 +331,9 @@ def load_config(
     else:
         raise RuntimeError(f"Неподдерживаемая ОС: {platform}")
 
+    local_octets = _detect_all_local_octets(db_host, db_port)
+    is_shop_terminal = is_shop_terminal_machine(my_ip, local_octets)
+
     return AppConfig(
         platform=platform,
         profile=profile,
@@ -303,7 +351,7 @@ def load_config(
         ccalc_password=ccalc_password,
         ccalc_name=ccalc_name,
         ccalc_charset=ccalc_charset,
-        app_version=parser.get("app", "version", fallback="v 4.2.2"),
+        app_version=parser.get("app", "version", fallback="v 4.3.3"),
         code_poweroff=parser.get("app", "code_poweroff", fallback="12345"),
         prefix_worker=parser.get("app", "prefix_worker", fallback="2200"),
         auto_update_ms=parser.getint("app", "auto_update_ms", fallback=60_000),
@@ -311,4 +359,5 @@ def load_config(
         idle_after_hour=parser.getint("idle", "after_hour", fallback=17),
         idle_timeout_sec=parser.getint("idle", "timeout_sec", fallback=3600),
         idle_check_ms=parser.getint("idle", "check_ms", fallback=60_000),
+        is_shop_terminal=is_shop_terminal,
     )

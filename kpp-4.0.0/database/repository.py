@@ -39,6 +39,16 @@ class WorkshopRepository:
             return None
         return Workplace(ip=ip, name=row[0], rab_max=row[1], gr=row[2])
 
+    def get_all_workplaces(self, cursor) -> list[Workplace]:
+        cursor.execute(
+            "SELECT IP, NAME, RAB_MAX, GR FROM WORKPLACE ORDER BY IP ASC"
+        )
+        return [
+            Workplace(ip=int(r[0]), name=str(r[1]), rab_max=int(r[2]), gr=int(r[3]))
+            for r in cursor.fetchall()
+            if r and r[0] is not None
+        ]
+
     def get_occupied_count(self, cursor, ip: int) -> int:
         cursor.execute(
             "SELECT COUNT(*) FROM WORKER_TIME "
@@ -198,14 +208,16 @@ class WorkshopRepository:
                 konid=row[8],
             )
 
-    def get_workshop_label_extras(self, cursor, zaknum: str, konid) -> dict:
-        """Читает уплотнитель/штапик из CCALC_TBL и резервную фурнитуру из CCALC_FRN в БД workshop."""
+    def get_workshop_label_extras(self, cursor, zaknum: str, konid, ramaid=None) -> dict:
+        """Читает уплотнитель/штапик и замки/петли по изделию (RAMAID) из CCALC_TBL и резерв из CCALC_FRN."""
         extras = {
             "seal_color": "",
             "stap_name": "",
             "frn_name": "",
             "frn_typename": "",
             "frn_naprname": "",
+            "lock_info": "",
+            "hinge_info": "",
         }
         if not zaknum:
             return extras
@@ -221,6 +233,34 @@ class WorkshopRepository:
             if row_t:
                 extras["seal_color"] = str(row_t[0] or "").strip()
                 extras["stap_name"] = str(row_t[1] or "").strip()
+        except Exception:
+            pass
+
+        try:
+            from services.label_info_service import parse_locks_and_hinges_rows
+            rid_int = None
+            if ramaid not in (None, "", 0, "0"):
+                try:
+                    rid_int = int(round(float(str(ramaid).replace(",", "."))))
+                except (ValueError, TypeError):
+                    rid_int = None
+            if rid_int is not None and rid_int > 0:
+                cursor.execute(
+                    "SELECT MATART, ART, MATNAME, MATCOLOR FROM CCALC_TBL "
+                    "WHERE ZAKNUM = %s AND KONID = %s AND RAMAID = %s",
+                    (zaknum, konid, rid_int),
+                )
+            else:
+                cursor.execute(
+                    "SELECT MATART, ART, MATNAME, MATCOLOR FROM CCALC_TBL "
+                    "WHERE ZAKNUM = %s AND KONID = %s",
+                    (zaknum, konid),
+                )
+            tbl_rows = [
+                {"MATART": r[0], "ART": r[1], "MATNAME": r[2], "MATCOLOR": r[3]}
+                for r in (cursor.fetchall() or ())
+            ]
+            extras["lock_info"], extras["hinge_info"] = parse_locks_and_hinges_rows(tbl_rows)
         except Exception:
             pass
 

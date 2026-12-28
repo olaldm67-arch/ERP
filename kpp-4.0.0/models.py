@@ -116,6 +116,8 @@ class LabelInfo:
     stap_name: str = ""
     primproizv: str = ""
     ship_car: str = ""
+    lock_info: str = ""
+    hinge_info: str = ""
 
 
 @dataclass(frozen=True)
@@ -154,6 +156,27 @@ class ShiftStats:
     count: int = 0
     total_perimeter: float = 0.0
     total_area: float = 0.0
+
+
+@dataclass(frozen=True)
+class WorkStatRow:
+    """Строка таблицы работ на рабочем месте: наименование + кол-во за ед., за день, за месяц."""
+    code: str
+    name: str
+    fmt: str = "int"                  # 'int' | 'f2'
+    current_val: Optional[float] = None
+    day_val: float = 0.0
+    month_val: float = 0.0
+
+
+@dataclass(frozen=True)
+class WorksSummary:
+    """Сводка работ для таблицы рабочего места."""
+    workshop_code: str = ""
+    stage_title: str = "Работы за изделие"
+    rows: tuple[WorkStatRow, ...] = ()
+    current_matched: bool = False
+    note: str = ""
 
 
 @dataclass

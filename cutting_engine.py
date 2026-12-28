@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 2: cutting_engine.py (v5.8)
+Модуль 2: cutting_engine.py (v5.9 — шпрос исключён из импостных соединений W0301)
 Геометрический анализ заготовок из BASE7:
   - Расчет работ W0301 (примыкание импоста + направление UP/DOWN/LEFT/RIGHT)
   - Расчет работы 1901 (фрез. 3 отв. под ручку оконной створки: (L+6)/2 или триггер RUC-XXX+3 из BASE4)
@@ -36,6 +36,12 @@ def parse_geometry_b(geom_b_str):
 def is_shtulp_profile(row):
     """Проверяет, является ли профиль штульпом."""
     return 'штульп' in str(row.get('MATNAME') or '').lower()
+
+
+def is_shpros_profile(row):
+    """Проверяет, является ли профиль шпросом / декоративной раскладкой (учитывается в СП, не импост)."""
+    m = str(row.get('MATNAME') or '').lower()
+    return ('шпрос' in m) or ('shpros' in m) or ('раскладк' in m) or ('фальш' in m)
 
 
 def is_door_sash_profile(row):
@@ -93,6 +99,7 @@ def enrich_parts_with_works(rows):
       3) Вычисляет работу 1901 (фрез. 3 отв. под ручку для оконных створок).
     """
     imposts_by_group = {}
+    shpros_by_group = {}
     for r in rows:
         ptype = str(r.get('PROFILTYPE') or '').strip()
         ang_l_int, ang_l_str = parse_angle_2digits(r.get('ANGLE_L'), ptype)
@@ -108,15 +115,21 @@ def enrich_parts_with_works(rows):
                 key = (str(r.get('ZAKNUM') or '').strip(),
                        r.get('KONNUM'),
                        r.get('RAMAID'))
-                imposts_by_group.setdefault(key, []).append({
+                entry = {
                     'CODE_DETAL': str(r.get('CODE_DETAL') or '').strip(),
                     'ELEMID': r.get('ELEMID'),
                     'coords': gb
-                })
+                }
+                if is_shpros_profile(r):
+                    shpros_by_group.setdefault(key, []).append(entry)
+                else:
+                    imposts_by_group.setdefault(key, []).append(entry)
 
     for r in rows:
         r['w0301_list'] = []
         r['work_1901'] = calc_work_1901_for_row(r)
+        if is_shpros_profile(r):
+            continue
 
         impost_raw = str(r.get('IMPOST') or '').strip()
         if not impost_raw or impost_raw in ('\\N', 'None', 'nan'):
@@ -148,6 +161,7 @@ def enrich_parts_with_works(rows):
 
         key = (str(r.get('ZAKNUM') or '').strip(), r.get('KONNUM'), r.get('RAMAID'))
         candidate_imposts = imposts_by_group.get(key, [])
+        candidate_shpros = shpros_by_group.get(key, [])
 
         works = []
         seen = set()
@@ -187,6 +201,16 @@ def enrich_parts_with_works(rows):
                         d = 'RIGHT' if ox > gx else 'LEFT'
                     directions.append(d)
                     attached.append(imp['CODE_DETAL'])
+
+                # Если координата IMPOST попала на шпрос (а не на реальный импост) — W0301 не формируем
+                if not directions and candidate_shpros:
+                    hits_shpros = any(
+                        (abs(sh['coords'][0] - gx) <= 2.5 and abs(sh['coords'][1] - gy) <= 2.5)
+                        or (abs(sh['coords'][2] - gx) <= 2.5 and abs(sh['coords'][3] - gy) <= 2.5)
+                        for sh in candidate_shpros
+                    )
+                    if hits_shpros:
+                        continue
 
             dir_str = '+'.join(sorted(set(directions))) if directions else ''
             dedup = (sob_pos, dir_str)

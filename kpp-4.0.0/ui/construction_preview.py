@@ -174,6 +174,11 @@ def _is_shtulp_name(matname) -> bool:
     return ("штульп" in m) or ("shtulp" in m)
 
 
+def _is_shpros_name(matname) -> bool:
+    m = clean_str(matname).lower()
+    return ("шпрос" in m) or ("shpros" in m) or ("раскладк" in m) or ("фальш" in m)
+
+
 def _fmt_dim_mm(val) -> str:
     try:
         f = float(val)
@@ -294,7 +299,7 @@ def _extract_opening_cells(parsed, bead_parts):
 
         imp_boxes = []
         for p, poly, _ in i_bars:
-            if _is_shtulp_name(p.get("MATNAME")):
+            if _is_shtulp_name(p.get("MATNAME")) or _is_shpros_name(p.get("MATNAME")):
                 continue
             xs, ys = [pt[0] for pt in poly], [pt[1] for pt in poly]
             imp_boxes.append((min(xs), min(ys), max(xs), max(ys), (max(xs) - min(xs)) >= (max(ys) - min(ys))))
@@ -483,7 +488,7 @@ def _collect_large_dimensions(parsed, min_x, min_y, max_x, max_y):
         if int(p.get("PROFILTYPE") or 0) != 3:
             continue
         mname = clean_str(p.get("MATNAME")).lower()
-        if "порог" in mname:
+        if "порог" in mname or _is_shpros_name(mname):
             continue
         is_shtulp = _is_shtulp_name(mname)
 

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 28: zp_izdel_engine.py (Версия 2.3 — Вкладка «Все цеха» без Погрузки с привязкой ЗП № из «ЗП сейчас»)
+Модуль 28: zp_izdel_engine.py (Версия 2.4 — Шпрос исключён из импостных соединений, распила/резины/дренажа импостов)
 Движок расчёта сдельной ЗП по изделиям и справочник расценок (`CCALC.ZP_RATES`),
 таблица изделий (`CCALC.ZP_IZDEL`) и настройка ПК фиксации (`CCALC.ZP_STAGE_CFG`).
 
@@ -1087,6 +1087,13 @@ def _distribute_float_by_weights(total_val, weights):
 
 # ================= РАСЧЁТ РЕЗИНЫ ПО GEOMETRY (BASE7) И ДРЕНАЖЕЙ ПО ПРАВИЛАМ CNC =================
 _RU_ORIENT_TO_EN = {'В': 'T', 'Н': 'B', 'Л': 'L', 'П': 'R', 'V': 'V', 'H': 'H'}
+_SHPROS_TOKENS = ('шпрос', 'shpros', 'раскладк', 'фальш')
+
+
+def _is_shpros_name(matname) -> bool:
+    """Шпрос / декоративная раскладка учитывается в СП и НЕ является импостом ПВХ."""
+    m = clean_str(matname).lower()
+    return any(tok in m for tok in _SHPROS_TOKENS)
 
 
 def _calc_bar_trapezoid_bases_mm(bar_row):
@@ -1207,7 +1214,13 @@ def _count_cnc_drainage_for_bar(bar_row, note_dn=False):
     if ptype not in (1, 2, 3):
         return 0
     m_low = clean_str(bar_row.get('MATNAME')).lower()
-    if 'порог' in m_low or 'штульп' in m_low or 'shtulp' in m_low or 'уплотн' in m_low:
+    if (
+        'порог' in m_low
+        or 'штульп' in m_low
+        or 'shtulp' in m_low
+        or 'уплотн' in m_low
+        or _is_shpros_name(m_low)
+    ):
         return 0
 
     l_mm = ze._to_float(bar_row.get('LENGTH'), 0.0)
@@ -1413,6 +1426,9 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
                 rec_s['has_zamok'] = True
 
         elif ptype == 3:
+            if _is_shpros_name(m_low):
+                # Шпрос учитывается в СП и не является импостным соединением / распилом / резиной ПВХ
+                continue
             if 'порог' in m_low:
                 rec_r = ramas.setdefault((izd, rid), {
                     'pvc_bars': [], 'porog_bars': [], 'imp_bars': [], 'shtulp_bars': [],

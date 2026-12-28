@@ -22,6 +22,10 @@ class WorkerService:
         with self.db.transaction() as cursor:
             return self.repo.get_workplace_info(cursor, ip)
 
+    def get_all_workplaces(self) -> list[Workplace]:
+        with self.db.transaction() as cursor:
+            return self.repo.get_all_workplaces(cursor)
+
     def get_dashboard_data(self, ip: int) -> tuple[list[WorkerSession], int]:
         """Возвращает (список активных сотрудников, количество занятых мест)."""
         with self.db.transaction() as cursor:

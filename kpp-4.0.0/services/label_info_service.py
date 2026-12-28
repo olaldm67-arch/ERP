@@ -27,6 +27,165 @@ ABBREV_RULES = [
     (re.compile(r"импост", re.IGNORECASE), "ИМП"),
 ]
 
+_LOCK_EXCLUDE_TOKENS = (
+    "туалет", "планк", "ответн", "сердцев", "цилиндр", "ключ",
+    "накладк", "винт", "саморез", "армир", "м/с", "моск", "ручк",
+)
+_HINGE_INCLUDE_TOKENS = (
+    "двер", "elementis", "элементис", "iq+", "iq ", "vinaks", "винакс",
+    "3d", "dr.hahn", "hahn", "simonswerk", "fapim", "roto door", "скрыт",
+)
+_HINGE_EXCLUDE_TOKENS = (
+    "м/с", "моск", "окон", "s-3", "верхн", "нижн", "накладк", "колпач",
+    "винт", "саморез", "штифт", "шаблон", "декор", "подклад", "втулк", "ответн",
+)
+_SHPROS_TOKENS = ("шпрос", "shpros", "раскладк", "фальш")
+
+
+def _is_shpros_name(matname) -> bool:
+    m = _clean_str(matname).lower()
+    return any(tok in m for tok in _SHPROS_TOKENS)
+
+
+def _find_col_ci(cols: list[str], exact_cands: list[str], substr_cands: list[str] = ()) -> Optional[str]:
+    cmap = {c.strip().lower(): c for c in cols}
+    for cand in exact_cands:
+        if cand.lower() in cmap:
+            return cmap[cand.lower()]
+    for c in cols:
+        cl = c.strip().lower()
+        if any(sub.lower() in cl for sub in substr_cands):
+            return c
+    return None
+
+
+def _is_piece_edizm(edizm) -> bool:
+    e = _clean_str(edizm).lower()
+    return (not e) or ("шт" in e) or ("компл" in e) or ("к-т" in e)
+
+
+def parse_locks_and_hinges_rows(rows: list[dict]) -> tuple[str, str]:
+    """
+    Формирует строки «Замок» (артикул и наименование) и «Петли» (артикул, наименование, цвет)
+    из набора записей BASE14 / CCALC_TBL, уже отфильтрованного по изделию (RAMAID).
+    """
+    lock_furn: list[str] = []
+    lock_any: list[str] = []
+    hinges: list[str] = []
+
+    for r in (rows or ()):
+        raw_name = _clean_str(r.get("MATNAME"))
+        if not raw_name:
+            continue
+        m_low = re.sub(r"\s+", " ", raw_name.lower()).strip()
+        if not _is_piece_edizm(r.get("EDIZM")):
+            continue
+        art = _clean_str(r.get("MATART")) or _clean_str(r.get("ART"))
+        name_clean = re.sub(r"\s+", " ", raw_name.lstrip("*").strip())
+        raz_low = _clean_str(r.get("RAZDEL")).lower()
+
+        # 1. Замок (артикул и наименование)
+        if "замок" in m_low and not any(ex in m_low for ex in _LOCK_EXCLUDE_TOKENS):
+            if art and art.lower() not in name_clean.lower():
+                entry_l = f"{art} {name_clean}"
+            else:
+                entry_l = name_clean
+            if raz_low == "фурнитура":
+                if entry_l not in lock_furn:
+                    lock_furn.append(entry_l)
+            if entry_l not in lock_any:
+                lock_any.append(entry_l)
+
+        # 2. Петли (артикул, наименование, цвет)
+        if (
+            "петл" in m_low
+            and any(inc in m_low for inc in _HINGE_INCLUDE_TOKENS)
+            and not any(ex in m_low for ex in _HINGE_EXCLUDE_TOKENS)
+        ):
+            col_s = clean_color(r.get("MATCOLOR"))
+            parts_h = []
+            if art and art.lower() not in name_clean.lower():
+                parts_h.append(art)
+            parts_h.append(name_clean)
+            if col_s and col_s.lower() not in name_clean.lower():
+                parts_h.append(col_s)
+            entry_h = " ".join(parts_h)
+            if entry_h not in hinges:
+                hinges.append(entry_h)
+
+    locks_final = lock_furn if lock_furn else lock_any
+    return "; ".join(locks_final), "; ".join(hinges)
+
+
+def _extract_locks_and_hinges_from_base14(
+    cur,
+    src_db: str,
+    zk: str,
+    resolved_k_vals: set[int],
+    rama_id: Optional[int],
+) -> tuple[str, str, bool]:
+    """
+    Читает замки и петли строго ПО ИЗДЕЛИЮ (ZAKNUM + KONID/KONNUM + RAMAID) из CCALC.BASE14.
+    Возвращает (lock_info, hinge_info, resolved_ok).
+    """
+    try:
+        cur.execute(f"SHOW TABLES FROM `{src_db}` LIKE 'BASE14'")
+        if not cur.fetchone():
+            return "", "", False
+        cur.execute(f"SHOW COLUMNS FROM `{src_db}`.`BASE14`")
+        b14_cols = [r["Field"] for r in cur.fetchall()]
+        c_zak = _find_col_ci(b14_cols, ["ZAKNUM"], ["zak"])
+        c_name = _find_col_ci(b14_cols, ["MATNAME", "NAME"], ["matname", "name"])
+        if not c_zak or not c_name:
+            return "", "", False
+        c_matart = _find_col_ci(b14_cols, ["MATART"], [])
+        c_art = _find_col_ci(b14_cols, ["ART"], ["art"])
+        c_col = _find_col_ci(b14_cols, ["MATCOLOR", "MATKOLOR", "COLOR", "COLORNAME"], ["color", "kolor", "цвет"])
+        c_raz = _find_col_ci(b14_cols, ["RAZDEL"], ["razdel"])
+        c_ed = _find_col_ci(b14_cols, ["EDIZM"], ["edizm"])
+        c_kid = _find_col_ci(b14_cols, ["KONID"], [])
+        c_knum = _find_col_ci(b14_cols, ["KONNUM"], [])
+        c_rama = _find_col_ci(b14_cols, ["RAMAID"], ["rama"])
+
+        sel = [
+            f"`{c_matart}` AS MATART" if c_matart else "'' AS MATART",
+            f"`{c_art}` AS ART" if c_art else "'' AS ART",
+            f"`{c_name}` AS MATNAME",
+            f"`{c_col}` AS MATCOLOR" if c_col else "'' AS MATCOLOR",
+            f"`{c_raz}` AS RAZDEL" if c_raz else "'' AS RAZDEL",
+            f"`{c_ed}` AS EDIZM" if c_ed else "'' AS EDIZM",
+        ]
+        where_parts = [f"`{c_zak}` = %s"]
+        params: list = [zk]
+        if resolved_k_vals and (c_kid or c_knum):
+            kv_list = sorted(resolved_k_vals)
+            ph_k = ", ".join(["%s"] * len(kv_list))
+            k_conds = []
+            if c_kid:
+                k_conds.append(f"`{c_kid}` IN ({ph_k})")
+                params.extend(kv_list)
+            if c_knum:
+                k_conds.append(f"`{c_knum}` IN ({ph_k})")
+                params.extend(kv_list)
+            where_parts.append("(" + " OR ".join(k_conds) + ")")
+
+        # Строгий отбор по изделию (RAMAID), чтобы фурнитура двери не попадала на соседнее глухое окно
+        rid_int = _to_int_safe(rama_id)
+        if c_rama and rid_int is not None and rid_int > 0:
+            where_parts.append(f"`{c_rama}` = %s")
+            params.append(rid_int)
+
+        cur.execute(
+            f"SELECT {', '.join(sel)} FROM `{src_db}`.`BASE14` WHERE {' AND '.join(where_parts)}",
+            tuple(params),
+        )
+        rows = cur.fetchall() or []
+    except Exception:
+        return "", "", False
+
+    lock_s, hinge_s = parse_locks_and_hinges_rows(rows)
+    return lock_s, hinge_s, True
+
 
 def _clean_str(val) -> str:
     if val is None:
@@ -266,6 +425,9 @@ def _resolve_from_ccalc(cfg, detal: Detal) -> dict:
         "stap_name": "",
         "primproizv": "",
         "ship_car": "",
+        "lock_info": "",
+        "hinge_info": "",
+        "lock_hinge_resolved": False,
     }
     zk = _clean_str(detal.zaknum)
     if not zk or cfg is None:
@@ -589,7 +751,7 @@ def _resolve_from_ccalc(cfg, detal: Detal) -> dict:
                             sk_list = same_r[0][1]
                     if len(sk_list) > 1 and (det_ptype == 3 or det_gri == "3") and matched_row is not None:
                         mn_low = _clean_str(matched_row.get("MATNAME")).lower()
-                        if "штульп" not in mn_low and "порог" not in mn_low:
+                        if "штульп" not in mn_low and "порог" not in mn_low and not _is_shpros_name(mn_low):
                             pts_i = _parse_geometry_points(matched_row.get("GEOMETRY")) or _parse_geometry_points(matched_row.get("GEOMETRYB"))
                             if pts_i:
                                 mid = (
@@ -631,6 +793,12 @@ def _resolve_from_ccalc(cfg, detal: Detal) -> dict:
                         out["primproizv"] = _clean_str(r4.get("PRIM"))
                 except Exception:
                     pass
+
+            # 4.5. Замок (артикул и наименование) и Петли (артикул, наименование, цвет) по изделию из BASE14
+            item_rama_id = out["ramaid"] if out["ramaid"] is not None else _to_int_safe(detal.ramaid)
+            out["lock_info"], out["hinge_info"], out["lock_hinge_resolved"] = _extract_locks_and_hinges_from_base14(
+                cur, src_db, zk, resolved_k_vals, item_rama_id
+            )
 
             # 5. Дата отгрузки и номер машины из LIST11 / LIST1
             try:
@@ -744,4 +912,6 @@ def build_label_info(cfg, detal: Detal, ws_extras: Optional[dict] = None) -> Lab
         stap_name=stap_name,
         primproizv=primproizv,
         ship_car=cc["ship_car"],
+        lock_info=cc["lock_info"] if cc["lock_hinge_resolved"] else _clean_str(ws.get("lock_info")),
+        hinge_info=cc["hinge_info"] if cc["lock_hinge_resolved"] else _clean_str(ws.get("hinge_info")),
     )

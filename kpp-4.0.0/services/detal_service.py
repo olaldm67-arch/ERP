@@ -39,7 +39,7 @@ class DetalService:
     def _build_display_data(
         self, cursor, detal: Detal, dims: Optional[Dimensions], override_type: Optional[str]
     ) -> DetalDisplayData:
-        ws_extras = self.repo.get_workshop_label_extras(cursor, detal.zaknum, detal.konid)
+        ws_extras = self.repo.get_workshop_label_extras(cursor, detal.zaknum, detal.konid, ramaid=detal.ramaid)
         label_info = build_label_info(self.cfg, detal, ws_extras=ws_extras)
         return DetalDisplayData(
             detal=detal,

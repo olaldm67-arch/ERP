@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 24: zp_engine.py (Версия 2.1 — в учёт копыт KOPYTA_DVER_SHT добавлен артикул 34026-11040 и поиск по MATART+MATNAME)
+Модуль 24: zp_engine.py (Версия 2.2 — шпрос исключён из IMPOST_SHT / IMPOST_M, учитывается в СП SHPR_SHT)
 Движок расчёта показателей заработной платы (таблицы CCALC.ZP и CCALC.ZP_RULES).
 Изменения v1.6:
   - Москитные сетки из BASE10 разделены на оконные (`MS_SHT`, «М/С окн шт») и дверные
@@ -1389,6 +1389,9 @@ def _compute_single_construction_zp(zk, knum, date_ship, b4, b1_color,
                 u['is_door'] = True
 
         elif ptype == 3:
+            if any(tok in m_low for tok in ('шпрос', 'shpros', 'раскладк', 'фальш')):
+                # Шпрос учитывается в СП (SHPR_SHT), а не в импостах ПВХ
+                continue
             if 'штульп' in m_low or 'shtulp' in m_low:
                 shtulp_sht += 1
                 shtulp_m += length_m
