@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 3: screen_raskroy.py (v6.0 — выбор Заявка № и отдельного заказа, привязка к заявке, GET_LOCK + sync_bus)
+Модуль 3: screen_raskroy.py (v6.1 — исключены шпросы/раскладки из раскроя ПВХ)
 Экран «Раскрой» (RaskroyFrame):
   - Автоматический сбор профилей из CCALC.BASE7 в CCALC.PROFILE_PARAMS.
   - Оптимизирована работа с MySQL:
@@ -34,6 +34,7 @@ from config_db import (
     clean_str
 )
 from cutting_engine import (
+    is_shpros_profile,
     CUTTING_METHODS,
     enrich_parts_with_works,
     get_scrap_threshold,
@@ -1608,11 +1609,12 @@ class RaskroyFrame(ttk.Frame):
                     placeholders = ", ".join(["%s"] * len(self.current_zaknums))
                     zaks_tuple = tuple(self.current_zaknums)
 
-                    # 2. Быстрый запрос только по BASE7 (использует idx_base7_zaknum)
+                    # 2. Быстрый запрос только по BASE7 (использует idx_base7_zaknum);
+                    #    шпросы (RAZDEL='остекление' / MATNAME / MATART) исключаются из раскроя ПВХ
                     cur.execute(f"""
                         SELECT
                             ZAKNUM, ZAKID, KONNUM, KONID, KONNAME, NUMIZDELIE,
-                            MATART, MATNAME, MATCOLOR,
+                            MATART, MATNAME, MATCOLOR, RAZDEL,
                             PROFILTYPE, CODE_DETAL, LENGTH,
                             ANGLE_L, ANGLE_R, STAR,
                             ORIENT, ORIENT2, IMPOST,
@@ -1622,9 +1624,18 @@ class RaskroyFrame(ttk.Frame):
                         FROM `{SRC_DB}`.`BASE7`
                         WHERE ZAKNUM IN ({placeholders})
                           AND PROFILTYPE IN (1, 2, 3)
+                          AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%уплотн%'
+                          AND LOWER(COALESCE(RAZDEL, '')) != 'остекление'
+                          AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%шпрос%'
+                          AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%раскладк%'
+                          AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%фальш%'
+                          AND LOWER(COALESCE(MATART, '')) NOT LIKE '%шпр%'
                         ORDER BY ZAKNUM, KONNUM, ELEMID
                     """, zaks_tuple)
-                    self.loaded_parts = cur.fetchall()
+                    self.loaded_parts = [
+                        p for p in cur.fetchall()
+                        if not is_shpros_profile(p)
+                    ]
 
                     # 3. Быстрый запрос по BASE4 (использует idx_base4_zak_kon по ZAKNUM)
                     prim_map = {}

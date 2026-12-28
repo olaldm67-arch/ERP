@@ -298,7 +298,7 @@ class WorksTablePanel(ttk.LabelFrame):
         self.tree.heading("day", text="За день", anchor="e")
         self.tree.heading("month", text="За месяц", anchor="e")
 
-        self.tree.column("name", width=210, minwidth=130, anchor="w", stretch=True)
+        self.tree.column("name", width=225, minwidth=150, anchor="w", stretch=True)
         self.tree.column("cur", width=70, minwidth=54, anchor="e", stretch=False)
         self.tree.column("day", width=78, minwidth=60, anchor="e", stretch=False)
         self.tree.column("month", width=90, minwidth=68, anchor="e", stretch=False)
@@ -385,9 +385,9 @@ class WorkersTablePanel(ttk.LabelFrame):
         self.tree.heading("start", text="Начало", anchor="center")
         self.tree.heading("total", text="Всего", anchor="center")
         self.tree.column("num", width=34, minwidth=28, anchor="center", stretch=False)
-        self.tree.column("fio", width=230, minwidth=140, anchor="w", stretch=True)
-        self.tree.column("start", width=66, minwidth=54, anchor="center", stretch=False)
-        self.tree.column("total", width=72, minwidth=56, anchor="center", stretch=False)
+        self.tree.column("fio", width=210, minwidth=130, anchor="w", stretch=True)
+        self.tree.column("start", width=86, minwidth=74, anchor="center", stretch=False)
+        self.tree.column("total", width=86, minwidth=72, anchor="center", stretch=False)
 
         self.tree.tag_configure("even", background="#ffffff")
         self.tree.tag_configure("odd", background="#f8fafc")

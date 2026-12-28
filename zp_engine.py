@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 24: zp_engine.py (Версия 2.2 — шпрос исключён из IMPOST_SHT / IMPOST_M, учитывается в СП SHPR_SHT)
+Модуль 24: zp_engine.py (Версия 2.3 — шпрос исключён из IMPOST_SHT/M по RAZDEL, MATNAME и MATART)
 Движок расчёта показателей заработной платы (таблицы CCALC.ZP и CCALC.ZP_RULES).
 Изменения v1.6:
   - Москитные сетки из BASE10 разделены на оконные (`MS_SHT`, «М/С окн шт») и дверные
@@ -1041,6 +1041,7 @@ def calculate_and_save_zp(zaknums, date_ship_map=None, date_zay_map=None, progre
             b7_cols = _get_table_columns(cur_meta, 'BASE7')
             b7_has_barcodeizd = any(c.upper() == 'BARCODEIZD' for c in b7_cols)
             b7_has_code_detal = any(c.upper() == 'CODE_DETAL' for c in b7_cols)
+            b7_has_razdel = any(c.upper() == 'RAZDEL' for c in b7_cols)
 
             cur_meta.execute(f"SHOW TABLES FROM `{SRC_DB}` LIKE 'BASE14'")
             has_base14 = bool(cur_meta.fetchone())
@@ -1119,10 +1120,11 @@ def calculate_and_save_zp(zaknums, date_ship_map=None, date_zay_map=None, progre
 
                 sel_bcizd = "BARCODEIZD" if b7_has_barcodeizd else "NULL AS BARCODEIZD"
                 sel_cd = "CODE_DETAL" if b7_has_code_detal else "'' AS CODE_DETAL"
+                sel_raz = "RAZDEL" if b7_has_razdel else "'' AS RAZDEL"
                 cur.execute(
                     f"""
                     SELECT ZAKNUM, KONNUM, KONID, NUMIZDELIE, RAMAID, OBJID, ELEMID,
-                           {sel_bcizd}, {sel_cd}, PROFILTYPE, MATART, MATNAME, MATCOLOR,
+                           {sel_bcizd}, {sel_cd}, {sel_raz}, PROFILTYPE, MATART, MATNAME, MATCOLOR,
                            LENGTH, ANGLE_L, ANGLE_R, ORIENT, ORIENT2, DUGA, GEOMETRYB, GEOMETRY
                     FROM `{SRC_DB}`.`BASE7`
                     WHERE ZAKNUM IN ({ph})
@@ -1389,7 +1391,14 @@ def _compute_single_construction_zp(zk, knum, date_ship, b4, b1_color,
                 u['is_door'] = True
 
         elif ptype == 3:
-            if any(tok in m_low for tok in ('шпрос', 'shpros', 'раскладк', 'фальш')):
+            raz_low = clean_str(r.get('RAZDEL')).lower()
+            art_low = clean_str(r.get('MATART')).lower()
+            if (
+                raz_low == 'остекление'
+                or any(tok in m_low for tok in ('шпрос', 'шпр ', 'шпр.', 'shpros', 'раскладк', 'фальш'))
+                or ('шпр' in art_low)
+                or ('shpr' in art_low)
+            ):
                 # Шпрос учитывается в СП (SHPR_SHT), а не в импостах ПВХ
                 continue
             if 'штульп' in m_low or 'shtulp' in m_low:

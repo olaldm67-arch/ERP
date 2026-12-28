@@ -176,7 +176,7 @@ def _is_shtulp_name(matname) -> bool:
 
 def _is_shpros_name(matname) -> bool:
     m = clean_str(matname).lower()
-    return ("шпрос" in m) or ("shpros" in m) or ("раскладк" in m) or ("фальш" in m)
+    return ("шпрос" in m) or ("шпр " in m) or ("шпр." in m) or ("shpros" in m) or ("раскладк" in m) or ("фальш" in m)
 
 
 def _fmt_dim_mm(val) -> str:

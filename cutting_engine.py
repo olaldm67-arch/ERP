@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 2: cutting_engine.py (v5.9 — шпрос исключён из импостных соединений W0301)
+Модуль 2: cutting_engine.py (v5.10 — шпрос исключён по RAZDEL='остекление', MATNAME и MATART)
 Геометрический анализ заготовок из BASE7:
   - Расчет работ W0301 (примыкание импоста + направление UP/DOWN/LEFT/RIGHT)
   - Расчет работы 1901 (фрез. 3 отв. под ручку оконной створки: (L+6)/2 или триггер RUC-XXX+3 из BASE4)
@@ -40,8 +40,16 @@ def is_shtulp_profile(row):
 
 def is_shpros_profile(row):
     """Проверяет, является ли профиль шпросом / декоративной раскладкой (учитывается в СП, не импост)."""
+    raz = str(row.get('RAZDEL') or '').strip().lower()
+    if raz == 'остекление':
+        return True
     m = str(row.get('MATNAME') or '').lower()
-    return ('шпрос' in m) or ('shpros' in m) or ('раскладк' in m) or ('фальш' in m)
+    a = str(row.get('MATART') or '').lower()
+    return (
+        any(tok in m for tok in ('шпрос', 'шпр ', 'шпр.', 'shpros', 'раскладк', 'фальш'))
+        or ('шпр' in a)
+        or ('shpr' in a)
+    )
 
 
 def is_door_sash_profile(row):

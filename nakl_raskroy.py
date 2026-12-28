@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 12: nakl_raskroy.py (v7.7 / NAKL7.7-ERP — настраиваемый порог шрифта СП для поворота vec_infill_vert_fs в макете)
+Модуль 12: nakl_raskroy.py (v7.8 / NAKL7.8-ERP — шпросы исключены из этикеток раскроя ПВХ)
 Движок термоэтикеток (100x35 мм, HPRT LPG4) с чистой векторной генерацией эскизов
 из MySQL (`CCALC`.`BASE7`, `BASE8`, `BASE3`, `BASE6`) и прямой GDI-печатью:
   - контуры рам, порогов, импостов, штульпов, створок и арок (GEOMETRY);
@@ -68,7 +68,7 @@ except ImportError:
     MISSING_DEPS.append("pypdfium2")
 
 
-VERSION = 'NAKL7.7-ERP'
+VERSION = 'NAKL7.8-ERP'
 DEFAULT_PRINTER = 'HPRT LPG4'
 FIXED_WIN_ERP_DIR = Path(r'C:\ERP')
 
@@ -2459,7 +2459,12 @@ def fetch_parts(zaknums):
                     f"ELEMID, OBJID, CODE_DETAL, MATCOLOR, LENGTH, ZAKID, ANGLE_L, ANGLE_R, STAR, "
                     f"ORIENT, ORIENT2, IMPOST, RUCHKA, ZAMOK, DUGA "
                     f"FROM `{SRC_DB}`.`BASE7` WHERE ZAKNUM IN ({ph}) AND PROFILTYPE IN (1, 2, 3) "
-                    f"AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%уплотн%'",
+                    f"AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%уплотн%' "
+                    f"AND LOWER(COALESCE(RAZDEL, '')) != 'остекление' "
+                    f"AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%шпрос%' "
+                    f"AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%раскладк%' "
+                    f"AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%фальш%' "
+                    f"AND LOWER(COALESCE(MATART, '')) NOT LIKE '%шпр%'",
                     tuple(z_list),
                 )
                 parts = cur_s.fetchall()

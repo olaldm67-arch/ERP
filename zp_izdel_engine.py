@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 28: zp_izdel_engine.py (Версия 2.4 — Шпрос исключён из импостных соединений, распила/резины/дренажа импостов)
+Модуль 28: zp_izdel_engine.py (Версия 2.5 — Шпрос исключён по RAZDEL=остекление, MATNAME и MATART в SQL и Python)
 Движок расчёта сдельной ЗП по изделиям и справочник расценок (`CCALC.ZP_RATES`),
 таблица изделий (`CCALC.ZP_IZDEL`) и настройка ПК фиксации (`CCALC.ZP_STAGE_CFG`).
 
@@ -1087,13 +1087,23 @@ def _distribute_float_by_weights(total_val, weights):
 
 # ================= РАСЧЁТ РЕЗИНЫ ПО GEOMETRY (BASE7) И ДРЕНАЖЕЙ ПО ПРАВИЛАМ CNC =================
 _RU_ORIENT_TO_EN = {'В': 'T', 'Н': 'B', 'Л': 'L', 'П': 'R', 'V': 'V', 'H': 'H'}
-_SHPROS_TOKENS = ('шпрос', 'shpros', 'раскладк', 'фальш')
+_SHPROS_TOKENS = ('шпрос', 'шпр ', 'шпр.', 'shpros', 'раскладк', 'фальш')
 
 
 def _is_shpros_name(matname) -> bool:
     """Шпрос / декоративная раскладка учитывается в СП и НЕ является импостом ПВХ."""
     m = clean_str(matname).lower()
     return any(tok in m for tok in _SHPROS_TOKENS)
+
+
+def _is_shpros_row(row) -> bool:
+    """Надёжное определение шпроса по RAZDEL='остекление', MATNAME и MATART."""
+    if clean_str(row.get('RAZDEL')).lower() == 'остекление':
+        return True
+    if _is_shpros_name(row.get('MATNAME')):
+        return True
+    art_low = clean_str(row.get('MATART')).lower()
+    return ('шпр' in art_low) or ('shpr' in art_low)
 
 
 def _calc_bar_trapezoid_bases_mm(bar_row):
@@ -1219,7 +1229,7 @@ def _count_cnc_drainage_for_bar(bar_row, note_dn=False):
         or 'штульп' in m_low
         or 'shtulp' in m_low
         or 'уплотн' in m_low
-        or _is_shpros_name(m_low)
+        or _is_shpros_row(bar_row)
     ):
         return 0
 
@@ -1426,7 +1436,7 @@ def _compute_construction_izdels(zk, knum, date_ship, date_zay, b4, b1_color,
                 rec_s['has_zamok'] = True
 
         elif ptype == 3:
-            if _is_shpros_name(m_low):
+            if _is_shpros_row(r):
                 # Шпрос учитывается в СП и не является импостным соединением / распилом / резиной ПВХ
                 continue
             if 'порог' in m_low:
@@ -2061,7 +2071,7 @@ def calculate_and_save_zp_izdel(zaknums, date_ship_map=None, date_zay_map=None, 
             _opt(b7_cols, "BARCODE", "''"), _opt(b7_cols, "STAR", "0"), _opt(b7_cols, "IMPOST", "0"),
             _opt(b7_cols, "RUCHKA", "0"), _opt(b7_cols, "RUCHKAPOS", "0"), _opt(b7_cols, "ZAMOK", "0"),
             _opt(b7_cols, "DUGA", "0"),
-            "PROFILTYPE", "MATART", "MATNAME", "MATCOLOR",
+            "PROFILTYPE", "MATART", "MATNAME", "MATCOLOR", _opt(b7_cols, "RAZDEL", "''"),
             "LENGTH", "ANGLE_L", "ANGLE_R", "ORIENT", "ORIENT2",
             _opt(b7_cols, "GEOMETRYB", "''"), _opt(b7_cols, "GEOMETRY", "''"),
         ])
@@ -2114,7 +2124,13 @@ def calculate_and_save_zp_izdel(zaknums, date_ship_map=None, date_zay_map=None, 
                     FROM `{SRC_DB}`.`BASE7`
                     WHERE ZAKNUM IN ({ph})
                       AND (
-                          PROFILTYPE IN (1, 2, 3)
+                          (
+                              PROFILTYPE IN (1, 2, 3)
+                              AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%шпрос%'
+                              AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%раскладк%'
+                              AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%фальш%'
+                              AND LOWER(COALESCE(MATART, '')) NOT LIKE '%шпр%'
+                          )
                           OR (COALESCE(PROFILTYPE, 0) = 0 AND LOWER(COALESCE(MATNAME, '')) LIKE '%арм%')
                       )
                     ORDER BY ZAKNUM, KONNUM, NUMIZDELIE, RAMAID, OBJID, ELEMID

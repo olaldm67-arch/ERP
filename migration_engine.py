@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # ============================================================
-#  migration_engine.py (Версия 3.1 — Многопользовательская координация:
+#  migration_engine.py (Версия 3.2 — Шпросы/остекление исключены из workshop.CCALC; Многопользовательская координация:
 #    • LIST11 обновляется напрямую из 2010.mdb [Лист1] под GET_LOCK + проверка свежести
 #    • Новые заказы попадают в LIST1 из BASE1 + BASE4 + LIST11 с заявка = 999
 #    • При обновлении NOM из УЧЕТ.mdb сохраняется столбец PACET (да/нет)
@@ -128,6 +128,11 @@ def _get_reports_sql():
         AND b4.KONNAME = b7.KONNAME
     WHERE b7.PROFILTYPE IN (1, 2, 3)
       AND LOWER(COALESCE(b7.MATNAME, '')) NOT LIKE '%уплотн%'
+      AND LOWER(COALESCE(b7.RAZDEL, '')) != 'остекление'
+      AND LOWER(COALESCE(b7.MATNAME, '')) NOT LIKE '%шпрос%'
+      AND LOWER(COALESCE(b7.MATNAME, '')) NOT LIKE '%раскладк%'
+      AND LOWER(COALESCE(b7.MATNAME, '')) NOT LIKE '%фальш%'
+      AND LOWER(COALESCE(b7.MATART, '')) NOT LIKE '%шпр%'
       AND NOT EXISTS (
           SELECT 1 FROM `{dst}`.`CCALC` c WHERE c.ZAKNUM = b7.ZAKNUM
       )

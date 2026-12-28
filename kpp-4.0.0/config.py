@@ -351,7 +351,7 @@ def load_config(
         ccalc_password=ccalc_password,
         ccalc_name=ccalc_name,
         ccalc_charset=ccalc_charset,
-        app_version=parser.get("app", "version", fallback="v 4.3.3"),
+        app_version=parser.get("app", "version", fallback="v 4.3.5"),
         code_poweroff=parser.get("app", "code_poweroff", fallback="12345"),
         prefix_worker=parser.get("app", "prefix_worker", fallback="2200"),
         auto_update_ms=parser.getint("app", "auto_update_ms", fallback=60_000),

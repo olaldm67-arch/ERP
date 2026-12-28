@@ -36,20 +36,23 @@ UNIT_LEVEL_WORKSHOPS = {"FURN", "GLAZE", "LOAD"}
 # item_scope: 'ALL' | 'RAMA' | 'STVORKA' | 'UNIT'
 WORKS_BY_WORKSHOP = {
     "PREP": [
-        ("__COUNT__",        "Изделий (шт.)",          "int", "ALL"),
-        ("SAW_RAMA_CNT",     "Пила рама (шт.)",        "int", "RAMA"),
-        ("SAW_STV_CNT",      "Пила створка (шт.)",     "int", "STVORKA"),
-        ("SAW_IMP_CNT",      "Пила импост (шт.)",      "int", "ALL"),
-        ("ARM_STD_M",        "Армир. оконное (м)",     "f2",  "ALL"),
-        ("ARM_DVER_M",       "Армир. дверное (м)",     "f2",  "ALL"),
-        ("KOPYTA_VAL",       "Копыта / 8 (компл.)",    "f2",  "ALL"),
-        ("ZAMKI_CNT",        "Замки (шт.)",            "int", "STVORKA"),
-        ("DRENAZH_CNT",      "Дренаж / вент. (отв.)",  "int", "ALL"),
-        ("RUCHKA_OKN_CNT",   "Ручка оконная (шт.)",    "int", "STVORKA"),
-        ("NAZHIM_CNT",       "Нажимн. гарнитур (шт.)", "int", "STVORKA"),
-        ("OFIS_RUCHKA_CNT",  "Офисная ручка (шт.)",    "int", "STVORKA"),
-        ("WELD_CORNERS_CNT", "Сварка углов (угл.)",    "int", "ALL"),
-        ("CLEAN_CORNERS_CNT","Зачистка углов (угл.)",  "int", "ALL"),
+        ("__COUNT__",        "Изделий (шт.)",           "int", "ALL"),
+        ("SAW_RAMA_W",       "Пила рама бел. (шт.)",    "int", "RAMA"),
+        ("SAW_RAMA_C",       "Пила рама цв. (шт.)",     "int", "RAMA"),
+        ("SAW_STV_W",        "Пила створка бел. (шт.)", "int", "STVORKA"),
+        ("SAW_STV_C",        "Пила створка цв. (шт.)",  "int", "STVORKA"),
+        ("SAW_IMP_W",        "Пила импост бел. (шт.)",  "int", "RAMA"),
+        ("SAW_IMP_C",        "Пила импост цв. (шт.)",   "int", "RAMA"),
+        ("ARM_STD_M",        "Армир. оконное (м)",      "f2",  "ALL"),
+        ("ARM_DVER_M",       "Армир. дверное (м)",      "f2",  "ALL"),
+        ("KOPYTA_VAL",       "Копыта / 8 (компл.)",     "f2",  "STVORKA"),
+        ("ZAMKI_CNT",        "Замки (шт.)",             "int", "STVORKA"),
+        ("DRENAZH_CNT",      "Дренаж / вент. (отв.)",   "int", "ALL"),
+        ("RUCHKA_OKN_CNT",   "Ручка оконная (шт.)",     "int", "STVORKA"),
+        ("NAZHIM_CNT",       "Нажимн. гарнитур (шт.)",  "int", "STVORKA"),
+        ("OFIS_RUCHKA_CNT",  "Офисная ручка (шт.)",     "int", "STVORKA"),
+        ("WELD_CORNERS_CNT", "Сварка углов (угл.)",     "int", "ALL"),
+        ("CLEAN_CORNERS_CNT","Зачистка углов (угл.)",   "int", "ALL"),
     ],
     "IMP": [
         ("__COUNT__",            "Изделий (шт.)",         "int", "ALL"),
@@ -87,7 +90,7 @@ WORKS_BY_WORKSHOP = {
 
 ZP_IZDEL_SELECT_COLS = (
     "id, ZAKNUM, KONNUM, KONID, NUMIZDELIE, RAMAID, OBJID, "
-    "ITEM_TYPE, IS_UNIT_ANCHOR, DETALS_JSON, UNIT_DETALS_JSON, "
+    "ITEM_TYPE, IS_UNIT_ANCHOR, IS_COLORED, DETALS_JSON, UNIT_DETALS_JSON, "
     "SAW_RAMA_CNT, SAW_STV_CNT, SAW_IMP_CNT, "
     "ARM_STD_M, ARM_DVER_M, KOPYTA_VAL, ZAMKI_CNT, "
     "DRENAZH_CNT, RUCHKA_OKN_CNT, NAZHIM_CNT, OFIS_RUCHKA_CNT, "
@@ -226,6 +229,12 @@ def _resolve_stage_from_cfg_rows(cfg_rows: list[dict], workplace: Workplace) -> 
     elif has_stv and not has_rama:
         scope = "STVORKA"
         suffix = " (Створки)"
+    elif wcode == "PREP" and int(workplace.ip or 0) == 201:
+        scope = "RAMA"
+        suffix = " (Рамы)"
+    elif wcode == "PREP" and int(workplace.ip or 0) == 203:
+        scope = "STVORKA"
+        suffix = " (Створки)"
     else:
         scope = None
         suffix = ""
@@ -359,6 +368,8 @@ class WorksService:
         fallback_unit_by_knum: dict[tuple, dict] = {}
         fallback_item_by_kid: dict[tuple, dict] = {}
         fallback_item_by_knum: dict[tuple, dict] = {}
+        stvs_by_unit_knum: dict[tuple, list[dict]] = {}
+        stvs_by_unit_kid: dict[tuple, list[dict]] = {}
 
         for r in izdel_rows:
             rid_pk = _to_int(r.get("id"))
@@ -374,6 +385,12 @@ class WorksService:
             obj = _to_int(r.get("OBJID"))
             itype = _clean_str(r.get("ITEM_TYPE")).upper()
             is_anc = bool(_to_int(r.get("IS_UNIT_ANCHOR")))
+
+            if itype == "STVORKA" and zk:
+                if knum > 0:
+                    stvs_by_unit_knum.setdefault((zk, knum, izd, rama), []).append(r)
+                if kid > 0:
+                    stvs_by_unit_kid.setdefault((zk, kid, izd, rama), []).append(r)
 
             if is_unit_stage:
                 if not is_anc:
@@ -467,6 +484,64 @@ class WorksService:
                     if is_today:
                         day_unmatched_keys.add((bci, gri_k))
 
+        # На рабочем месте 201 (PREP_RAMA) пиление створочных импостов также учитывается на раме
+        include_sash_imposts_on_rama = (wcode == "PREP" and scope_filter == "RAMA")
+
+        def _is_colored(row: dict) -> bool:
+            return bool(_to_int(row.get("IS_COLORED"), 0))
+
+        def _sibling_sashes(row: dict) -> list[dict]:
+            if _clean_str(row.get("ITEM_TYPE")).upper() != "RAMA":
+                return []
+            zk_u = _clean_str(row.get("ZAKNUM"))
+            kn_u = _to_int(row.get("KONNUM"))
+            ki_u = _to_int(row.get("KONID"))
+            iz_u = _to_int(row.get("NUMIZDELIE"), 1)
+            rm_u = _to_int(row.get("RAMAID"))
+            res = stvs_by_unit_knum.get((zk_u, kn_u, iz_u, rm_u)) if kn_u > 0 else None
+            if not res and ki_u > 0:
+                res = stvs_by_unit_kid.get((zk_u, ki_u, iz_u, rm_u))
+            return res or []
+
+        def _metric_val_for_row(row: dict, col_key: str) -> float:
+            if col_key == "SAW_RAMA_W":
+                return 0.0 if _is_colored(row) else _to_float(row.get("SAW_RAMA_CNT"), 0.0)
+            if col_key == "SAW_RAMA_C":
+                return _to_float(row.get("SAW_RAMA_CNT"), 0.0) if _is_colored(row) else 0.0
+            if col_key == "SAW_STV_W":
+                return 0.0 if _is_colored(row) else _to_float(row.get("SAW_STV_CNT"), 0.0)
+            if col_key == "SAW_STV_C":
+                return _to_float(row.get("SAW_STV_CNT"), 0.0) if _is_colored(row) else 0.0
+            if col_key in ("SAW_IMP_W", "SAW_IMP_C"):
+                want_col = (col_key == "SAW_IMP_C")
+                val = _to_float(row.get("SAW_IMP_CNT"), 0.0) if (_is_colored(row) == want_col) else 0.0
+                if include_sash_imposts_on_rama:
+                    for sib in _sibling_sashes(row):
+                        if _is_colored(sib) == want_col:
+                            val += _to_float(sib.get("SAW_IMP_CNT"), 0.0)
+                return val
+            return _to_float(row.get(col_key), 0.0)
+
+        def _sum_metric_over_ids(id_set: set[int], col_key: str) -> float:
+            if col_key in ("SAW_IMP_W", "SAW_IMP_C") and include_sash_imposts_on_rama:
+                want_col = (col_key == "SAW_IMP_C")
+                seen_pks: set[int] = set()
+                total = 0.0
+                for pk in id_set:
+                    r_main = rows_by_id[pk]
+                    if pk not in seen_pks:
+                        seen_pks.add(pk)
+                        if _is_colored(r_main) == want_col:
+                            total += _to_float(r_main.get("SAW_IMP_CNT"), 0.0)
+                    for sib in _sibling_sashes(r_main):
+                        spk = _to_int(sib.get("id"))
+                        if spk > 0 and spk not in seen_pks:
+                            seen_pks.add(spk)
+                            if _is_colored(sib) == want_col:
+                                total += _to_float(sib.get("SAW_IMP_CNT"), 0.0)
+                return total
+            return sum(_metric_val_for_row(rows_by_id[pk], col_key) for pk in id_set)
+
         out_rows: list[WorkStatRow] = []
         for col_key, title, fmt in work_defs:
             if col_key == "__COUNT__":
@@ -474,9 +549,9 @@ class WorksService:
                 day_v = float(len(day_ids) + len(day_unmatched_keys))
                 mon_v = float(len(month_ids) + len(month_unmatched_keys))
             else:
-                cur_v = _to_float(cur_row.get(col_key), 0.0) if cur_row is not None else None
-                day_v = sum(_to_float(rows_by_id[pk].get(col_key), 0.0) for pk in day_ids)
-                mon_v = sum(_to_float(rows_by_id[pk].get(col_key), 0.0) for pk in month_ids)
+                cur_v = _metric_val_for_row(cur_row, col_key) if cur_row is not None else None
+                day_v = _sum_metric_over_ids(day_ids, col_key)
+                mon_v = _sum_metric_over_ids(month_ids, col_key)
             out_rows.append(
                 WorkStatRow(
                     code=col_key,
