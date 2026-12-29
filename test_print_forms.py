@@ -1,24 +1,30 @@
 # -*- coding: utf-8 -*-
 """
 Временный модуль тестирования раздела «Печать» (бывш. «Задания в цех»)
-и Редактора печатных форм: test_print_forms.py (v1.0)
+и Редактора печатных форм: test_print_forms.py (v2.3)
 
-Запуск из папки ERP (или автономно с демо-данными):
+Изменения v2.0:
+  - Полностью убраны демо-данные (работа строго по реальным заказам и заявкам из БД MySQL).
+  - Расширенный выбор заказов из CCALC.LIST1 (+ LIST11 / BASE1):
+      * диалог «Выбрать из LIST1…» с живым поиском, фильтром по Заявке №, фильтром по дате отгрузки,
+        мультивыбором заказов и кнопкой «Выбрать всю заявку»;
+      * быстрые режимы: «Заказ(ы) из LIST1», «Заявка № (LIST1)» и «Раскрой № (RASKROI)».
+  - Эскизы конструкций (IZDCUR) в PDF строятся как уменьшенные векторные чертежи из construction_preview.py.
+  - Интерактивное визуальное редактирование прямо на предпросмотре PDF:
+      * клик по элементу на листе выделяет его в дереве и инспекторе свойств;
+      * перетаскивание мышью перемещает элемент с шагом сетки (0.5 / 1 / 2 мм);
+      * перетаскивание правого нижнего маркера изменяет ширину и высоту (для надписей, чертежей, рисунков, линий);
+      * двойной клик по надписи на листе сразу открывает «Редактор текста ($Переменные)»;
+      * история отмены Ctrl+Z (до 40 шагов).
+
+Запуск из папки ERP:
     python test_print_forms.py
-
-Функциональность:
-  1. Прототип раздела «Печать» с разграничением видимости форм по пользователю.
-  2. Создание печатных форм с нуля или по образцу существующей, экспорт/импорт JSON,
-     сохранение в CCALC.PRINT_FORMS (с локальным резервом print_forms_store.json).
-  3. Редактор формы (вкладки «Общие» и «Редактор», инспектор свойств, живой PDF-просмотр,
-     «Редактор текста» с каталогом переменных BASE1..14 / LIST1 / LIST11, редактор колонок таблиц).
-  4. Поддержка 5 циклов: по конструкциям, по СП, по москитам, по листам раскроя стекла,
-     по деталям раскроя профиля.
 """
 
 import copy
 import json
 import os
+import shutil
 import sys
 import tempfile
 import uuid
@@ -30,9 +36,8 @@ from tkinter import ttk, messagebox, filedialog, simpledialog
 
 import print_forms_engine as pfe
 
-# Опциональные библиотеки для живого предпросмотра PDF
 try:
-    import fitz  # PyMuPDF (установлен в ERP)
+    import fitz  # PyMuPDF
     HAS_FITZ = True
 except Exception:
     fitz = None
@@ -55,7 +60,6 @@ except Exception:
 
 
 def _summarize_element(elem: dict[str, Any]) -> str:
-    """Краткая строка столбца «Информация» в списке элементов редактора (как на form2..form6)."""
     et = elem.get("type", "")
     if et == "label":
         return str(elem.get("text") or "").replace("\n", " ")[:64]
@@ -72,7 +76,7 @@ def _summarize_element(elem: dict[str, Any]) -> str:
         return f"{elem.get('font_name', 'Arial')} {elem.get('font_size', 9)} pt {' '.join(st)}".strip()
     if et == "drawable":
         dv = elem.get("var_name", "IZDCUR")
-        return f"{dv} ({elem.get('width', 75)}×{elem.get('height', 55)} мм)"
+        return f"{dv} ({elem.get('width', 84)}×{elem.get('height', 68)} мм)"
     if et == "table":
         src = elem.get("source", "")
         cols_n = len(elem.get("columns") or [])
@@ -91,7 +95,167 @@ def _summarize_element(elem: dict[str, Any]) -> str:
     return ""
 
 
-# ================== ДИАЛОГ «РЕДАКТОР ТЕКСТА И ПЕРЕМЕННЫХ» (как на form7.JPG) ==================
+def _snap_mm(val: float, step: float) -> float:
+    if step <= 0:
+        return round(val, 1)
+    return round(round(val / step) * step, 2)
+
+
+# ================== ДИАЛОГ РАСШИРЕННОГО ВЫБОРА ЗАКАЗОВ ИЗ LIST1 ==================
+class List1OrderPickerDialog(tk.Toplevel):
+    """Окно выбора одного или нескольких заказов из CCALC.LIST1 (с поиском, фильтром по заявке и дате)."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        orders: list[dict[str, Any]],
+        zayavki: list[str],
+        selected_zaknums: list[str],
+        on_apply: Callable[[list[str], str], None],
+    ):
+        super().__init__(parent)
+        self.orders = orders
+        self.zayavki = zayavki
+        self.on_apply = on_apply
+        self._selected_init = set(selected_zaknums or [])
+
+        self.title(f"Выбор заказа из CCALC.LIST1 (всего загружено: {len(orders)})")
+        self.geometry("1040x600")
+        self.minsize(820, 440)
+        self.transient(parent)
+        self.grab_set()
+
+        # Фильтры
+        flt = ttk.Frame(self, padding=(10, 8))
+        flt.pack(side=tk.TOP, fill=tk.X)
+
+        ttk.Label(flt, text="Поиск (Заказ / Цвет / Комментарий):", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        self.var_q = tk.StringVar()
+        ent_q = ttk.Entry(flt, textvariable=self.var_q, width=28)
+        ent_q.pack(side=tk.LEFT, padx=(4, 12))
+        ent_q.bind("<KeyRelease>", lambda _e: self._populate())
+
+        ttk.Label(flt, text="Заявка №:").pack(side=tk.LEFT)
+        self.var_zay = tk.StringVar(value="Все")
+        cmb_z = ttk.Combobox(flt, textvariable=self.var_zay, values=["Все"] + list(zayavki), width=12)
+        cmb_z.pack(side=tk.LEFT, padx=(4, 12))
+        cmb_z.bind("<<ComboboxSelected>>", lambda _e: self._populate())
+        cmb_z.bind("<KeyRelease>", lambda _e: self._populate())
+
+        ttk.Label(flt, text="Отгрузка (содерж.):").pack(side=tk.LEFT)
+        self.var_ship = tk.StringVar()
+        ent_sh = ttk.Entry(flt, textvariable=self.var_ship, width=12)
+        ent_sh.pack(side=tk.LEFT, padx=(4, 10))
+        ent_sh.bind("<KeyRelease>", lambda _e: self._populate())
+
+        ttk.Button(flt, text="Сброс", command=self._reset_filters).pack(side=tk.LEFT)
+
+        # Таблица заказов
+        body = ttk.Frame(self, padding=(10, 2))
+        body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        cols = ("zaknum", "zayavka", "date_zay", "date_ship", "car", "prof", "color", "plosh", "comment")
+        self.tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="extended")
+        hdrs = [
+            ("zaknum",    "№ Заказа",     125, tk.W),
+            ("zayavka",   "Заявка №",      76, tk.CENTER),
+            ("date_zay",  "Дата заявки",   86, tk.CENTER),
+            ("date_ship", "Отгрузка",      86, tk.CENTER),
+            ("car",       "Маш.",          46, tk.CENTER),
+            ("prof",      "Профиль/Серия",130, tk.W),
+            ("color",     "Цвет",         145, tk.W),
+            ("plosh",     "м²",            58, tk.E),
+            ("comment",   "Комментарий",  240, tk.W),
+        ]
+        for cid, title, w, anc in hdrs:
+            self.tree.heading(cid, text=title)
+            self.tree.column(cid, width=w, anchor=anc, stretch=(cid in ("comment", "color")))
+
+        sb_y = ttk.Scrollbar(body, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb_y.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb_y.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.tree.bind("<Double-1>", lambda _e: self._apply_selected())
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+        # Нижняя панель
+        foot = ttk.Frame(self, padding=(10, 8))
+        foot.pack(side=tk.BOTTOM, fill=tk.X)
+
+        self.lbl_cnt = ttk.Label(foot, text="", foreground="#475569")
+        self.lbl_cnt.pack(side=tk.LEFT)
+
+        ttk.Button(foot, text="Отмена", command=self.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(foot, text="✅ Загрузить выбранные заказы", command=self._apply_selected).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(foot, text="📦 Загрузить всю заявку выбранной строки", command=self._apply_whole_zayavka).pack(side=tk.RIGHT, padx=4)
+
+        self._populate()
+        ent_q.focus_set()
+
+    def _reset_filters(self):
+        self.var_q.set("")
+        self.var_zay.set("Все")
+        self.var_ship.set("")
+        self._populate()
+
+    def _populate(self):
+        self.tree.delete(*self.tree.get_children())
+        q = self.var_q.get().strip().lower()
+        zay_f = self.var_zay.get().strip()
+        ship_f = self.var_ship.get().strip().lower()
+
+        shown = 0
+        sel_iids = []
+        for o in self.orders:
+            if zay_f and zay_f != "Все" and o["zayavka"] != zay_f:
+                continue
+            if ship_f and ship_f not in o["date_ship"].lower():
+                continue
+            if q:
+                hay = f"{o['zaknum']} {o['zayavka']} {o['proizvod']} {o['series']} {o['color']} {o['comment']}".lower()
+                if q not in hay:
+                    continue
+            prof_s = " ".join(x for x in (o["proizvod"], o["series"]) if x)
+            pl_s = f"{o['plosh']:.2f}" if o["plosh"] > 0 else ""
+            iid = o["zaknum"]
+            self.tree.insert("", tk.END, iid=iid, values=(
+                o["zaknum"], o["zayavka"], o["date_zay"], o["date_ship"], o["car_num"],
+                prof_s, o["color"], pl_s, o["comment"],
+            ))
+            shown += 1
+            if iid in self._selected_init:
+                sel_iids.append(iid)
+
+        if sel_iids:
+            self.tree.selection_set(sel_iids)
+            self.tree.see(sel_iids[0])
+        self.lbl_cnt.configure(text=f"Показано заказов: {shown} из {len(self.orders)} (выбор нескольких: Ctrl / Shift)")
+
+    def _apply_selected(self):
+        sel = list(self.tree.selection())
+        if not sel:
+            messagebox.showwarning("Выбор заказа", "Выделите хотя бы один заказ в таблице.", parent=self)
+            return
+        self.on_apply(sel, "")
+        self.destroy()
+
+    def _apply_whole_zayavka(self):
+        sel = list(self.tree.selection())
+        zay = ""
+        if sel:
+            vals = self.tree.item(sel[0], "values")
+            zay = str(vals[1] or "").strip() if len(vals) > 1 else ""
+        if not zay and self.var_zay.get() not in ("", "Все"):
+            zay = self.var_zay.get().strip()
+        if not zay:
+            messagebox.showwarning("Выбор заявки", "У выделенного заказа не заполнена «Заявка №».", parent=self)
+            return
+        self.on_apply([], zay)
+        self.destroy()
+
+
+# ================== ДИАЛОГ «РЕДАКТОР ТЕКСТА И ПЕРЕМЕННЫХ» (form7.JPG) ==================
 class TextVariableEditorDialog(tk.Toplevel):
     """Окно редактирования текста надписи/ячейки с каталогом переменных из BASE и LIST1/LIST11."""
 
@@ -104,7 +268,6 @@ class TextVariableEditorDialog(tk.Toplevel):
         self.transient(parent)
         self.grab_set()
 
-        # Верхний блок: Надпись + OK / Отмена
         top_box = ttk.Frame(self, padding=(10, 8))
         top_box.pack(side=tk.TOP, fill=tk.X)
 
@@ -119,7 +282,6 @@ class TextVariableEditorDialog(tk.Toplevel):
         ttk.Button(btn_col, text="OK", width=12, command=self._ok).pack(pady=(6, 4))
         ttk.Button(btn_col, text="Отмена", width=12, command=self.destroy).pack(pady=4)
 
-        # Нижний блок: Переменные (фильтр + таблица + кнопка Вставить переменную)
         lf_vars = ttk.LabelFrame(self, text="Переменные (BASE1..14, LIST1, LIST11, циклы)", padding=8)
         lf_vars.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(2, 10))
 
@@ -141,12 +303,7 @@ class TextVariableEditorDialog(tk.Toplevel):
         body = ttk.Frame(lf_vars)
         body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
-        self.tree = ttk.Treeview(
-            body,
-            columns=("num", "name", "group", "desc"),
-            show="headings",
-            selectmode="browse",
-        )
+        self.tree = ttk.Treeview(body, columns=("num", "name", "group", "desc"), show="headings", selectmode="browse")
         self.tree.heading("num", text="№")
         self.tree.heading("name", text="Имя")
         self.tree.heading("group", text="Источник")
@@ -185,20 +342,16 @@ class TextVariableEditorDialog(tk.Toplevel):
         sel = self.tree.selection()
         if not sel:
             return
-        vname = sel[0]
-        self.txt.insert(tk.INSERT, f"${vname}")
+        self.txt.insert(tk.INSERT, f"${sel[0]}")
         self.txt.focus_set()
 
     def _ok(self):
-        val = self.txt.get("1.0", "end-1c")
-        self.on_apply(val)
+        self.on_apply(self.txt.get("1.0", "end-1c"))
         self.destroy()
 
 
-# ================== ДИАЛОГ РЕДАКТИРОВАНИЯ КОЛОНОК ТАБЛИЦЫ (form5.JPG) ==================
+# ================== ДИАЛОГ РЕДАКТИРОВАНИЯ КОЛОНОК ТАБЛИЦЫ ==================
 class TableColumnsDialog(tk.Toplevel):
-    """Редактор колонок элемента «Таблица»."""
-
     def __init__(self, parent: tk.Misc, source_code: str, columns: list[dict], on_apply: Callable[[list[dict]], None]):
         super().__init__(parent)
         self.source_code = source_code
@@ -216,7 +369,7 @@ class TableColumnsDialog(tk.Toplevel):
         ttk.Button(bar, text="⬆ Вверх", command=lambda: self._move(-1)).pack(side=tk.LEFT, padx=2)
         ttk.Button(bar, text="⬇ Вниз", command=lambda: self._move(1)).pack(side=tk.LEFT, padx=2)
         ttk.Button(bar, text="✖ Удалить", command=self._del_col).pack(side=tk.LEFT, padx=(2, 10))
-        ttk.Button(bar, text="↺ По умолчанию для источника", command=self._reset_default).pack(side=tk.LEFT)
+        ttk.Button(bar, text="↺ По умолчанию", command=self._reset_default).pack(side=tk.LEFT)
 
         body = ttk.Frame(self, padding=(8, 2))
         body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -260,7 +413,6 @@ class TableColumnsDialog(tk.Toplevel):
         foot.pack(side=tk.BOTTOM, fill=tk.X)
         ttk.Button(foot, text="Отмена", command=self.destroy).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(foot, text="💾 Сохранить колонки", command=self._save_all).pack(side=tk.RIGHT)
-
         self._refresh_tree(0 if self.cols else None)
 
     def _cur_idx(self) -> Optional[int]:
@@ -333,8 +485,6 @@ class TableColumnsDialog(tk.Toplevel):
 
 # ================== ДИАЛОГ МАТРИЦЫ ВИДИМОСТИ ФОРМ ПО ПОЛЬЗОВАТЕЛЯМ ==================
 class FormVisibilityMatrixDialog(tk.Toplevel):
-    """Настройка доступности (видимости) всех печатных форм по пользователям ERP."""
-
     def __init__(self, parent: tk.Misc, forms: list[dict], usernames: list[str], on_saved: Callable[[], None]):
         super().__init__(parent)
         self.forms = forms
@@ -416,35 +566,78 @@ class FormVisibilityMatrixDialog(tk.Toplevel):
         self.destroy()
 
 
-# ================== ПАНЕЛЬ ПРЕДПРОСМОТРА PDF (PyMuPDF / pypdfium2 + Pillow) ==================
+# ================== ПАНЕЛЬ ПРЕДПРОСМОТРА PDF С ИНТЕРАКТИВНЫМ ВЫДЕЛЕНИЕМ И DRAG-AND-DROP ==================
 class PdfPreviewPane(ttk.Frame):
-    """Универсальная панель предпросмотра сгенерированного PDF с зумом, страницами и печатью."""
+    """
+    Панель предпросмотра PDF.
+    В режиме `interactive=True` (в Редакторе) поддерживает:
+      • подсветку при наведении мыши на любой элемент;
+      • клик по элементу для выделения;
+      • перетаскивание мышью (с плавной рамкой и привязкой к сетке 0.5 / 1 / 2 мм);
+      • изменение ширины и высоты за угловой маркер (нижний правый угол);
+      • двойной клик по надписи для открытия «Редактора текста».
+    """
 
-    def __init__(self, parent: tk.Misc, on_save_pdf: Optional[Callable[[], None]] = None):
+    HANDLE_SIZE_PX = 9
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        interactive: bool = False,
+        on_select_elem: Optional[Callable[[int], None]] = None,
+        on_move_elem: Optional[Callable[[int, float, float], None]] = None,
+        on_resize_elem: Optional[Callable[[int, float, float], None]] = None,
+        on_double_click_elem: Optional[Callable[[int], None]] = None,
+    ):
         super().__init__(parent)
-        self._on_save_pdf = on_save_pdf
+        self.interactive = bool(interactive)
+        self.on_select_elem = on_select_elem
+        self.on_move_elem = on_move_elem
+        self.on_resize_elem = on_resize_elem
+        self.on_double_click_elem = on_double_click_elem
+
         self._pdf_path: Optional[str] = None
         self._page_count = 0
         self._cur_page = 0
-        self._zoom_mode = "fit"
         self._tk_img = None
+        self._empty_message = ""
+
+        # Координатная привязка отрисованного листа (для интерактивного выделения/перетаскивания)
+        self._layout_boxes: list[dict[str, Any]] = []
+        self._selected_elem_idx: Optional[int] = None
+        self._hover_elem_idx: Optional[int] = None
+        self._img_ox = 12.0
+        self._img_oy = 12.0
+        self._px_per_mm = 1.0
+        self._drag_state: Optional[dict[str, Any]] = None
+        self._resize_job = None
 
         bar = ttk.Frame(self, padding=(4, 3))
         bar.pack(side=tk.TOP, fill=tk.X)
 
         ttk.Button(bar, text="◀", width=3, command=lambda: self._step_page(-1)).pack(side=tk.LEFT)
-        self.lbl_page = ttk.Label(bar, text="Стр. 0 / 0", width=12, anchor=tk.CENTER, font=("Segoe UI", 9, "bold"))
-        self.lbl_page.pack(side=tk.LEFT, padx=4)
-        ttk.Button(bar, text="▶", width=3, command=lambda: self._step_page(1)).pack(side=tk.LEFT, padx=(0, 10))
+        self.lbl_page = ttk.Label(bar, text="Стр. 0 / 0", width=11, anchor=tk.CENTER, font=("Segoe UI", 9, "bold"))
+        self.lbl_page.pack(side=tk.LEFT, padx=3)
+        ttk.Button(bar, text="▶", width=3, command=lambda: self._step_page(1)).pack(side=tk.LEFT, padx=(0, 8))
 
         ttk.Label(bar, text="Масштаб:").pack(side=tk.LEFT)
         self.var_zoom = tk.StringVar(value="По ширине")
-        cmb_z = ttk.Combobox(bar, textvariable=self.var_zoom, values=("По ширине", "75%", "100%", "125%", "150%"), state="readonly", width=11)
-        cmb_z.pack(side=tk.LEFT, padx=(4, 10))
+        cmb_z = ttk.Combobox(bar, textvariable=self.var_zoom, values=("По ширине", "75%", "100%", "125%", "150%"), state="readonly", width=10)
+        cmb_z.pack(side=tk.LEFT, padx=(3, 8))
         cmb_z.bind("<<ComboboxSelected>>", lambda _e: self._render_current_page())
 
-        ttk.Button(bar, text="💾 Сохранить PDF", command=self._save_pdf_copy).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(bar, text="🖨 Печать", command=self._print_pdf).pack(side=tk.RIGHT, padx=4)
+        self.var_mouse_edit = tk.BooleanVar(value=self.interactive)
+        self.var_grid_step = tk.StringVar(value="1 мм")
+        if self.interactive:
+            ttk.Checkbutton(bar, text="🖱 Перемещение мышью", variable=self.var_mouse_edit, command=self._redraw_overlays).pack(side=tk.LEFT, padx=(0, 6))
+            ttk.Label(bar, text="Шаг:").pack(side=tk.LEFT)
+            ttk.Combobox(bar, textvariable=self.var_grid_step, values=("0.5 мм", "1 мм", "2 мм"), state="readonly", width=7).pack(side=tk.LEFT, padx=(2, 8))
+
+        ttk.Button(bar, text="💾 PDF", command=self._save_pdf_copy).pack(side=tk.RIGHT, padx=(3, 0))
+        ttk.Button(bar, text="🖨 Печать", command=self._print_pdf).pack(side=tk.RIGHT, padx=3)
+
+        self.lbl_coord = ttk.Label(bar, text="", foreground="#1d4ed8", font=("Segoe UI", 8, "bold"))
+        self.lbl_coord.pack(side=tk.RIGHT, padx=8)
 
         body = ttk.Frame(self)
         body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
@@ -460,19 +653,58 @@ class PdfPreviewPane(ttk.Frame):
 
         self.canvas.bind("<Configure>", lambda _e: self._on_canvas_resize())
         self.canvas.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
-        self._resize_job = None
+
+        if self.interactive:
+            self.canvas.bind("<Motion>", self._on_mouse_move)
+            self.canvas.bind("<ButtonPress-1>", self._on_mouse_down)
+            self.canvas.bind("<B1-Motion>", self._on_mouse_drag)
+            self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
+            self.canvas.bind("<Double-Button-1>", self._on_double_click)
+
+    def _grid_step_mm(self) -> float:
+        s = self.var_grid_step.get().replace("мм", "").strip()
+        return pfe._to_float(s, 1.0)
+
+    def show_empty(self, message: str):
+        self._pdf_path = None
+        self._page_count = 0
+        self._layout_boxes = []
+        self._empty_message = message
+        self.lbl_page.configure(text="Стр. 0 / 0")
+        self.lbl_coord.configure(text="")
+        self.canvas.delete("all")
+        cw = max(360, self.canvas.winfo_width())
+        self.canvas.create_text(
+            cw // 2, 140, fill="#ffffff", font=("Segoe UI", 11, "bold"),
+            justify=tk.CENTER, width=cw - 60, text=message,
+        )
+
+    def load_pdf(self, pdf_path: str, page_count: int, layout_boxes: Optional[list[dict[str, Any]]] = None):
+        self._pdf_path = pdf_path
+        self._empty_message = ""
+        self._page_count = max(1, int(page_count))
+        self._cur_page = min(self._cur_page, self._page_count - 1)
+        self._layout_boxes = list(layout_boxes or [])
+        self._render_current_page()
+
+    def set_selected_elem(self, elem_idx: Optional[int], switch_page: bool = False):
+        self._selected_elem_idx = elem_idx
+        if switch_page and elem_idx is not None:
+            box = next((b for b in self._layout_boxes if b["elem_idx"] == elem_idx), None)
+            if box is not None and box["page"] != self._cur_page and 0 <= box["page"] < self._page_count:
+                self._cur_page = box["page"]
+                self._render_current_page()
+                return
+        self._redraw_overlays()
 
     def _on_canvas_resize(self):
+        if self._empty_message:
+            self.show_empty(self._empty_message)
+            return
         if self.var_zoom.get() == "По ширине" and self._pdf_path:
             if self._resize_job:
                 self.after_cancel(self._resize_job)
             self._resize_job = self.after(120, self._render_current_page)
-
-    def load_pdf(self, pdf_path: str, page_count: int):
-        self._pdf_path = pdf_path
-        self._page_count = max(1, int(page_count))
-        self._cur_page = min(self._cur_page, self._page_count - 1)
-        self._render_current_page()
 
     def _step_page(self, delta: int):
         if not self._pdf_path or self._page_count <= 0:
@@ -485,71 +717,252 @@ class PdfPreviewPane(ttk.Frame):
     def _render_current_page(self):
         self.canvas.delete("all")
         if not self._pdf_path or not os.path.isfile(self._pdf_path):
-            self.lbl_page.configure(text="Стр. 0 / 0")
+            if self._empty_message:
+                self.show_empty(self._empty_message)
+            else:
+                self.lbl_page.configure(text="Стр. 0 / 0")
             return
         self.lbl_page.configure(text=f"Стр. {self._cur_page + 1} / {self._page_count}")
 
         z_str = self.var_zoom.get()
         cw = max(320, self.canvas.winfo_width() - 24)
         pil_img = None
+        page_w_mm = 210.0
 
         if HAS_FITZ and HAS_PIL:
             try:
                 doc = fitz.open(self._pdf_path)
                 page = doc.load_page(self._cur_page)
-                if z_str == "По ширине":
-                    scale = max(0.5, min(3.0, cw / max(1.0, page.rect.width)))
-                else:
-                    scale = float(z_str.rstrip("%")) / 100.0 * 1.35
+                page_w_mm = page.rect.width * 25.4 / 72.0
+                scale = max(0.5, min(3.0, cw / max(1.0, page.rect.width))) if z_str == "По ширине" else float(z_str.rstrip("%")) / 100.0 * 1.35
                 pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
                 pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
                 doc.close()
             except Exception as e:
-                self.canvas.create_text(200, 120, text=f"Ошибка предпросмотра: {e}", fill="#ffffff")
+                self.canvas.create_text(220, 120, text=f"Ошибка предпросмотра: {e}", fill="#ffffff")
                 return
         elif HAS_PDFIUM and HAS_PIL:
             try:
                 doc = pypdfium2.PdfDocument(self._pdf_path)
                 page = doc[self._cur_page]
                 pw, _ph = page.get_size()
+                page_w_mm = pw * 25.4 / 72.0
                 scale = max(0.5, min(3.0, cw / max(1.0, pw))) if z_str == "По ширине" else float(z_str.rstrip("%")) / 100.0 * 1.35
                 pil_img = page.render(scale=scale).to_pil()
                 doc.close()
             except Exception as e:
-                self.canvas.create_text(200, 120, text=f"Ошибка предпросмотра: {e}", fill="#ffffff")
+                self.canvas.create_text(220, 120, text=f"Ошибка предпросмотра: {e}", fill="#ffffff")
                 return
         else:
             self.canvas.create_text(
-                220, 120, fill="#ffffff", font=("Segoe UI", 10, "bold"),
-                text=f"PDF сформирован:\n{self._pdf_path}\n(Установите PyMuPDF и Pillow для встроенного просмотра)",
+                240, 120, fill="#ffffff", font=("Segoe UI", 10, "bold"),
+                text=f"PDF сформирован:\n{self._pdf_path}\n(Для встроенного просмотра установите PyMuPDF и Pillow)",
             )
             return
 
         if pil_img is not None:
             self._tk_img = ImageTk.PhotoImage(pil_img)
-            ox = max(12, (self.canvas.winfo_width() - pil_img.width) // 2)
-            self.canvas.create_image(ox, 12, anchor="nw", image=self._tk_img)
+            self._img_ox = float(max(12, (self.canvas.winfo_width() - pil_img.width) // 2))
+            self._img_oy = 12.0
+            self._px_per_mm = pil_img.width / max(1.0, page_w_mm)
+            self.canvas.create_image(self._img_ox, self._img_oy, anchor="nw", image=self._tk_img, tags=("pdf_bg",))
             self.canvas.configure(scrollregion=(0, 0, max(pil_img.width + 24, self.canvas.winfo_width()), pil_img.height + 24))
+            self._redraw_overlays()
+
+    def _box_to_canvas_rect(self, box: dict[str, Any]) -> tuple[float, float, float, float]:
+        x0 = self._img_ox + box["x_mm"] * self._px_per_mm
+        y0 = self._img_oy + box["y_mm"] * self._px_per_mm
+        x1 = x0 + box["w_mm"] * self._px_per_mm
+        y1 = y0 + box["h_mm"] * self._px_per_mm
+        return x0, y0, x1, y1
+
+    def _page_boxes(self) -> list[dict[str, Any]]:
+        return [b for b in self._layout_boxes if b["page"] == self._cur_page]
+
+    def _hit_test(self, cx: float, cy: float) -> tuple[Optional[dict[str, Any]], str]:
+        """Возвращает (box, mode), где mode = 'resize' | 'move' | ''."""
+        pboxes = self._page_boxes()
+        # 1. Сначала проверяем маркер ресайза уже выделенного элемента
+        if self._selected_elem_idx is not None:
+            for b in pboxes:
+                if b["elem_idx"] == self._selected_elem_idx and b.get("resizable"):
+                    x0, y0, x1, y1 = self._box_to_canvas_rect(b)
+                    hs = self.HANDLE_SIZE_PX + 3
+                    if (x1 - hs <= cx <= x1 + 4) and (y1 - hs <= cy <= y1 + 4):
+                        return b, "resize"
+
+        # 2. Иначе ищем самый компактный (наименьшей площади) элемент под курсором
+        hits = []
+        for b in pboxes:
+            x0, y0, x1, y1 = self._box_to_canvas_rect(b)
+            if (x0 - 2 <= cx <= x1 + 2) and (y0 - 2 <= cy <= y1 + 2):
+                hits.append(((x1 - x0) * (y1 - y0), b))
+        if hits:
+            hits.sort(key=lambda t: t[0])
+            return hits[0][1], "move"
+        return None, ""
+
+    def _redraw_overlays(self):
+        self.canvas.delete("overlay")
+        if not self.interactive or not self.var_mouse_edit.get() or not self._pdf_path:
+            self.lbl_coord.configure(text="")
+            return
+
+        pboxes = self._page_boxes()
+        # Подсветка при наведении
+        if self._hover_elem_idx is not None and self._hover_elem_idx != self._selected_elem_idx:
+            for b in pboxes:
+                if b["elem_idx"] == self._hover_elem_idx:
+                    x0, y0, x1, y1 = self._box_to_canvas_rect(b)
+                    self.canvas.create_rectangle(
+                        x0, y0, x1, y1, outline="#60a5fa", width=1.5, dash=(3, 2), tags=("overlay",)
+                    )
+
+        # Выделенный элемент (все его экземпляры на странице; первый получает маркер ресайза)
+        if self._selected_elem_idx is not None:
+            sel_boxes = [b for b in pboxes if b["elem_idx"] == self._selected_elem_idx]
+            for bi, b in enumerate(sel_boxes):
+                x0, y0, x1, y1 = self._box_to_canvas_rect(b)
+                self.canvas.create_rectangle(
+                    x0, y0, x1, y1,
+                    outline="#2563eb", width=2.0, dash=(5, 3) if bi > 0 else (),
+                    tags=("overlay", f"sel_rect_{bi}"),
+                )
+                if bi == 0:
+                    if b.get("resizable"):
+                        hs = self.HANDLE_SIZE_PX
+                        self.canvas.create_rectangle(
+                            x1 - hs, y1 - hs, x1 + 2, y1 + 2,
+                            fill="#2563eb", outline="#ffffff", width=1.2,
+                            tags=("overlay", "sel_handle"),
+                        )
+                    lbl_t = f"№{b['elem_idx'] + 1} {pfe.ELEMENT_TYPE_LABELS.get(b['etype'], b['etype'])}"
+                    self.canvas.create_rectangle(
+                        x0, max(2, y0 - 15), x0 + max(72, len(lbl_t) * 6.5), max(16, y0 - 1),
+                        fill="#2563eb", outline="", tags=("overlay", "sel_pill"),
+                    )
+                    self.canvas.create_text(
+                        x0 + 4, max(9, y0 - 8), text=lbl_t, anchor="w",
+                        fill="#ffffff", font=("Segoe UI", 8, "bold"), tags=("overlay", "sel_pill"),
+                    )
+                    self.lbl_coord.configure(
+                        text=f"№{b['elem_idx'] + 1}: x={b['x_mm']:.1f}  y={b['y_mm']:.1f}  ({b['w_mm']:.1f}×{b['h_mm']:.1f} мм)"
+                    )
+
+    def _on_mouse_move(self, event):
+        if not self.var_mouse_edit.get() or self._drag_state is not None:
+            return
+        cx, cy = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        box, mode = self._hit_test(cx, cy)
+        new_hover = box["elem_idx"] if box else None
+        if mode == "resize":
+            self.canvas.configure(cursor="size_nw_se" if sys.platform == "win32" else "bottom_right_corner")
+        elif mode == "move":
+            self.canvas.configure(cursor="fleur")
+        else:
+            self.canvas.configure(cursor="")
+        if new_hover != self._hover_elem_idx:
+            self._hover_elem_idx = new_hover
+            self._redraw_overlays()
+
+    def _on_mouse_down(self, event):
+        if not self.var_mouse_edit.get():
+            return
+        cx, cy = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        box, mode = self._hit_test(cx, cy)
+        if not box:
+            self._drag_state = None
+            return
+        self._selected_elem_idx = box["elem_idx"]
+        if self.on_select_elem:
+            self.on_select_elem(box["elem_idx"])
+        self._redraw_overlays()
+
+        x0, y0, x1, y1 = self._box_to_canvas_rect(box)
+        self._drag_state = {
+            "mode": mode,
+            "box": box,
+            "start_cx": cx,
+            "start_cy": cy,
+            "orig_rect": (x0, y0, x1, y1),
+            "moved": False,
+        }
+
+    def _on_mouse_drag(self, event):
+        if not self._drag_state:
+            return
+        cx, cy = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        dx_px = cx - self._drag_state["start_cx"]
+        dy_px = cy - self._drag_state["start_cy"]
+        if abs(dx_px) > 2 or abs(dy_px) > 2:
+            self._drag_state["moved"] = True
+
+        x0, y0, x1, y1 = self._drag_state["orig_rect"]
+        step = self._grid_step_mm()
+        dx_mm = _snap_mm(dx_px / max(0.1, self._px_per_mm), step)
+        dy_mm = _snap_mm(dy_px / max(0.1, self._px_per_mm), step)
+
+        self.canvas.delete("drag_ghost")
+        if self._drag_state["mode"] == "move":
+            gx0 = x0 + dx_mm * self._px_per_mm
+            gy0 = y0 + dy_mm * self._px_per_mm
+            gx1 = x1 + dx_mm * self._px_per_mm
+            gy1 = y1 + dy_mm * self._px_per_mm
+            self.canvas.create_rectangle(gx0, gy0, gx1, gy1, outline="#dc2626", width=2.2, dash=(4, 2), tags=("drag_ghost",))
+            self.lbl_coord.configure(text=f"Сдвиг: Δx={dx_mm:+.1f} мм, Δy={dy_mm:+.1f} мм")
+        elif self._drag_state["mode"] == "resize":
+            box = self._drag_state["box"]
+            nw_mm = max(5.0, _snap_mm(box["w_mm"] + dx_mm, step))
+            nh_mm = max(3.0, _snap_mm(box["h_mm"] + dy_mm, step))
+            gx1 = x0 + nw_mm * self._px_per_mm
+            gy1 = y0 + nh_mm * self._px_per_mm
+            self.canvas.create_rectangle(x0, y0, gx1, gy1, outline="#dc2626", width=2.2, dash=(4, 2), tags=("drag_ghost",))
+            self.lbl_coord.configure(text=f"Новый размер: {nw_mm:.1f} × {nh_mm:.1f} мм")
+
+    def _on_mouse_up(self, event):
+        if not self._drag_state:
+            return
+        st = self._drag_state
+        self._drag_state = None
+        self.canvas.delete("drag_ghost")
+        if not st["moved"]:
+            return
+
+        cx, cy = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        step = self._grid_step_mm()
+        dx_mm = _snap_mm((cx - st["start_cx"]) / max(0.1, self._px_per_mm), step)
+        dy_mm = _snap_mm((cy - st["start_cy"]) / max(0.1, self._px_per_mm), step)
+        box = st["box"]
+
+        if st["mode"] == "move" and (abs(dx_mm) >= 0.1 or abs(dy_mm) >= 0.1):
+            if self.on_move_elem:
+                self.on_move_elem(box["elem_idx"], dx_mm, dy_mm)
+        elif st["mode"] == "resize":
+            nw_mm = max(5.0, _snap_mm(box["w_mm"] + dx_mm, step))
+            nh_mm = max(3.0, _snap_mm(box["h_mm"] + dy_mm, step))
+            if self.on_resize_elem:
+                self.on_resize_elem(box["elem_idx"], nw_mm, nh_mm)
+
+    def _on_double_click(self, event):
+        if not self.var_mouse_edit.get():
+            return
+        cx, cy = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        box, _mode = self._hit_test(cx, cy)
+        if box and self.on_double_click_elem:
+            self.on_double_click_elem(box["elem_idx"])
 
     def _save_pdf_copy(self):
         if not self._pdf_path or not os.path.isfile(self._pdf_path):
-            messagebox.showinfo("Сохранить PDF", "Сначала сформируйте предпросмотр формы.", parent=self)
+            messagebox.showinfo("Сохранить PDF", "Сначала выберите заказ и сформируйте предпросмотр.", parent=self)
             return
-        dst = filedialog.asksaveasfilename(
-            defaultextension=".pdf",
-            initialfile="print_form_preview.pdf",
-            filetypes=[("PDF", "*.pdf")],
-            parent=self,
-        )
-        if not dst:
-            return
-        import shutil
-        shutil.copyfile(self._pdf_path, dst)
-        messagebox.showinfo("Сохранено", f"PDF сохранён:\n{dst}", parent=self)
+        dst = filedialog.asksaveasfilename(defaultextension=".pdf", initialfile="print_form.pdf", filetypes=[("PDF", "*.pdf")], parent=self)
+        if dst:
+            shutil.copyfile(self._pdf_path, dst)
+            messagebox.showinfo("Сохранено", f"PDF сохранён:\n{dst}", parent=self)
 
     def _print_pdf(self):
         if not self._pdf_path or not os.path.isfile(self._pdf_path):
-            messagebox.showinfo("Печать", "Сначала сформируйте предпросмотр формы.", parent=self)
+            messagebox.showinfo("Печать", "Сначала выберите заказ и сформируйте предпросмотр.", parent=self)
             return
         if sys.platform == "win32":
             try:
@@ -560,10 +973,8 @@ class PdfPreviewPane(ttk.Frame):
             messagebox.showinfo("Печать", f"PDF готов к печати:\n{self._pdf_path}", parent=self)
 
 
-# ================== РЕДАКТОР ПЕЧАТНОЙ ФОРМЫ (вкладки «Общие» + «Редактор») ==================
+# ================== РЕДАКТОР ПЕЧАТНОЙ ФОРМЫ ==================
 class PrintFormEditorFrame(ttk.Frame):
-    """Редактор печатной формы (по образцу RasKon form1.JPG..form7.JPG)."""
-
     def __init__(
         self,
         parent: tk.Misc,
@@ -578,13 +989,29 @@ class PrintFormEditorFrame(ttk.Frame):
 
         self.form: dict[str, Any] = pfe.make_blank_form()
         self._clipboard_elem: Optional[dict[str, Any]] = None
+        self._undo_stack: list[list[dict[str, Any]]] = []
         self._prop_widgets_frame: Optional[ttk.Frame] = None
+        self._syncing_selection = False
         self._tmp_pdf = Path(tempfile.gettempdir()) / f"erp_pf_editor_{uuid.uuid4().hex[:8]}.pdf"
 
         self._build_ui()
 
+    def _push_undo(self):
+        self._undo_stack.append(copy.deepcopy(self.form.get("elements") or []))
+        if len(self._undo_stack) > 40:
+            self._undo_stack.pop(0)
+
+    def undo(self):
+        if not self._undo_stack:
+            return
+        cur_idx = self._selected_elem_idx()
+        self.form["elements"] = self._undo_stack.pop()
+        elems = self.form["elements"]
+        sel_i = min(cur_idx, len(elems) - 1) if (cur_idx is not None and elems) else (0 if elems else None)
+        self._refresh_elements_tree(sel_i)
+        self.refresh_preview()
+
     def _build_ui(self):
-        # Верхняя панель редактора
         top = ttk.Frame(self, padding=(8, 6))
         top.pack(side=tk.TOP, fill=tk.X)
 
@@ -592,18 +1019,17 @@ class PrintFormEditorFrame(ttk.Frame):
         self.lbl_editing.pack(side=tk.LEFT)
 
         ttk.Button(top, text="🔄 Обновить предпросмотр", command=self.refresh_preview).pack(side=tk.RIGHT, padx=(4, 0))
-        ttk.Button(top, text="📋 Сохранить как новую (по образцу)", command=self._save_as_copy).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(top, text="📋 Сохранить как новую", command=self._save_as_copy).pack(side=tk.RIGHT, padx=4)
         ttk.Button(top, text="💾 Сохранить форму", command=self._save_current).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(top, text="↩ Отменить (Ctrl+Z)", command=self.undo).pack(side=tk.RIGHT, padx=(4, 12))
 
         self.nb = ttk.Notebook(self)
         self.nb.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
 
-        # --- Вкладка «Общие» (form1.JPG + доступ по пользователям) ---
         self.tab_general = ttk.Frame(self.nb, padding=12)
         self.nb.add(self.tab_general, text="  Общие  ")
         self._build_general_tab()
 
-        # --- Вкладка «Редактор» (form2.JPG..form6.JPG) ---
         self.tab_editor = ttk.Frame(self.nb, padding=4)
         self.nb.add(self.tab_editor, text="  Редактор  ")
         self._build_editor_tab()
@@ -635,24 +1061,21 @@ class PrintFormEditorFrame(ttk.Frame):
         ttk.Label(r1, text="Описание:").pack(side=tk.LEFT)
         ttk.Entry(r1, textvariable=self.v_desc).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
 
-        # Параметры страницы и полей (form1.JPG)
         pg_box = ttk.LabelFrame(left, text="Параметры листа и полей (мм)", padding=8)
         pg_box.pack(fill=tk.X, pady=8)
 
         self.pg_vars: dict[str, tk.StringVar] = {}
-        grid_fields = [
+        for key, lbl, rr, cc in [
             ("width_mm", "Ширина листа, мм:", 0, 0), ("margin_left", "Левое поле, мм:", 0, 2),
             ("height_mm", "Высота листа, мм:", 1, 0), ("margin_right", "Правое поле, мм:", 1, 2),
             ("rows", "Строк:", 2, 0), ("margin_top", "Верхнее поле, мм:", 2, 2),
             ("cols", "Столбцов:", 3, 0), ("margin_bottom", "Нижнее поле, мм:", 3, 2),
-        ]
-        for key, lbl, rr, cc in grid_fields:
+        ]:
             v = tk.StringVar()
             self.pg_vars[key] = v
             ttk.Label(pg_box, text=lbl).grid(row=rr, column=cc, sticky=tk.E, padx=(6, 4), pady=3)
             ttk.Entry(pg_box, textvariable=v, width=10).grid(row=rr, column=cc + 1, sticky=tk.W, padx=(0, 16), pady=3)
 
-        # Чекбоксы (form1.JPG)
         chk_box = ttk.LabelFrame(left, text="Настройки печати", padding=8)
         chk_box.pack(fill=tk.X, pady=4)
         self.pg_bools: dict[str, tk.BooleanVar] = {}
@@ -680,15 +1103,11 @@ class PrintFormEditorFrame(ttk.Frame):
         ttk.Label(pr_row, text="Качество печати:").pack(side=tk.LEFT)
         ttk.Combobox(pr_row, textvariable=self.v_quality, values=("Нет", "Черновик", "Стандарт", "Высокое"), state="readonly", width=12).pack(side=tk.LEFT, padx=(4, 0))
 
-        # Правая панель: Доступность формы по пользователям
         right = ttk.LabelFrame(f, text="Видимость формы по пользователям (раздел «Печать»)", padding=10)
         right.pack(side=tk.RIGHT, fill=tk.Y)
 
         self.v_allow_all = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            right, text="Доступна ВСЕМ пользователям (*)", variable=self.v_allow_all,
-            command=self._on_allow_all_toggle,
-        ).pack(anchor=tk.W, pady=(0, 6))
+        ttk.Checkbutton(right, text="Доступна ВСЕМ пользователям (*)", variable=self.v_allow_all, command=self._on_allow_all_toggle).pack(anchor=tk.W, pady=(0, 6))
         ttk.Separator(right, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=4)
 
         self.user_access_vars: dict[str, tk.BooleanVar] = {}
@@ -710,24 +1129,17 @@ class PrintFormEditorFrame(ttk.Frame):
         paned = ttk.PanedWindow(self.tab_editor, orient=tk.HORIZONTAL)
         paned.pack(fill=tk.BOTH, expand=True)
 
-        # Левая часть: сверху список элементов, снизу инспектор свойств
         left_split = ttk.PanedWindow(paned, orient=tk.VERTICAL)
         paned.add(left_split, weight=2)
 
         top_elems = ttk.Frame(left_split)
         left_split.add(top_elems, weight=3)
 
-        # Тулбар элементов (form2.JPG)
         tb = ttk.Frame(top_elems, padding=(2, 3))
         tb.pack(side=tk.TOP, fill=tk.X)
 
         self.var_add_type = tk.StringVar(value="Надпись")
-        cmb_add = ttk.Combobox(
-            tb, textvariable=self.var_add_type,
-            values=[lbl for _, lbl in pfe.ELEMENT_TYPES],
-            state="readonly", width=20,
-        )
-        cmb_add.pack(side=tk.LEFT, padx=(0, 3))
+        ttk.Combobox(tb, textvariable=self.var_add_type, values=[lbl for _, lbl in pfe.ELEMENT_TYPES], state="readonly", width=18).pack(side=tk.LEFT, padx=(0, 3))
         ttk.Button(tb, text="➕ Добавить", command=self._add_element).pack(side=tk.LEFT, padx=2)
         ttk.Button(tb, text="📋", width=3, command=self._copy_element).pack(side=tk.LEFT, padx=2)
         ttk.Button(tb, text="📥", width=3, command=self._paste_element).pack(side=tk.LEFT, padx=2)
@@ -748,9 +1160,8 @@ class PrintFormEditorFrame(ttk.Frame):
         self.tree_elems.configure(yscrollcommand=sb.set)
         self.tree_elems.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
-        self.tree_elems.bind("<<TreeviewSelect>>", lambda _e: self._render_inspector())
+        self.tree_elems.bind("<<TreeviewSelect>>", lambda _e: self._on_tree_select())
 
-        # Нижняя левая панель: Инспектор свойств выбранного элемента
         prop_outer = ttk.LabelFrame(left_split, text="Свойства элемента", padding=4)
         left_split.add(prop_outer, weight=3)
 
@@ -763,12 +1174,87 @@ class PrintFormEditorFrame(ttk.Frame):
         self.prop_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         prop_sb.pack(side=tk.RIGHT, fill=tk.Y)
 
-        # Правая часть: Живой предпросмотр PDF
-        self.preview_pane = PdfPreviewPane(paned)
+        # Интерактивный предпросмотр с выделением и перемещением мышью!
+        self.preview_pane = PdfPreviewPane(
+            paned,
+            interactive=True,
+            on_select_elem=self._on_preview_select_elem,
+            on_move_elem=self._on_preview_move_elem,
+            on_resize_elem=self._on_preview_resize_elem,
+            on_double_click_elem=self._on_preview_double_click_elem,
+        )
         paned.add(self.preview_pane, weight=4)
+
+    def _on_tree_select(self):
+        if self._syncing_selection:
+            return
+        self._render_inspector()
+        self.preview_pane.set_selected_elem(self._selected_elem_idx(), switch_page=True)
+
+    def _on_preview_select_elem(self, elem_idx: int):
+        elems = self.form.get("elements") or []
+        if not (0 <= elem_idx < len(elems)):
+            return
+        self._syncing_selection = True
+        try:
+            self.tree_elems.selection_set(str(elem_idx))
+            self.tree_elems.see(str(elem_idx))
+            self._render_inspector()
+        finally:
+            self._syncing_selection = False
+
+    def _on_preview_move_elem(self, elem_idx: int, dx_mm: float, dy_mm: float):
+        elems = self.form.get("elements") or []
+        if not (0 <= elem_idx < len(elems)):
+            return
+        self._push_undo()
+        el = elems[elem_idx]
+        new_x = max(0.0, round(pfe._to_float(el.get("x"), 0.0) + dx_mm, 1))
+        new_y = round(pfe._to_float(el.get("y"), 0.0) + dy_mm, 1)
+        if el.get("y_mode", "cur") == "abs":
+            new_y = max(0.0, new_y)
+        el["x"] = new_x
+        el["y"] = new_y
+        self._refresh_elements_tree(elem_idx)
+        self.refresh_preview()
+
+    def _on_preview_resize_elem(self, elem_idx: int, new_w_mm: float, new_h_mm: float):
+        elems = self.form.get("elements") or []
+        if not (0 <= elem_idx < len(elems)):
+            return
+        self._push_undo()
+        el = elems[elem_idx]
+        et = el.get("type", "")
+        if et in ("label", "drawable", "image", "line"):
+            el["width"] = round(max(5.0, new_w_mm), 1)
+        if et in ("label", "drawable", "image"):
+            el["height"] = round(max(3.0, new_h_mm), 1)
+        self._refresh_elements_tree(elem_idx)
+        self.refresh_preview()
+
+    def _on_preview_double_click_elem(self, elem_idx: int):
+        elems = self.form.get("elements") or []
+        if not (0 <= elem_idx < len(elems)):
+            return
+        el = elems[elem_idx]
+        if el.get("type") == "label":
+            def _apply(new_s: str):
+                self._push_undo()
+                el["text"] = new_s
+                self._refresh_elements_tree(elem_idx)
+                self.refresh_preview()
+            TextVariableEditorDialog(self, str(el.get("text", "")), _apply)
+        elif el.get("type") == "table":
+            def _apply_cols(new_cols: list[dict]):
+                self._push_undo()
+                el["columns"] = new_cols
+                self._refresh_elements_tree(elem_idx)
+                self.refresh_preview()
+            TableColumnsDialog(self, el.get("source", "KON_FURN_INFILL"), el.get("columns") or [], _apply_cols)
 
     def load_form(self, form_def: dict[str, Any]):
         self.form = copy.deepcopy(form_def)
+        self._undo_stack.clear()
         self.lbl_editing.configure(text=f"Редактирование: {self.form.get('name', '')}")
 
         self.v_name.set(self.form.get("name", ""))
@@ -821,28 +1307,29 @@ class PrintFormEditorFrame(ttk.Frame):
         return int(sel[0]) if sel else None
 
     def _refresh_elements_tree(self, select_idx: Optional[int] = None):
-        self.tree_elems.delete(*self.tree_elems.get_children())
-        elems = self.form.get("elements") or []
-        indent = 0
-        for idx, el in enumerate(elems):
-            et = el.get("type", "")
-            if et in ("cycle_end", "block_end"):
-                indent = max(0, indent - 1)
-            elif et == "block_next":
-                indent = max(0, indent - 1)
-            prefix = "  " * indent
-            lbl = prefix + pfe.ELEMENT_TYPE_LABELS.get(et, et)
-            self.tree_elems.insert("", tk.END, iid=str(idx), values=(idx + 1, lbl, _summarize_element(el)))
-            if et in ("cycle_start", "block_start", "block_next"):
-                indent += 1
-        if select_idx is not None and 0 <= select_idx < len(elems):
-            self.tree_elems.selection_set(str(select_idx))
-            self.tree_elems.see(str(select_idx))
+        self._syncing_selection = True
+        try:
+            self.tree_elems.delete(*self.tree_elems.get_children())
+            elems = self.form.get("elements") or []
+            indent = 0
+            for idx, el in enumerate(elems):
+                et = el.get("type", "")
+                if et in ("cycle_end", "block_end", "block_next"):
+                    indent = max(0, indent - 1)
+                lbl = ("  " * indent) + pfe.ELEMENT_TYPE_LABELS.get(et, et)
+                self.tree_elems.insert("", tk.END, iid=str(idx), values=(idx + 1, lbl, _summarize_element(el)))
+                if et in ("cycle_start", "block_start", "block_next"):
+                    indent += 1
+            if select_idx is not None and 0 <= select_idx < len(elems):
+                self.tree_elems.selection_set(str(select_idx))
+                self.tree_elems.see(str(select_idx))
             self._render_inspector()
-        else:
-            self._render_inspector()
+        finally:
+            self._syncing_selection = False
+        self.preview_pane.set_selected_elem(select_idx, switch_page=False)
 
     def _add_element(self):
+        self._push_undo()
         lbl_sel = self.var_add_type.get()
         et = next((k for k, v in pfe.ELEMENT_TYPES if v == lbl_sel), "label")
         new_el = pfe.make_default_element(et)
@@ -850,7 +1337,6 @@ class PrintFormEditorFrame(ttk.Frame):
         idx = self._selected_elem_idx()
         ins_at = (idx + 1) if idx is not None else len(elems)
         elems.insert(ins_at, new_el)
-        # Если добавлен «Цикл (начало)» или «Блок (начало)» — удобно сразу добавить закрывающий парный элемент
         if et == "cycle_start":
             elems.insert(ins_at + 1, pfe.make_default_element("cycle_end"))
         elif et == "block_start":
@@ -868,6 +1354,7 @@ class PrintFormEditorFrame(ttk.Frame):
     def _paste_element(self):
         if not self._clipboard_elem:
             return
+        self._push_undo()
         elems = self.form.setdefault("elements", [])
         idx = self._selected_elem_idx()
         ins_at = (idx + 1) if idx is not None else len(elems)
@@ -882,6 +1369,7 @@ class PrintFormEditorFrame(ttk.Frame):
             return
         ni = idx + delta
         if 0 <= ni < len(elems):
+            self._push_undo()
             elems[idx], elems[ni] = elems[ni], elems[idx]
             self._refresh_elements_tree(ni)
             self.refresh_preview()
@@ -890,6 +1378,7 @@ class PrintFormEditorFrame(ttk.Frame):
         idx = self._selected_elem_idx()
         elems = self.form.get("elements") or []
         if idx is not None and 0 <= idx < len(elems):
+            self._push_undo()
             elems.pop(idx)
             self._refresh_elements_tree(min(idx, len(elems) - 1) if elems else None)
             self.refresh_preview()
@@ -902,7 +1391,7 @@ class PrintFormEditorFrame(ttk.Frame):
         idx = self._selected_elem_idx()
         elems = self.form.get("elements") or []
         if idx is None or not (0 <= idx < len(elems)):
-            ttk.Label(fr, text="Выберите элемент в списке выше.", foreground="#64748b").pack(anchor=tk.W, pady=6)
+            ttk.Label(fr, text="Выберите элемент в списке или кликните по нему на предпросмотре.", foreground="#64748b").pack(anchor=tk.W, pady=6)
             return
 
         el = elems[idx]
@@ -930,8 +1419,11 @@ class PrintFormEditorFrame(ttk.Frame):
             ent.grid(row=row_i[0], column=1, sticky=tk.EW, pady=2)
 
             def _save(_e=None):
-                el[key] = pfe._to_float(var.get(), 0.0) if is_num else var.get()
-                _commit_and_refresh()
+                new_v = pfe._to_float(var.get(), 0.0) if is_num else var.get()
+                if el.get(key) != new_v:
+                    self._push_undo()
+                    el[key] = new_v
+                    _commit_and_refresh()
 
             ent.bind("<FocusOut>", _save)
             ent.bind("<Return>", _save)
@@ -948,6 +1440,7 @@ class PrintFormEditorFrame(ttk.Frame):
             cmb.grid(row=row_i[0], column=1, sticky=tk.EW, pady=2)
 
             def _on_sel(_e=None):
+                self._push_undo()
                 el[key] = lbl_to_code.get(var.get(), var.get())
                 if et == "table" and key == "source":
                     el["columns"] = copy.deepcopy(pfe.DEFAULT_TABLE_COLUMNS.get(el[key], []))
@@ -960,6 +1453,7 @@ class PrintFormEditorFrame(ttk.Frame):
             var = tk.BooleanVar(value=bool(el.get(key, False)))
 
             def _on_chk():
+                self._push_undo()
                 el[key] = bool(var.get())
                 _commit_and_refresh()
 
@@ -999,7 +1493,7 @@ class PrintFormEditorFrame(ttk.Frame):
             ttk.Label(fr, text=f"Служебный элемент: {pfe.ELEMENT_TYPE_LABELS.get(et, et)}").grid(row=0, column=0, sticky=tk.W, pady=6)
 
         else:
-            _add_sec("Положение и размер")
+            _add_sec("Положение и размер (можно двигать мышью на листе)")
             _add_entry("x, мм:", "x", is_num=True, width=10)
             _add_entry("y, мм:", "y", is_num=True, width=10)
             if et in ("label", "line", "image", "drawable"):
@@ -1017,6 +1511,7 @@ class PrintFormEditorFrame(ttk.Frame):
 
                 def _open_txt_ed():
                     def _on_apply(new_s: str):
+                        self._push_undo()
                         el["text"] = new_s
                         v_txt.set(new_s)
                         _commit_and_refresh()
@@ -1046,6 +1541,7 @@ class PrintFormEditorFrame(ttk.Frame):
                 def _pick_img():
                     p = filedialog.askopenfilename(filetypes=[("Изображения", "*.png;*.jpg;*.jpeg;*.bmp")], parent=self)
                     if p:
+                        self._push_undo()
                         el["path"] = p
                         v_p.set(p)
                         _commit_and_refresh()
@@ -1054,7 +1550,7 @@ class PrintFormEditorFrame(ttk.Frame):
                 row_i[0] += 1
 
             elif et == "drawable":
-                _add_sec("Рисуемый объект")
+                _add_sec("Рисуемый объект (уменьшенный чертёж)")
                 _add_combo("Переменная:", "var_name", pfe.DRAWABLE_VARS)
                 _add_entry("Масштаб (0.3–1.0):", "scale", is_num=True, width=10)
                 _add_check("Показывать размерные линии", "show_dims")
@@ -1073,6 +1569,7 @@ class PrintFormEditorFrame(ttk.Frame):
 
                 def _edit_cols():
                     def _on_cols(new_cols: list[dict]):
+                        self._push_undo()
                         el["columns"] = new_cols
                         _commit_and_refresh()
                     TableColumnsDialog(self, el.get("source", "KON_FURN_INFILL"), el.get("columns") or [], _on_cols)
@@ -1084,10 +1581,15 @@ class PrintFormEditorFrame(ttk.Frame):
 
     def refresh_preview(self):
         self._collect_general_into_form()
+        ctx = self.context_provider()
+        if ctx.get("is_empty"):
+            self.preview_pane.show_empty(ctx.get("status_msg") or "Выберите заказ или заявку из LIST1 в верхней панели.")
+            return
         try:
-            ctx = self.context_provider()
-            pages = pfe.render_form_to_pdf(self.form, ctx, str(self._tmp_pdf))
-            self.preview_pane.load_pdf(str(self._tmp_pdf), pages)
+            boxes: list[dict[str, Any]] = []
+            pages = pfe.render_form_to_pdf(self.form, ctx, str(self._tmp_pdf), layout_boxes_out=boxes)
+            self.preview_pane.load_pdf(str(self._tmp_pdf), pages, layout_boxes=boxes)
+            self.preview_pane.set_selected_elem(self._selected_elem_idx(), switch_page=False)
         except Exception as e:
             messagebox.showerror("Ошибка формирования предпросмотра", str(e), parent=self)
 
@@ -1118,25 +1620,30 @@ class PrintFormEditorFrame(ttk.Frame):
 
 # ================== ГЛАВНЫЙ ЭКРАН ТЕСТИРОВАНИЯ РАЗДЕЛА «ПЕЧАТЬ» ==================
 class PrintSectionTestFrame(ttk.Frame):
-    """Прототип раздела «Печать» (переименованное «Задания в цех») с редактором форм."""
+    """Прототип раздела «Печать» (переименованное «Задания в цех») без демо-данных."""
 
     def __init__(self, parent: tk.Misc):
         super().__init__(parent)
         self.usernames = pfe.list_erp_usernames()
         self.forms_all = pfe.load_all_print_forms()
-        self.current_context = pfe.build_demo_context(current_user=self.usernames[0] if self.usernames else "Админ")
         self._tmp_print_pdf = Path(tempfile.gettempdir()) / f"erp_pf_print_{uuid.uuid4().hex[:8]}.pdf"
 
-        self._db_orders, self._db_raskrois = pfe.fetch_available_orders_and_raskrois(limit=80)
+        self._list1_orders: list[dict[str, Any]] = []
+        self._list1_zayavki: list[str] = []
+        self._db_raskrois: list[str] = []
+        self._selected_zaknums: list[str] = []
+        self._db_err: str = ""
+        self.current_context = pfe.make_empty_context(current_user=self.usernames[0] if self.usernames else "Админ")
+
         self._build_ui()
+        self._reload_list1_catalog(auto_load_first=True)
         self._refresh_forms_registry()
 
     def _build_ui(self):
-        # Верхняя панель (имитация меню «Печать» + переключение пользователя и источника данных)
         top = tk.Frame(self, bg="#0f172a", padx=10, pady=6)
         top.pack(side=tk.TOP, fill=tk.X)
 
-        tk.Label(top, text="🖨  ПЕЧАТЬ  (тестовый модуль конструктора форм)", font=("Segoe UI", 11, "bold"), fg="#ffffff", bg="#0f172a").pack(side=tk.LEFT, padx=(0, 16))
+        tk.Label(top, text="🖨  ПЕЧАТЬ  (тестовый модуль v2.3)", font=("Segoe UI", 11, "bold"), fg="#ffffff", bg="#0f172a").pack(side=tk.LEFT, padx=(0, 16))
 
         tk.Label(top, text="Пользователь:", font=("Segoe UI", 9, "bold"), fg="#cbd5e1", bg="#0f172a").pack(side=tk.LEFT)
         self.var_user = tk.StringVar(value=self.usernames[0] if self.usernames else "Админ")
@@ -1153,35 +1660,41 @@ class PrintSectionTestFrame(ttk.Frame):
 
         ttk.Button(top, text="👤 Матрица доступа", command=self._open_visibility_matrix).pack(side=tk.LEFT, padx=4)
 
-        # Вторая строка: источник данных (Демо / Заказ из БД / Заявка-Раскрой из БД)
+        # Панель выбора заказов из LIST1 / Заявки / Раскроя (без демо-данных!)
         src_bar = ttk.Frame(self, padding=(10, 5))
         src_bar.pack(side=tk.TOP, fill=tk.X)
 
-        self.var_src_mode = tk.StringVar(value="demo")
-        ttk.Radiobutton(src_bar, text="Демо-данные", variable=self.var_src_mode, value="demo", command=self._reload_data_context).pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Radiobutton(src_bar, text="Заказ из БД:", variable=self.var_src_mode, value="order", command=self._reload_data_context).pack(side=tk.LEFT)
+        self.var_src_mode = tk.StringVar(value="order")
 
-        self.var_zak = tk.StringVar(value=self._db_orders[0] if self._db_orders else "")
-        cmb_zak = ttk.Combobox(src_bar, textvariable=self.var_zak, values=self._db_orders, width=20)
-        cmb_zak.pack(side=tk.LEFT, padx=(4, 12))
-        cmb_zak.bind("<<ComboboxSelected>>", lambda _e: (self.var_src_mode.set("order"), self._reload_data_context()))
+        ttk.Radiobutton(src_bar, text="Заказ (LIST1):", variable=self.var_src_mode, value="order", command=self._reload_data_context).pack(side=tk.LEFT)
+        self.var_zak = tk.StringVar(value="")
+        self.cmb_zak = ttk.Combobox(src_bar, textvariable=self.var_zak, values=[], width=20)
+        self.cmb_zak.pack(side=tk.LEFT, padx=(4, 4))
+        self.cmb_zak.bind("<<ComboboxSelected>>", lambda _e: self._on_quick_zak_selected())
+        self.cmb_zak.bind("<Return>", lambda _e: self._on_quick_zak_selected())
 
-        ttk.Radiobutton(src_bar, text="Заявка / Раскрой №:", variable=self.var_src_mode, value="raskroi", command=self._reload_data_context).pack(side=tk.LEFT)
-        self.var_rask = tk.StringVar(value=self._db_raskrois[0] if self._db_raskrois else "")
-        cmb_rask = ttk.Combobox(src_bar, textvariable=self.var_rask, values=self._db_raskrois, width=14)
-        cmb_rask.pack(side=tk.LEFT, padx=(4, 8))
-        cmb_rask.bind("<<ComboboxSelected>>", lambda _e: (self.var_src_mode.set("raskroi"), self._reload_data_context()))
+        ttk.Button(src_bar, text="📋 Выбрать из LIST1…", command=self._open_list1_picker).pack(side=tk.LEFT, padx=(0, 12))
 
-        ttk.Button(src_bar, text="🔄 Загрузить данные", command=self._reload_data_context).pack(side=tk.LEFT, padx=4)
+        ttk.Radiobutton(src_bar, text="Заявка № (LIST1):", variable=self.var_src_mode, value="zayavka", command=self._reload_data_context).pack(side=tk.LEFT)
+        self.var_zay = tk.StringVar(value="")
+        self.cmb_zay = ttk.Combobox(src_bar, textvariable=self.var_zay, values=[], width=11)
+        self.cmb_zay.pack(side=tk.LEFT, padx=(4, 12))
+        self.cmb_zay.bind("<<ComboboxSelected>>", lambda _e: (self.var_src_mode.set("zayavka"), self._reload_data_context()))
 
-        self.lbl_data_status = ttk.Label(src_bar, text="Источник: Демо-заказ 6-ГВ-С1-21", foreground="#15803d", font=("Segoe UI", 9, "bold"))
+        ttk.Radiobutton(src_bar, text="Раскрой №:", variable=self.var_src_mode, value="raskroi", command=self._reload_data_context).pack(side=tk.LEFT)
+        self.var_rask = tk.StringVar(value="")
+        self.cmb_rask = ttk.Combobox(src_bar, textvariable=self.var_rask, values=[], width=11)
+        self.cmb_rask.pack(side=tk.LEFT, padx=(4, 8))
+        self.cmb_rask.bind("<<ComboboxSelected>>", lambda _e: (self.var_src_mode.set("raskroi"), self._reload_data_context()))
+
+        ttk.Button(src_bar, text="🔄 Обновить LIST1", command=lambda: self._reload_list1_catalog(auto_load_first=False)).pack(side=tk.LEFT, padx=2)
+
+        self.lbl_data_status = ttk.Label(src_bar, text="", foreground="#15803d", font=("Segoe UI", 9, "bold"))
         self.lbl_data_status.pack(side=tk.RIGHT)
 
-        # Основные 2 вкладки: Реестр печати и Редактор формы
         self.main_nb = ttk.Notebook(self)
         self.main_nb.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=6, pady=(2, 6))
 
-        # --- Вкладка 1: Печать (реестр форм + предпросмотр) ---
         tab_print = ttk.Frame(self.main_nb, padding=4)
         self.main_nb.add(tab_print, text="  🖨 Печать (формы пользователя)  ")
 
@@ -1220,10 +1733,9 @@ class PrintSectionTestFrame(ttk.Frame):
         self.lbl_form_desc = ttk.Label(left_reg, text="", wraplength=380, foreground="#475569", padding=(2, 6))
         self.lbl_form_desc.pack(side=tk.BOTTOM, fill=tk.X)
 
-        self.print_preview = PdfPreviewPane(pw)
+        self.print_preview = PdfPreviewPane(pw, interactive=False)
         pw.add(self.print_preview, weight=3)
 
-        # --- Вкладка 2: Редактор формы ---
         self.editor = PrintFormEditorFrame(
             self.main_nb,
             usernames=self.usernames,
@@ -1232,6 +1744,68 @@ class PrintSectionTestFrame(ttk.Frame):
         )
         self.main_nb.add(self.editor, text="  🛠 Редактор печатной формы  ")
 
+        # Горячая клавиша Ctrl+Z в редакторе
+        self.winfo_toplevel().bind("<Control-z>", lambda _e: self.editor.undo(), add="+")
+        self.winfo_toplevel().bind("<Control-Z>", lambda _e: self.editor.undo(), add="+")
+
+    def _reload_list1_catalog(self, auto_load_first: bool = False):
+        self._list1_orders, self._list1_zayavki, self._db_raskrois, self._db_err = pfe.fetch_list1_orders(limit=800)
+        zak_vals = [o["zaknum"] for o in self._list1_orders]
+        self.cmb_zak.configure(values=zak_vals)
+        self.cmb_zay.configure(values=self._list1_zayavki)
+        self.cmb_rask.configure(values=self._db_raskrois)
+
+        if self._db_err:
+            self.current_context = pfe.make_empty_context(current_user=self.var_user.get(), status_msg=self._db_err)
+            self.lbl_data_status.configure(text=f"⚠ {self._db_err}", foreground="#b91c1c")
+            self._render_selected_form_preview()
+            self.editor.refresh_preview()
+            return
+
+        if auto_load_first and zak_vals:
+            self._selected_zaknums = [zak_vals[0]]
+            self.var_zak.set(zak_vals[0])
+            if self._list1_zayavki:
+                self.var_zay.set(self._list1_zayavki[0])
+            if self._db_raskrois:
+                self.var_rask.set(self._db_raskrois[0])
+            self.var_src_mode.set("order")
+            self._reload_data_context()
+        elif not zak_vals:
+            self.current_context = pfe.make_empty_context(current_user=self.var_user.get(), status_msg="В CCALC.LIST1 нет заказов.")
+            self.lbl_data_status.configure(text="⚠ В LIST1 нет заказов", foreground="#b45309")
+            self._render_selected_form_preview()
+            self.editor.refresh_preview()
+        else:
+            self._reload_data_context()
+
+    def _on_quick_zak_selected(self):
+        zk = self.var_zak.get().strip()
+        if zk:
+            self._selected_zaknums = [z.strip() for z in zk.split(",") if z.strip()]
+            self.var_src_mode.set("order")
+            self._reload_data_context()
+
+    def _open_list1_picker(self):
+        if not self._list1_orders:
+            self._reload_list1_catalog(auto_load_first=False)
+        if not self._list1_orders:
+            messagebox.showwarning("LIST1", self._db_err or "Список заказов LIST1 пуст.", parent=self)
+            return
+
+        def _on_picked(zaks: list[str], zayavka: str):
+            if zayavka:
+                self.var_zay.set(zayavka)
+                self.var_src_mode.set("zayavka")
+                self._selected_zaknums = []
+            elif zaks:
+                self._selected_zaknums = list(zaks)
+                self.var_zak.set(zaks[0] if len(zaks) == 1 else f"{zaks[0]} (+{len(zaks) - 1})")
+                self.var_src_mode.set("order")
+            self._reload_data_context()
+
+        List1OrderPickerDialog(self, self._list1_orders, self._list1_zayavki, self._selected_zaknums, _on_picked)
+
     def _on_user_changed(self):
         self.current_context.setdefault("globals", {})["CurrentUser"] = self.var_user.get()
         self._refresh_forms_registry()
@@ -1239,23 +1813,41 @@ class PrintSectionTestFrame(ttk.Frame):
     def _reload_data_context(self):
         mode = self.var_src_mode.get()
         uname = self.var_user.get()
-        if mode == "order" and self.var_zak.get().strip():
-            self.current_context = pfe.load_print_context_from_db(zaknums=[self.var_zak.get().strip()], current_user=uname)
-        elif mode == "raskroi" and self.var_rask.get().strip():
-            self.current_context = pfe.load_print_context_from_db(raskroi_num=self.var_rask.get().strip(), current_user=uname)
+        if mode == "order":
+            zaks = self._selected_zaknums or ([self.var_zak.get().strip()] if self.var_zak.get().strip() else [])
+            if zaks:
+                self.current_context = pfe.load_print_context_from_db(zaknums=zaks, current_user=uname)
+            else:
+                self.current_context = pfe.make_empty_context(current_user=uname, status_msg="Выберите заказ из LIST1.")
+        elif mode == "zayavka":
+            zay = self.var_zay.get().strip()
+            if zay:
+                self.current_context = pfe.load_print_context_from_db(zayavka_num=zay, current_user=uname)
+            else:
+                self.current_context = pfe.make_empty_context(current_user=uname, status_msg="Выберите номер заявки из LIST1.")
+        elif mode == "raskroi":
+            rn = self.var_rask.get().strip()
+            if rn:
+                self.current_context = pfe.load_print_context_from_db(raskroi_num=rn, current_user=uname)
+            else:
+                self.current_context = pfe.make_empty_context(current_user=uname, status_msg="Выберите номер раскроя.")
         else:
-            self.current_context = pfe.build_demo_context(current_user=uname)
+            self.current_context = pfe.make_empty_context(current_user=uname)
 
-        cyc = self.current_context.get("cycles") or {}
-        tag = "ДЕМО" if self.current_context.get("is_demo") else "БД MySQL"
-        self.lbl_data_status.configure(
-            text=(
-                f"[{tag}] Заказ: {self.current_context['globals'].get('ZakazNum', '—')} | "
-                f"Констр.: {len(cyc.get('CONSTRUCTIONS', []))} | СП: {len(cyc.get('SP', []))} | "
-                f"М/С: {len(cyc.get('MOSKIT', []))} | Листов: {len(cyc.get('GLASS_SHEETS', []))} | "
-                f"Дет.: {len(cyc.get('PROFILE_PARTS', []))}"
+        if self.current_context.get("is_empty"):
+            self.lbl_data_status.configure(text=f"⚠ {self.current_context.get('status_msg', 'Нет данных')}", foreground="#b91c1c")
+        else:
+            cyc = self.current_context.get("cycles") or {}
+            n_z = len(self.current_context.get("zaknums") or [])
+            self.lbl_data_status.configure(
+                text=(
+                    f"Заказов: {n_z} ({self.current_context['globals'].get('ZakazNum', '—')}) | "
+                    f"Констр.: {len(cyc.get('CONSTRUCTIONS', []))} | СП: {len(cyc.get('SP', []))} | "
+                    f"М/С: {len(cyc.get('MOSKIT', []))} | Листов: {len(cyc.get('GLASS_SHEETS', []))} | "
+                    f"Дет.: {len(cyc.get('PROFILE_PARTS', []))}"
+                ),
+                foreground="#15803d",
             )
-        )
         self._render_selected_form_preview()
         self.editor.refresh_preview()
 
@@ -1282,6 +1874,7 @@ class PrintSectionTestFrame(ttk.Frame):
             self._render_selected_form_preview()
         else:
             self.lbl_form_desc.configure(text=f"Для пользователя «{uname}» нет доступных печатных форм.")
+            self.print_preview.show_empty(f"Для пользователя «{uname}» нет доступных печатных форм.")
 
     def _get_selected_form(self) -> Optional[dict[str, Any]]:
         sel = self.tree_forms.selection()
@@ -1295,6 +1888,9 @@ class PrintSectionTestFrame(ttk.Frame):
         if not f:
             return
         self.lbl_form_desc.configure(text=f.get("description") or f"Код: {f.get('code', '')}")
+        if self.current_context.get("is_empty"):
+            self.print_preview.show_empty(self.current_context.get("status_msg") or "Выберите заказ из LIST1.")
+            return
         try:
             pages = pfe.render_form_to_pdf(f, self.current_context, str(self._tmp_print_pdf))
             self.print_preview.load_pdf(str(self._tmp_print_pdf), pages)
@@ -1376,7 +1972,7 @@ class PrintSectionTestFrame(ttk.Frame):
 
 def main():
     root = tk.Tk()
-    root.title("ERP — Тестовый модуль «Печать» и Редактор печатных форм (v1.0)")
+    root.title("ERP — Тестовый модуль «Печать» и Редактор печатных форм (v2.3)")
     root.geometry("1480x880")
     root.minsize(1100, 680)
     app = PrintSectionTestFrame(root)

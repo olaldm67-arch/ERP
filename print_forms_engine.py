@@ -1,21 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-Временный модуль тестирования (Ядро): print_forms_engine.py (v1.0)
+Временный модуль тестирования (Ядро): print_forms_engine.py (v2.3 — без затирания штапиков надписью СП, без голубой заливки СП, все размеры снаружи слева/справа/снизу/сверху)
 Движок конструктора печатных форм для раздела «Печать» (бывш. «Задания в цех»):
-  - Каталог переменных из BASE1, BASE3, BASE4, BASE6, BASE7, BASE8, BASE10, BASE14,
-    LIST1, LIST11, RASKROI и GLASS_RASKROI + системные счётчики;
-  - 5 циклов:
-      1) CONSTRUCTIONS  — По конструкциям (BASE4 / BASE7 / BASE8 / BASE6 / BASE3)
-      2) SP             — По стеклопакетам (BASE6 + арфа GLASS_RASKROI)
-      3) MOSKIT         — По москитным сеткам (BASE10)
-      4) GLASS_SHEETS   — По листам раскроя стекла (GLASS_RASKROI)
-      5) PROFILE_PARTS  — По деталям раскроя профиля (RASKROI / BASE7)
-  - 13 типов элементов (Надпись, Отступ, Подчеркивание, Установить шрифт, Рисунок,
-    Рисуемый объект, Таблица, Блок начало/следующий/конец, Цикл начало/конец, Следующая страница);
-  - Хранение форм и прав видимости по пользователям в MySQL (CCALC.PRINT_FORMS)
-    с автоматическим локальным JSON-резервом (print_forms_store.json);
-  - Векторный PDF-рендерер на ReportLab (текст, таблицы, многоколоночные блоки,
-    векторные чертежи конструкций, карты раскроя стекла, штрих-коды, нумерация страниц).
+  - Работа строго по реальным данным БД MySQL (без демо-данных):
+      * расширенный выбор заказов и заявок из LIST1 (+ LIST11 / BASE1 / RASKROI);
+      * переменные из BASE1, BASE3, BASE4, BASE6, BASE7, BASE8, BASE10, BASE14, LIST1, LIST11;
+      * 5 циклов: По конструкциям, По СП, По москитам, По листам раскроя стекла, По деталям раскроя профиля;
+  - Векторные эскизы конструкций (IZDCUR) в PDF строятся как точные уменьшенные копии
+    чертежей из construction_preview.py (заливка стекла и цветного профиля, штапики, сэндвич со штриховкой,
+    линии открывания из BASE8, ручки/замки, оконные и дверные петли, подписи СП в ячейках,
+    многоуровневые размерные линии без шпросов);
+  - Возврат карты координат элементов (layout_boxes) для визуального выделения,
+    перетаскивания и изменения размеров элементов мышью на предпросмотре PDF.
 """
 
 import copy
@@ -28,7 +24,6 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Optional
 
-# Опциональные импорты из ERP (модуль работает и внутри папки ERP, и полностью автономно)
 try:
     from config_db import SRC_DB, connect_db, clean_str, parse_db_date, format_date_obj
 except Exception:
@@ -83,7 +78,6 @@ try:
 except Exception:
     _gpf_mod = None
 
-# ReportLab PDF engine
 try:
     from reportlab.lib.units import mm as RL_MM
     from reportlab.lib import colors as rl_colors
@@ -128,7 +122,7 @@ CYCLE_TYPES = [
 CYCLE_TYPE_LABELS = dict(CYCLE_TYPES)
 
 DRAWABLE_VARS = [
-    ("IZDCUR",      "Чертёж текущей конструкции (BASE7/8/6)"),
+    ("IZDCUR",      "Чертёж текущей конструкции (уменьшенный чертёж ERP)"),
     ("GLASS_SHEET", "Карта раскроя текущего листа стекла"),
     ("BARCODE",     "Штрих-код детали / заказа"),
 ]
@@ -145,7 +139,6 @@ TABLE_SOURCES = [
 ]
 TABLE_SOURCE_LABELS = dict(TABLE_SOURCES)
 
-# (num, var_name, group, description)
 VARIABLE_CATALOG = [
     # --- Системные ---
     (1,  "PrintDate",          "Системные", "Текущая дата печати (дд.мм.гггг)"),
@@ -338,7 +331,6 @@ DEFAULT_TABLE_COLUMNS = {
 
 
 def make_default_element(elem_type: str) -> dict[str, Any]:
-    """Создаёт словарь нового элемента с параметрами по умолчанию (как в RasKon form2..form6)."""
     base: dict[str, Any] = {
         "type": elem_type,
         "x": 0.0,
@@ -381,16 +373,16 @@ def make_default_element(elem_type: str) -> dict[str, Any]:
     elif elem_type == "drawable":
         base.update({
             "var_name": "IZDCUR",
-            "x": 5.0,
+            "x": 2.0,
             "y": 0.0,
-            "width": 75.0,
-            "height": 58.0,
+            "width": 84.0,
+            "height": 68.0,
             "show_part_codes": False,
             "show_dims": True,
             "show_impost_dims": True,
             "show_names": True,
-            "show_sp_dims": True,
-            "scale": 0.90,
+            "show_sp_dims": False,
+            "scale": 0.96,
             "barcode_template": "$PartBarcode",
         })
     elif elem_type == "table":
@@ -431,7 +423,6 @@ def make_default_element(elem_type: str) -> dict[str, Any]:
 
 
 def make_blank_form(name: str = "Новая печатная форма", category: str = "Пользовательские") -> dict[str, Any]:
-    """Создаёт пустую форму с нуля (параметры страницы по умолчанию как на form1.JPG)."""
     return {
         "id": f"custom_{uuid.uuid4().hex[:10]}",
         "name": name,
@@ -471,12 +462,11 @@ def make_blank_form(name: str = "Новая печатная форма", catego
 
 
 def _build_default_sample_forms() -> list[dict[str, Any]]:
-    """5 готовых образцов форм, покрывающих все 5 циклов и существующие печатные задачи."""
     kp = make_blank_form("Коммерческое предложение (компактное)", category="Заказы и КП")
     kp["id"] = "tpl_kp_compact"
     kp["code"] = "00000001"
     kp["is_builtin"] = True
-    kp["description"] = "Образец по мотивам RasKon: шапка заказа из BASE1/LIST11 и цикл по конструкциям с векторным чертежом слева и таблицами справа."
+    kp["description"] = "Шапка заказа (BASE1 / LIST1 / LIST11) и цикл по конструкциям с уменьшенным чертежом слева и таблицами справа."
     kp["allowed_users"] = ["Админ", "Руководство", "Начальник Производства", "Подготовка производства"]
     kp["elements"] = [
         {**make_default_element("set_font"), "font_size": 14.0, "bold": True},
@@ -504,7 +494,7 @@ def _build_default_sample_forms() -> list[dict[str, Any]]:
         {**make_default_element("line"), "width": 196.0, "line_width": 0.5, "color": "#64748b"},
         {**make_default_element("spacer"), "height": 2.0},
         make_default_element("block_start"),
-        {**make_default_element("drawable"), "var_name": "IZDCUR", "x": 2.0, "width": 84.0, "height": 62.0, "show_dims": True, "show_impost_dims": True, "show_sp_dims": True, "show_names": True},
+        {**make_default_element("drawable"), "var_name": "IZDCUR", "x": 1.0, "width": 86.0, "height": 68.0, "show_dims": True, "show_impost_dims": True, "show_sp_dims": False, "show_names": True},
         make_default_element("block_next"),
         {**make_default_element("label"), "text": "Наименование: $KonName   $KonWidth × $KonHeight мм — $KonKolvo шт.", "x": 90.0, "width": 106.0, "height": 5.0, "use_current_font": False, "font_size": 9.5, "bold": True},
         {**make_default_element("label"), "text": "Серия: $KonProizvod $KonSeries   |   Цвет: $KonColor", "x": 90.0, "width": 106.0, "height": 4.4},
@@ -536,7 +526,7 @@ def _build_default_sample_forms() -> list[dict[str, Any]]:
         {**make_default_element("table"), "source": "ALL_SP", "x": 0.0, "row_height": 5.0, "font_size": 8.0, "columns": copy.deepcopy(DEFAULT_TABLE_COLUMNS["ALL_SP"])},
         {**make_default_element("spacer"), "height": 4.0},
         {**make_default_element("set_font"), "font_size": 9.0, "bold": True},
-        {**make_default_element("label"), "text": "Построчный вывод в цикле «По СП» (пример сетки 2 столбца):", "width": 196.0, "height": 5.0},
+        {**make_default_element("label"), "text": "Построчный вывод в цикле «По СП» (сетка 2 столбца):", "width": 196.0, "height": 5.0},
         {**make_default_element("set_font"), "font_size": 8.0, "bold": False},
         {**make_default_element("cycle_start"), "cycle": "SP", "grid_h": True, "grid_h_count": 2, "grid_h_width": 96.0},
         {**make_default_element("label"), "text": "#$CycleCounter  $SpZakNum ($SpKonNum) — $SpFormula", "x": 0.0, "x_mode": "cur", "width": 94.0, "height": 4.2, "use_current_font": False, "font_size": 8.0, "bold": True},
@@ -622,7 +612,6 @@ DEFAULT_SAMPLE_FORMS = _build_default_sample_forms()
 # ================== ХРАНИЛИЩЕ ФОРМ И ПРАВА ДОСТУПА ПО ПОЛЬЗОВАТЕЛЮ ==================
 
 def list_erp_usernames() -> list[str]:
-    """Возвращает список имён пользователей из CCALC.ERP_USERS (или 7 базовых ролей)."""
     if _erp_load_users is not None:
         try:
             users = _erp_load_users(only_active=True)
@@ -635,7 +624,6 @@ def list_erp_usernames() -> list[str]:
 
 
 def is_form_visible_for_user(form_def: dict[str, Any], username: str, is_admin: bool = False) -> bool:
-    """Проверяет доступность (видимость) печатной формы для указанного пользователя."""
     if is_admin:
         return True
     allowed = form_def.get("allowed_users")
@@ -648,7 +636,6 @@ def is_form_visible_for_user(form_def: dict[str, Any], username: str, is_admin: 
 
 
 def ensure_print_forms_table(conn=None) -> bool:
-    """Создаёт таблицу CCALC.PRINT_FORMS для хранения пользовательских печатных форм и прав."""
     if connect_db is None:
         return False
     own = conn is None
@@ -702,10 +689,6 @@ def _save_local_store(forms: list[dict[str, Any]], path: Path = LOCAL_STORE_PATH
 
 
 def load_all_print_forms(local_path: Path = LOCAL_STORE_PATH, use_db: bool = True) -> list[dict[str, Any]]:
-    """
-    Загружает список печатных форм из CCALC.PRINT_FORMS (при наличии связи)
-    или из локального JSON-хранилища; при первом запуске наполняет 5 образцами.
-    """
     forms_by_id: dict[str, dict[str, Any]] = {}
     loaded_from_db = False
 
@@ -765,7 +748,6 @@ def load_all_print_forms(local_path: Path = LOCAL_STORE_PATH, use_db: bool = Tru
 
 
 def save_print_form(form_def: dict[str, Any], local_path: Path = LOCAL_STORE_PATH, use_db: bool = True) -> dict[str, Any]:
-    """Сохраняет печатную форму и её права видимости в MySQL и в локальный JSON."""
     f = copy.deepcopy(form_def)
     if not clean_str(f.get("id")):
         f["id"] = f"custom_{uuid.uuid4().hex[:10]}"
@@ -824,7 +806,6 @@ def save_print_form(form_def: dict[str, Any], local_path: Path = LOCAL_STORE_PAT
 
 
 def delete_print_form(form_id: str, local_path: Path = LOCAL_STORE_PATH, use_db: bool = True) -> None:
-    """Удаляет печатную форму из MySQL и локального JSON."""
     cur_local = [x for x in _load_local_store(local_path) if x.get("id") != form_id]
     _save_local_store(cur_local, local_path)
 
@@ -847,7 +828,6 @@ def delete_print_form(form_id: str, local_path: Path = LOCAL_STORE_PATH, use_db:
 
 
 def clone_form_as_new(src_form: dict[str, Any], new_name: Optional[str] = None) -> dict[str, Any]:
-    """Создаёт новую редактируемую форму по образцу существующей."""
     f = copy.deepcopy(src_form)
     f["id"] = f"custom_{uuid.uuid4().hex[:10]}"
     f["is_builtin"] = False
@@ -856,7 +836,7 @@ def clone_form_as_new(src_form: dict[str, Any], new_name: Optional[str] = None) 
     return f
 
 
-# ================== ЗАГРУЗКА ДАННЫХ (MYSQL + ДЕМО-РЕЖИМ) ==================
+# ================== ЗАГРУЗКА ЗАКАЗОВ ИЗ LIST1 И КОНТЕКСТА ИЗ MYSQL (БЕЗ ДЕМО-ДАННЫХ) ==================
 
 def _to_float(val, default=0.0) -> float:
     if val is None:
@@ -893,240 +873,214 @@ def _find_col(cols: list[str], exact: list[str], substr: list[str] = ()) -> Opti
     return None
 
 
-def build_demo_context(current_user: str = "Админ") -> dict[str, Any]:
-    """Генерирует полный демонстрационный набор данных для тестирования всех 5 циклов и графики без БД."""
-    def _rect(x0, y0, x1, y1):
-        return f"{x0};{y0}|{x1};{y0}|{x1};{y1}|{x0};{y1}|"
-
-    geom_k1 = {
-        "konnum": 1, "konid": 1, "kolvo": 1, "color": "Антрац-сер.нар; # белый",
-        "width_mm": 960, "height_mm": 1520,
-        "parts": [
-            {"RAMAID": 1, "OBJID": 1, "PROFILTYPE": 1, "MATNAME": "* Рама 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K1.1 Н", "ORIENT": "Н", "GEOMETRY": _rect(0, 0, 960, 60), "GEOMETRYB": "0;0|960;0|"},
-            {"RAMAID": 1, "OBJID": 1, "PROFILTYPE": 1, "MATNAME": "* Рама 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K1.2 Л", "ORIENT": "Л", "GEOMETRY": _rect(0, 0, 60, 1520), "GEOMETRYB": "0;0|0;1520|"},
-            {"RAMAID": 1, "OBJID": 1, "PROFILTYPE": 1, "MATNAME": "* Рама 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K1.3 В", "ORIENT": "В", "GEOMETRY": _rect(0, 1460, 960, 1520), "GEOMETRYB": "0;1520|960;1520|"},
-            {"RAMAID": 1, "OBJID": 1, "PROFILTYPE": 1, "MATNAME": "* Рама 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K1.4 П", "ORIENT": "П", "GEOMETRY": _rect(900, 0, 960, 1520), "GEOMETRYB": "960;0|960;1520|"},
-            {"RAMAID": 1, "OBJID": 2, "PROFILTYPE": 2, "MATNAME": "* Створка Z 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K1.5 Н", "ORIENT": "Н", "RUCHKA": 0, "GEOMETRY": _rect(52, 52, 908, 128), "GEOMETRYB": "52;52|908;52|"},
-            {"RAMAID": 1, "OBJID": 2, "PROFILTYPE": 2, "MATNAME": "* Створка Z 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K1.6 Л", "ORIENT": "Л", "RUCHKA": 1, "GEOMETRY": _rect(52, 52, 128, 1468), "GEOMETRYB": "52;52|52;1468|"},
-            {"RAMAID": 1, "OBJID": 2, "PROFILTYPE": 2, "MATNAME": "* Створка Z 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K1.7 В", "ORIENT": "В", "RUCHKA": 0, "GEOMETRY": _rect(52, 1392, 908, 1468), "GEOMETRYB": "52;1468|908;1468|"},
-            {"RAMAID": 1, "OBJID": 2, "PROFILTYPE": 2, "MATNAME": "* Створка Z 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K1.8 П", "ORIENT": "П", "RUCHKA": 0, "GEOMETRY": _rect(832, 52, 908, 1468), "GEOMETRYB": "908;52|908;1468|"},
-        ],
-        "openings": [{"NAME": "VORNE", "TYPENAME": "П/О", "NAPRNAME": "Пр", "L": 848, "H": 1408, "CODE_DETAL": "K1.6"}],
-        "infills": [{"RAMAID": 1, "SPNAME": "24 (4M1-16-4i)", "COLORNAME": "", "L": 758, "H": 1318, "KOLVO": 1}],
-    }
-    geom_k2 = {
-        "konnum": 2, "konid": 2, "kolvo": 2, "color": "Антрац-сер.нар; # белый",
-        "width_mm": 1560, "height_mm": 1520,
-        "parts": [
-            {"RAMAID": 1, "OBJID": 1, "PROFILTYPE": 1, "MATNAME": "* Рама 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K2.1 Н", "ORIENT": "Н", "GEOMETRY": _rect(0, 0, 1560, 60), "GEOMETRYB": "0;0|1560;0|"},
-            {"RAMAID": 1, "OBJID": 1, "PROFILTYPE": 1, "MATNAME": "* Рама 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K2.2 Л", "ORIENT": "Л", "GEOMETRY": _rect(0, 0, 60, 1520), "GEOMETRYB": "0;0|0;1520|"},
-            {"RAMAID": 1, "OBJID": 1, "PROFILTYPE": 1, "MATNAME": "* Рама 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K2.3 В", "ORIENT": "В", "GEOMETRY": _rect(0, 1460, 1560, 1520), "GEOMETRYB": "0;1520|1560;1520|"},
-            {"RAMAID": 1, "OBJID": 1, "PROFILTYPE": 1, "MATNAME": "* Рама 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K2.4 П", "ORIENT": "П", "GEOMETRY": _rect(1500, 0, 1560, 1520), "GEOMETRYB": "1560;0|1560;1520|"},
-            {"RAMAID": 1, "OBJID": 2, "PROFILTYPE": 3, "MATNAME": "* Импост 78", "MATCOLOR": "Антрацит", "CODE_DETAL": "K2.5", "ORIENT": "", "GEOMETRY": _rect(750, 60, 810, 1460), "GEOMETRYB": "780;60|780;1460|"},
-            {"RAMAID": 1, "OBJID": 3, "PROFILTYPE": 2, "MATNAME": "* Створка Z 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K2.6 Н", "ORIENT": "Н", "RUCHKA": 0, "GEOMETRY": _rect(802, 52, 1508, 128), "GEOMETRYB": "802;52|1508;52|"},
-            {"RAMAID": 1, "OBJID": 3, "PROFILTYPE": 2, "MATNAME": "* Створка Z 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K2.7 Л", "ORIENT": "Л", "RUCHKA": 1, "GEOMETRY": _rect(802, 52, 878, 1468), "GEOMETRYB": "802;52|802;1468|"},
-            {"RAMAID": 1, "OBJID": 3, "PROFILTYPE": 2, "MATNAME": "* Створка Z 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K2.8 В", "ORIENT": "В", "RUCHKA": 0, "GEOMETRY": _rect(802, 1392, 1508, 1468), "GEOMETRYB": "802;1468|1508;1468|"},
-            {"RAMAID": 1, "OBJID": 3, "PROFILTYPE": 2, "MATNAME": "* Створка Z 60", "MATCOLOR": "Антрацит", "CODE_DETAL": "K2.9 П", "ORIENT": "П", "RUCHKA": 0, "GEOMETRY": _rect(1432, 52, 1508, 1468), "GEOMETRYB": "1508;52|1508;1468|"},
-        ],
-        "openings": [{"NAME": "VORNE", "TYPENAME": "П/О", "NAPRNAME": "Пр", "L": 693, "H": 1408, "CODE_DETAL": "K2.7"}],
-        "infills": [
-            {"RAMAID": 1, "SPNAME": "24 (4M1-16-4i)", "COLORNAME": "", "L": 707, "H": 1422, "KOLVO": 1},
-            {"RAMAID": 1, "SPNAME": "24 (4M1-16-4i)", "COLORNAME": "", "L": 603, "H": 1318, "KOLVO": 1},
-        ],
-    }
-
-    constructions = [
-        {
-            "KonZakNum": "6-ГВ-С1-21", "KonNum": "1", "KonId": "1", "KonName": "Конструкция 1",
-            "KonKolvo": "1", "KonWidth": "960", "KonHeight": "1520",
-            "KonArea": "1,459", "KonAreaTotal": "1,459", "KonWeight": "42,5",
-            "KonColor": "Антрац-сер.нар; # белый", "KonSeries": "ROSHAN 60", "KonProizvod": "ROSHAN",
-            "KonPrim": "С-1, О-1 ГОСТ 30674-2023", "KonFurName": "VORNE Поворотно-откидная",
-            "KonSealColor": "черный", "KonStapName": "Штапик 14,5 мм",
-            "KonLockInfo": "", "KonHingeInfo": "",
-            "_geom": geom_k1,
-            "_furn_infill_rows": [
-                {"ColName": "VORNE Поворотно-откидная (Пр)", "ColWidth": "848", "ColHeight": "1408", "ColQty": "1"},
-                {"ColName": "24 (4M1-16-4i)", "ColWidth": "758", "ColHeight": "1318", "ColQty": "1"},
-            ],
-            "_dop_base3_rows": [
-                {"ColName": "Подоконник 250 мм, # белый", "ColQty": "1,06", "ColUnit": "м/п."},
-                {"ColName": "Профиль подставочный 30 мм", "ColQty": "0,96", "ColUnit": "м/п."},
-            ],
-        },
-        {
-            "KonZakNum": "6-ГВ-С1-21", "KonNum": "2", "KonId": "2", "KonName": "Конструкция 2",
-            "KonKolvo": "2", "KonWidth": "1560", "KonHeight": "1520",
-            "KonArea": "2,371", "KonAreaTotal": "4,742", "KonWeight": "68,4",
-            "KonColor": "Антрац-сер.нар; # белый", "KonSeries": "ROSHAN 60", "KonProizvod": "ROSHAN",
-            "KonPrim": "С-1, О-3 ГОСТ 30674-2023", "KonFurName": "VORNE Поворотно-откидная",
-            "KonSealColor": "черный", "KonStapName": "Штапик 14,5 мм",
-            "KonLockInfo": "", "KonHingeInfo": "",
-            "_geom": geom_k2,
-            "_furn_infill_rows": [
-                {"ColName": "VORNE Поворотно-откидная (Пр)", "ColWidth": "693", "ColHeight": "1408", "ColQty": "2"},
-                {"ColName": "24 (4M1-16-4i)", "ColWidth": "707", "ColHeight": "1422", "ColQty": "2"},
-                {"ColName": "24 (4M1-16-4i)", "ColWidth": "603", "ColHeight": "1318", "ColQty": "2"},
-            ],
-            "_dop_base3_rows": [
-                {"ColName": "Подоконник 250 мм, # белый", "ColQty": "3,32", "ColUnit": "м/п."},
-                {"ColName": "Профиль подставочный 30 мм", "ColQty": "3,12", "ColUnit": "м/п."},
-            ],
-        },
-    ]
-
-    sp_list = [
-        {"SpZakNum": "6-ГВ-С1-21", "SpKonNum": "К1", "SpFormula": "24 (4M1-16-4i)", "SpFormulaShort": "24-1К-i", "SpColor": "", "SpWidth": "758", "SpHeight": "1318", "SpArea": "1,00", "SpWeight": "20,0", "SpKolvo": "1", "SpShpros": "", "SpHarp": "1-01", "SpShipDate": "30.12", "SpCarNum": "3"},
-        {"SpZakNum": "6-ГВ-С1-21", "SpKonNum": "К2", "SpFormula": "24 (4M1-16-4i)", "SpFormulaShort": "24-1К-i", "SpColor": "", "SpWidth": "707", "SpHeight": "1422", "SpArea": "2,01", "SpWeight": "40,2", "SpKolvo": "2", "SpShpros": "Ш", "SpHarp": "1-02..03", "SpShipDate": "30.12", "SpCarNum": "3"},
-        {"SpZakNum": "6-ГВ-С1-21", "SpKonNum": "К2", "SpFormula": "24 (4M1-16-4i)", "SpFormulaShort": "24-1К-i", "SpColor": "", "SpWidth": "603", "SpHeight": "1318", "SpArea": "1,59", "SpWeight": "31,8", "SpKolvo": "2", "SpShpros": "", "SpHarp": "1-04..05", "SpShipDate": "30.12", "SpCarNum": "3"},
-    ]
-
-    moskit_list = [
-        {"MsZakNum": "6-ГВ-С1-21", "MsKonNum": "1", "MsName": "Москитная сетка оконная (внутр.)", "MsColor": "Антрацит", "MsWidth": "820", "MsHeight": "1380", "MsCutWidth": "756", "MsCutHeight": "1316", "MsKolvo": "1", "MsType": "Оконная", "MsAdress": "пгт. Гвардейское, С-1", "MsShipDate": "30.12.2026"},
-        {"MsZakNum": "6-ГВ-С1-21", "MsKonNum": "2", "MsName": "Москитная сетка оконная (внутр.)", "MsColor": "Антрацит", "MsWidth": "665", "MsHeight": "1380", "MsCutWidth": "601", "MsCutHeight": "1316", "MsKolvo": "2", "MsType": "Оконная", "MsAdress": "пгт. Гвардейское, С-1", "MsShipDate": "30.12.2026"},
-    ]
-
-    glass_sheets = [
-        {
-            "SheetNum": "1", "SheetTotal": "2", "SheetMaterial": "4M1 (прозрачное)",
-            "SheetWidth": "3210", "SheetHeight": "2250", "SheetPiecesCount": "5",
-            "SheetUsedArea": "4,60", "SheetWastePct": "36,3", "SheetRaskroiNum": "DEMO-1",
-            "_sheet_w": 3210.0, "_sheet_h": 2250.0,
-            "_pieces": [
-                {"x": 20,   "y": 20,   "w": 758, "h": 1318, "label": "6-ГВ-С1-21 К1", "harp": "1-01", "zak": "6-ГВ-С1-21", "kon": "К1", "formula": "24 (4M1-16-4i)"},
-                {"x": 784,  "y": 20,   "w": 707, "h": 1422, "label": "6-ГВ-С1-21 К2", "harp": "1-02", "zak": "6-ГВ-С1-21", "kon": "К2", "formula": "24 (4M1-16-4i)"},
-                {"x": 1497, "y": 20,   "w": 707, "h": 1422, "label": "6-ГВ-С1-21 К2", "harp": "1-03", "zak": "6-ГВ-С1-21", "kon": "К2", "formula": "24 (4M1-16-4i)"},
-                {"x": 2210, "y": 20,   "w": 603, "h": 1318, "label": "6-ГВ-С1-21 К2", "harp": "1-04", "zak": "6-ГВ-С1-21", "kon": "К2", "formula": "24 (4M1-16-4i)"},
-                {"x": 20,   "y": 1450, "w": 1318,"h": 603,  "label": "6-ГВ-С1-21 К2", "harp": "1-05", "zak": "6-ГВ-С1-21", "kon": "К2", "formula": "24 (4M1-16-4i)"},
-            ],
-        },
-        {
-            "SheetNum": "2", "SheetTotal": "2", "SheetMaterial": "4i (энергосберегающее)",
-            "SheetWidth": "3210", "SheetHeight": "2250", "SheetPiecesCount": "3",
-            "SheetUsedArea": "2,76", "SheetWastePct": "61,8", "SheetRaskroiNum": "DEMO-1",
-            "_sheet_w": 3210.0, "_sheet_h": 2250.0,
-            "_pieces": [
-                {"x": 20,   "y": 20, "w": 758, "h": 1318, "label": "6-ГВ-С1-21 К1", "harp": "1-01", "zak": "6-ГВ-С1-21", "kon": "К1", "formula": "24 (4M1-16-4i)"},
-                {"x": 784,  "y": 20, "w": 707, "h": 1422, "label": "6-ГВ-С1-21 К2", "harp": "1-02", "zak": "6-ГВ-С1-21", "kon": "К2", "formula": "24 (4M1-16-4i)"},
-                {"x": 1497, "y": 20, "w": 603, "h": 1318, "label": "6-ГВ-С1-21 К2", "harp": "1-04", "zak": "6-ГВ-С1-21", "kon": "К2", "formula": "24 (4M1-16-4i)"},
-            ],
-        },
-    ]
-
-    profile_parts = [
-        {"PartZakNum": "6-ГВ-С1-21", "PartKonNum": "1", "PartBarIdx": "1", "PartBarLen": "6000", "PartRemMm": "1020", "PartMatArt": "554049/801", "PartMatName": "Рама 60 ROSHAN", "PartColor": "Антрацит", "PartType": "Рама", "PartCode": "K1.1 Н", "PartLength": "966", "PartAngleL": "45", "PartAngleR": "45", "PartBarcode": "162054981111110", "PartOrient": "Н", "PartWorks": ""},
-        {"PartZakNum": "6-ГВ-С1-21", "PartKonNum": "1", "PartBarIdx": "1", "PartBarLen": "6000", "PartRemMm": "1020", "PartMatArt": "554049/801", "PartMatName": "Рама 60 ROSHAN", "PartColor": "Антрацит", "PartType": "Рама", "PartCode": "K1.2 Л", "PartLength": "1526", "PartAngleL": "45", "PartAngleR": "45", "PartBarcode": "162054981112110", "PartOrient": "Л", "PartWorks": ""},
-        {"PartZakNum": "6-ГВ-С1-21", "PartKonNum": "2", "PartBarIdx": "1", "PartBarLen": "6000", "PartRemMm": "1020", "PartMatArt": "554049/801", "PartMatName": "Рама 60 ROSHAN", "PartColor": "Антрацит", "PartType": "Рама", "PartCode": "K2.1 Н", "PartLength": "1566", "PartAngleL": "45", "PartAngleR": "45", "PartBarcode": "162054981211110", "PartOrient": "Н", "PartWorks": "W0301:783"},
-        {"PartZakNum": "6-ГВ-С1-21", "PartKonNum": "2", "PartBarIdx": "2", "PartBarLen": "6000", "PartRemMm": "1480", "PartMatArt": "554022/801", "PartMatName": "Импост 78 ROSHAN", "PartColor": "Антрацит", "PartType": "Импост", "PartCode": "K2.5", "PartLength": "1400", "PartAngleL": "90", "PartAngleR": "90", "PartBarcode": "162054981215110", "PartOrient": "V", "PartWorks": ""},
-    ]
-
+def make_empty_context(current_user: str = "", status_msg: str = "Заказ не выбран") -> dict[str, Any]:
+    """Пустой контекст (без демо-данных), когда заказ ещё не выбран или БД недоступна."""
     now = datetime.now()
-    globals_vars = {
-        "PrintDate": now.strftime("%d.%m.%Y"),
-        "PrintDateTime": now.strftime("%d.%m.%Y %H:%M"),
-        "CurrentUser": current_user,
-        "RaskroiNum": "DEMO-1",
-        "ZakazNum": "6-ГВ-С1-21",
-        "ZakazId": "205498",
-        "ZakazAdress": "ООО «Норд-Сервис-Шипинг», пгт. Гвардейское 2 очередь, С-1, 2 этаж",
-        "ZakazProizvod": "ROSHAN",
-        "ZakazSeries": "ROSHAN 60",
-        "ZakazColor": "Антрац-сер.нар(цв.ADO ST508); # белый",
-        "ZakazIsArka": "Нет",
-        "ZakazIsDoor": "Нет",
-        "ZakazHasStulp": "Нет",
-        "ZakazSealColor": "черный",
-        "ZakazFurName": "VORNE",
-        "ZakazKonCount": "3",
-        "ZakazTotalArea": "6,201",
-        "ZakazTotalGlassArea": "4,600",
-        "ZakazTotalWeight": "179,3",
-        "ZakazPrimAll": "С-1, О-1, О-3 ГОСТ 30674-2023",
-        "List1Zayavka": "142",
-        "List1DateZay": "09.12.2026",
-        "List1DateShip": "30.12.2026",
-        "List1CarNum": "3",
-        "List1Prof": "ROSHAN",
-        "List1Series": "ROSHAN 60",
-        "List1Color": "Антрац-сер.нар; # белый",
-        "List1Plosh": "6,20",
-        "List1Comment": "2 очередь, С-1, 2 этаж (демо-данные)",
-        "List11DateShip": "30.12.2026",
-        "List11CarNum": "3",
-    }
-
     return {
-        "is_demo": True,
-        "globals": globals_vars,
+        "is_empty": True,
+        "status_msg": status_msg,
+        "zaknums": [],
+        "globals": {
+            "PrintDate": now.strftime("%d.%m.%Y"),
+            "PrintDateTime": now.strftime("%d.%m.%Y %H:%M"),
+            "CurrentUser": current_user,
+        },
         "cycles": {
-            "CONSTRUCTIONS": constructions,
-            "SP": sp_list,
-            "MOSKIT": moskit_list,
-            "GLASS_SHEETS": glass_sheets,
-            "PROFILE_PARTS": profile_parts,
+            "CONSTRUCTIONS": [],
+            "SP": [],
+            "MOSKIT": [],
+            "GLASS_SHEETS": [],
+            "PROFILE_PARTS": [],
         },
     }
 
 
-def fetch_available_orders_and_raskrois(limit: int = 80) -> tuple[list[str], list[str]]:
-    """Загружает последние заказы (из BASE1/LIST11) и номера раскроев (из RASKROI) для тестового UI."""
+def fetch_list1_orders(limit: int = 800) -> tuple[list[dict[str, Any]], list[str], list[str], str]:
+    """
+    Загружает расширенный список заказов из CCALC.LIST1 (обогащённый LIST11 и BASE1),
+    а также списки уникальных Заявок № из LIST1 и Раскроев № из RASKROI.
+    Возвращает: (orders_list, zayavki_list, raskrois_list, error_text).
+    """
     if connect_db is None:
-        return [], []
-    zaks: list[str] = []
-    raskrois: list[str] = []
+        return [], [], [], "Модуль config_db.py недоступен (запустите из папки ERP)"
+
     conn = None
     try:
         conn = connect_db(SRC_DB)
-        with conn.cursor(buffered=True) as cur:
+        with conn.cursor(dictionary=True, buffered=True) as cur:
+            # 1. LIST1 (основной реестр заказов)
+            rows1 = []
+            c1_zak = c1_zay = c1_dzay = c1_dship = c1_car = c1_prof = c1_ser = c1_col = c1_pl = c1_com = None
+            cur.execute(f"SHOW TABLES FROM `{SRC_DB}` LIKE 'LIST1'")
+            if cur.fetchone():
+                cur.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`LIST1`")
+                cols1 = [r["Field"] for r in cur.fetchall()]
+                c1_zak   = _find_col(cols1, ["Заказчи", "Заказчик", "ZAKNUM"], ["заказч", "zak"])
+                c1_zay   = _find_col(cols1, ["заявка", "Заявка"], ["заявк"])
+                c1_dzay  = _find_col(cols1, ["дата заявки", "Дата заявки"], ["дата заяв"])
+                c1_dship = _find_col(cols1, ["Дата отгрузки"], ["отгруз"])
+                c1_car   = _find_col(cols1, ["Отливы", "Машина"], ["машин"])
+                c1_prof  = _find_col(cols1, ["Проф"], ["проф"])
+                c1_ser   = _find_col(cols1, ["Серия"], ["сери"])
+                c1_col   = _find_col(cols1, ["Цвет"], ["цвет"])
+                c1_pl    = _find_col(cols1, ["мкв", "Площадь"], ["мкв", "площ"])
+                c1_com   = _find_col(cols1, ["комент", "Примечание"], ["комент", "прим"])
+                if c1_zak:
+                    cur.execute(f"SELECT * FROM `{SRC_DB}`.`LIST1`")
+                    rows1 = cur.fetchall() or []
+
+            # 2. LIST11 (актуальные отгрузки и номера машин)
+            l11_by_zak: dict[str, dict] = {}
+            c11_dship = c11_car = c11_dzay = None
             try:
-                cur.execute(f"SELECT DISTINCT ZAKNUM FROM `{SRC_DB}`.`BASE1` WHERE ZAKNUM IS NOT NULL ORDER BY id DESC LIMIT %s", (limit,))
-                zaks = [clean_str(r[0]) for r in cur.fetchall() if clean_str(r[0])]
+                cur.execute(f"SHOW TABLES FROM `{SRC_DB}` LIKE 'LIST11'")
+                if cur.fetchone():
+                    cur.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`LIST11`")
+                    cols11 = [r["Field"] for r in cur.fetchall()]
+                    c11_zak   = _find_col(cols11, ["Заказчи", "Заказчик", "ZAKNUM"], ["заказч", "zak"])
+                    c11_dship = _find_col(cols11, ["Дата отгрузки"], ["отгруз"])
+                    c11_car   = _find_col(cols11, ["Отливы", "Машина"], ["машин"])
+                    c11_dzay  = _find_col(cols11, ["дата заявки", "Дата заявки"], ["дата заяв"])
+                    if c11_zak:
+                        cur.execute(f"SELECT * FROM `{SRC_DB}`.`LIST11`")
+                        for r11 in (cur.fetchall() or []):
+                            zk = clean_str(r11.get(c11_zak))
+                            if zk:
+                                l11_by_zak[zk] = r11
             except Exception:
-                try:
-                    cur.execute(f"SELECT DISTINCT ZAKNUM FROM `{SRC_DB}`.`BASE4` WHERE ZAKNUM IS NOT NULL ORDER BY ZAKNUM DESC LIMIT %s", (limit,))
-                    zaks = [clean_str(r[0]) for r in cur.fetchall() if clean_str(r[0])]
-                except Exception:
-                    pass
+                pass
+
+            # 3. BASE1 (серия, цвет, адрес)
+            b1_by_zak: dict[str, dict] = {}
+            try:
+                cur.execute(
+                    f"SELECT ZAKNUM, MAX(SERIES) AS SERIES, MAX(COLORNAME) AS COLORNAME, MAX(ADRESS) AS ADRESS "
+                    f"FROM `{SRC_DB}`.`BASE1` WHERE ZAKNUM IS NOT NULL GROUP BY ZAKNUM"
+                )
+                for rb1 in (cur.fetchall() or []):
+                    zk = clean_str(rb1.get("ZAKNUM"))
+                    if zk:
+                        b1_by_zak[zk] = rb1
+            except Exception:
+                pass
+
+            orders_map: dict[str, dict[str, Any]] = {}
+            zayavki_set: set[str] = set()
+
+            for r1 in rows1:
+                zk = clean_str(r1.get(c1_zak)) if c1_zak else ""
+                if not zk:
+                    continue
+                r11 = l11_by_zak.get(zk, {})
+                rb1 = b1_by_zak.get(zk, {})
+
+                zay_s = clean_str(r1.get(c1_zay)) if c1_zay else ""
+                if zay_s.endswith(".0"):
+                    zay_s = zay_s[:-2]
+                if zay_s and zay_s not in ("0", "999"):
+                    zayavki_set.add(zay_s)
+
+                d_ship = parse_db_date(r11.get(c11_dship) if c11_dship else None) or parse_db_date(r1.get(c1_dship) if c1_dship else None)
+                d_zay  = parse_db_date(r11.get(c11_dzay) if c11_dzay else None) or parse_db_date(r1.get(c1_dzay) if c1_dzay else None)
+                car_s  = clean_str(r11.get(c11_car) if c11_car else "") or clean_str(r1.get(c1_car) if c1_car else "")
+                if car_s.endswith(".0"):
+                    car_s = car_s[:-2]
+
+                orders_map[zk] = {
+                    "zaknum": zk,
+                    "zayavka": zay_s,
+                    "date_zay_obj": d_zay,
+                    "date_zay": format_date_obj(d_zay),
+                    "date_ship_obj": d_ship,
+                    "date_ship": format_date_obj(d_ship),
+                    "car_num": car_s,
+                    "proizvod": clean_str(r1.get(c1_prof)) if c1_prof else "",
+                    "series": (clean_str(r1.get(c1_ser)) if c1_ser else "") or clean_str(rb1.get("SERIES")),
+                    "color": (clean_str(r1.get(c1_col)) if c1_col else "") or clean_str(rb1.get("COLORNAME")),
+                    "plosh": _to_float(r1.get(c1_pl) if c1_pl else 0.0, 0.0),
+                    "comment": (clean_str(r1.get(c1_com)) if c1_com else "") or clean_str(rb1.get("ADRESS")),
+                }
+
+            orders_list = sorted(
+                orders_map.values(),
+                key=lambda x: (
+                    x["date_ship_obj"] or date.min,
+                    x["date_zay_obj"] or date.min,
+                    x["zaknum"],
+                ),
+                reverse=True,
+            )
+            if limit and len(orders_list) > limit:
+                orders_list = orders_list[:limit]
+
+            zayavki_list = sorted(
+                zayavki_set,
+                key=lambda s: (0, -int(s)) if s.isdigit() else (1, s),
+            )
+
+            raskrois_list: list[str] = []
             try:
                 cur.execute(f"SHOW TABLES FROM `{SRC_DB}` LIKE 'RASKROI'")
                 if cur.fetchone():
                     cur.execute(
                         f"SELECT DISTINCT RASKROI_NUM FROM `{SRC_DB}`.`RASKROI` "
-                        f"WHERE RASKROI_NUM IS NOT NULL ORDER BY RASKROI_NUM DESC LIMIT %s",
-                        (limit,),
+                        f"WHERE RASKROI_NUM IS NOT NULL ORDER BY RASKROI_NUM DESC LIMIT 200"
                     )
-                    raskrois = [clean_str(r[0]) for r in cur.fetchall() if clean_str(r[0])]
+                    raskrois_list = [clean_str(r["RASKROI_NUM"]) for r in cur.fetchall() if clean_str(r["RASKROI_NUM"])]
             except Exception:
                 pass
-    except Exception:
-        pass
+
+            return orders_list, zayavki_list, raskrois_list, ""
+    except Exception as e:
+        return [], [], [], f"Ошибка чтения LIST1 из БД: {e}"
     finally:
         if conn:
             try:
                 conn.close()
             except Exception:
                 pass
-    return zaks, raskrois
 
 
 def load_print_context_from_db(
     zaknums: Optional[list[str]] = None,
+    zayavka_num: Optional[str] = None,
     raskroi_num: Optional[str] = None,
     current_user: str = "Админ",
 ) -> dict[str, Any]:
     """
-    Собирает полный контекст переменных и всех 5 циклов из реальной БД MySQL
-    (BASE1, BASE3, BASE4, BASE6, BASE7, BASE8, BASE10, BASE14, LIST1, LIST11, RASKROI, GLASS_RASKROI).
+    Собирает полный контекст переменных и всех 5 циклов строго из реальной БД MySQL
+    (BASE1..14, LIST1, LIST11, RASKROI, GLASS_RASKROI). Никаких демо-данных.
     """
     if connect_db is None:
-        return build_demo_context(current_user=current_user)
+        return make_empty_context(current_user=current_user, status_msg="Нет модуля подключения config_db.py")
 
     clean_zaks = [clean_str(z) for z in (zaknums or []) if clean_str(z)]
+    zay_str = clean_str(zayavka_num)
     rnum_str = clean_str(raskroi_num)
     conn = None
     try:
         conn = connect_db(SRC_DB)
         with conn.cursor(dictionary=True, buffered=True) as cur:
+            # 1. Если выбрана Заявка № из LIST1 — подбираем все заказы этой заявки
+            if zay_str and not clean_zaks:
+                try:
+                    cur.execute(f"SHOW COLUMNS FROM `{SRC_DB}`.`LIST1`")
+                    cols1 = [r["Field"] for r in cur.fetchall()]
+                    c1_zak = _find_col(cols1, ["Заказчи", "Заказчик", "ZAKNUM"], ["заказч", "zak"])
+                    c1_zay = _find_col(cols1, ["заявка", "Заявка"], ["заявк"])
+                    if c1_zak and c1_zay:
+                        cur.execute(
+                            f"SELECT DISTINCT `{c1_zak}` AS ZK FROM `{SRC_DB}`.`LIST1` "
+                            f"WHERE TRIM(CAST(`{c1_zay}` AS CHAR)) = %s ORDER BY `{c1_zak}` ASC",
+                            (zay_str,),
+                        )
+                        clean_zaks = [clean_str(r["ZK"]) for r in cur.fetchall() if clean_str(r["ZK"])]
+                        if not rnum_str:
+                            rnum_str = zay_str
+                except Exception:
+                    pass
+
+            # 2. Если задан номер раскроя — подтягиваем строки RASKROI и заказы
             rask_rows = []
             if rnum_str:
                 try:
@@ -1143,12 +1097,13 @@ def load_print_context_from_db(
                     rask_rows = []
 
             if not clean_zaks:
-                return build_demo_context(current_user=current_user)
+                return make_empty_context(current_user=current_user, status_msg="Заказы не найдены по выбранному фильтру")
 
             ph = ", ".join(["%s"] * len(clean_zaks))
             t_zaks = tuple(clean_zaks)
             primary_zak = clean_zaks[0]
 
+            # BASE1
             b1_by_zak: dict[str, dict] = {}
             try:
                 cur.execute(f"SELECT * FROM `{SRC_DB}`.`BASE1` WHERE ZAKNUM IN ({ph})", t_zaks)
@@ -1160,6 +1115,7 @@ def load_print_context_from_db(
                 pass
             b1 = b1_by_zak.get(primary_zak, {})
 
+            # LIST1 & LIST11
             l1_by_zak: dict[str, dict] = {}
             l11_by_zak: dict[str, dict] = {}
             for tbl, target_map in (("LIST1", l1_by_zak), ("LIST11", l11_by_zak)):
@@ -1194,8 +1150,11 @@ def load_print_context_from_db(
             l11_car = clean_str(_pick_list_val(l11, ["Отливы", "Машина"], ["машин"]))
             l1_car = clean_str(_pick_list_val(l1, ["Отливы", "Машина"], ["машин"]))
             l1_zay = clean_str(_pick_list_val(l1, ["заявка", "Заявка"], ["заявк"]))
+            if l1_zay.endswith(".0"):
+                l1_zay = l1_zay[:-2]
             l1_dzay = format_date_obj(parse_db_date(_pick_list_val(l11, ["дата заявки", "Дата заявки"], ["дата заяв"]) or _pick_list_val(l1, ["дата заявки", "Дата заявки"], ["дата заяв"])))
 
+            # BASE4
             b4_rows = []
             try:
                 cur.execute(f"SELECT * FROM `{SRC_DB}`.`BASE4` WHERE ZAKNUM IN ({ph}) ORDER BY ZAKNUM, KONNUM, KONID", t_zaks)
@@ -1203,6 +1162,7 @@ def load_print_context_from_db(
             except Exception:
                 pass
 
+            # BASE8, BASE6, BASE3, BASE14
             b8_by_kon: dict[tuple[str, int], list[dict]] = {}
             try:
                 cur.execute(f"SELECT * FROM `{SRC_DB}`.`BASE8` WHERE ZAKNUM IN ({ph})", t_zaks)
@@ -1247,16 +1207,20 @@ def load_print_context_from_db(
             except Exception:
                 pass
 
+            # Полная геометрия конструкций (точно такая же структура, как в construction_preview.py!)
             geom_by_kon: dict[tuple[str, int], dict] = {}
             if _cp_mod is not None:
-                for zk in clean_zaks[:15]:
+                for zk in clean_zaks[:20]:
                     try:
                         for item in _cp_mod.fetch_order_constructions_geometry(zk):
                             kn = _to_int(item.get("konnum") or item.get("konid"))
+                            kid = _to_int(item.get("konid") or kn)
                             geom_by_kon[(zk, kn)] = item
+                            geom_by_kon.setdefault((zk, kid), item)
                     except Exception:
                         pass
 
+            # Цикл CONSTRUCTIONS
             constructions = []
             tot_kon_cnt = 0
             tot_area = 0.0
@@ -1346,7 +1310,7 @@ def load_print_context_from_db(
                     col14 = clean_str(r14.get("MATCOLOR"))
                     if not seal_col and "уплотн" in ml14 and col14:
                         seal_col = col14
-                    if "замок" in ml14 and not any(ex in ml14 for ex in ("планк", "ответн", "цилиндр", "ключ", "винт", "саморез")):
+                    if "замок" in ml14 and not any(ex in ml14 for ex in ("планк", "ответн", "цилиндр", "ключ", "винт", "саморез", "ручк")):
                         s_l = f"{art14} {mn14}".strip()
                         if s_l not in lock_list:
                             lock_list.append(s_l)
@@ -1381,6 +1345,7 @@ def load_print_context_from_db(
                     "_dop_base3_rows": dop_tbl,
                 })
 
+            # Цикл SP
             sp_list = []
             for r6 in b6_rows:
                 zk = clean_str(r6.get("ZAKNUM"))
@@ -1405,6 +1370,7 @@ def load_print_context_from_db(
                     "SpCarNum": clean_str(_pick_list_val(l11_z, ["Отливы", "Машина"], ["машин"])),
                 })
 
+            # Цикл MOSKIT (BASE10)
             moskit_list = []
             try:
                 cur.execute(f"SELECT * FROM `{SRC_DB}`.`BASE10` WHERE ZAKNUM IN ({ph}) ORDER BY ZAKNUM, KONNUM, KONID", t_zaks)
@@ -1434,10 +1400,12 @@ def load_print_context_from_db(
             except Exception:
                 pass
 
+            # Цикл GLASS_SHEETS
             glass_sheets = []
-            if rnum_str and _gpf_mod is not None:
+            eff_rnum = rnum_str or l1_zay
+            if eff_rnum and _gpf_mod is not None:
                 try:
-                    _hdr_g, raw_sheets = _gpf_mod.fetch_saved_glass_sheets(rnum_str)
+                    _hdr_g, raw_sheets = _gpf_mod.fetch_saved_glass_sheets(eff_rnum)
                     tot_sh = len(raw_sheets or [])
                     for idx_s, sh in enumerate(raw_sheets or [], start=1):
                         sw = _to_float(sh.get("sheet_w") or sh.get("SHEET_W"), 3210.0)
@@ -1455,7 +1423,7 @@ def load_print_context_from_db(
                             "SheetPiecesCount": str(len(pcs)),
                             "SheetUsedArea": _fmt_num(used_m2, 2),
                             "SheetWastePct": _fmt_num(waste_pct, 1),
-                            "SheetRaskroiNum": rnum_str,
+                            "SheetRaskroiNum": eff_rnum,
                             "_sheet_w": sw,
                             "_sheet_h": sh_h,
                             "_pieces": [
@@ -1474,6 +1442,7 @@ def load_print_context_from_db(
                 except Exception:
                     pass
 
+            # Цикл PROFILE_PARTS (RASKROI или BASE7 без шпросов)
             profile_parts = []
             ptype_names = {1: "Рама", 2: "Створка", 3: "Импост"}
             if rask_rows:
@@ -1507,7 +1476,8 @@ def load_print_context_from_db(
                         f"  AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%%уплотн%%' "
                         f"  AND LOWER(COALESCE(RAZDEL, '')) != 'остекление' "
                         f"  AND LOWER(COALESCE(MATNAME, '')) NOT LIKE '%%шпрос%%' "
-                        f"ORDER BY ZAKNUM, KONNUM, ELEMID LIMIT 300",
+                        f"  AND LOWER(COALESCE(MATART, '')) NOT LIKE '%%шпр%%' "
+                        f"ORDER BY ZAKNUM, KONNUM, ELEMID LIMIT 400",
                         t_zaks,
                     )
                     for rr in cur.fetchall():
@@ -1569,7 +1539,9 @@ def load_print_context_from_db(
             }
 
             return {
-                "is_demo": False,
+                "is_empty": False,
+                "status_msg": "",
+                "zaknums": clean_zaks,
                 "globals": globals_vars,
                 "cycles": {
                     "CONSTRUCTIONS": constructions,
@@ -1579,8 +1551,8 @@ def load_print_context_from_db(
                     "PROFILE_PARTS": profile_parts,
                 },
             }
-    except Exception:
-        return build_demo_context(current_user=current_user)
+    except Exception as e:
+        return make_empty_context(current_user=current_user, status_msg=f"Ошибка загрузки из БД: {e}")
     finally:
         if conn:
             try:
@@ -1596,7 +1568,6 @@ _FONT_FAMILY = ("Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-B
 
 
 def ensure_pdf_fonts() -> tuple[str, str, str, str]:
-    """Регистрирует кириллические TTF-шрифты (Arial / LiberationSans / DejaVuSans)."""
     global _FONTS_REGISTERED, _FONT_FAMILY
     if _FONTS_REGISTERED or not HAS_REPORTLAB:
         return _FONT_FAMILY
@@ -1651,7 +1622,6 @@ _VAR_RE = re.compile(r"\$([A-Za-z0-9_]+)")
 
 
 def substitute_vars(template: str, scope_vars: dict[str, Any]) -> str:
-    """Подставляет $ИмяПеременной из текущего словаря переменных (регистронезависимо)."""
     if not template:
         return ""
     lower_map = {k.lower(): v for k, v in scope_vars.items()}
@@ -1670,12 +1640,6 @@ def substitute_vars(template: str, scope_vars: dict[str, Any]) -> str:
 
 
 def eval_condition(cond_str: str, scope_vars: dict[str, Any]) -> bool:
-    """
-    Проверяет условие видимости элемента:
-      - пусто -> True
-      - '$KonLockInfo' -> True, если значение непустое и не '0'/'Нет'
-      - '$KonKolvo > 1' / '$Var == текст' / '$Var != текст'
-    """
     c = clean_str(cond_str)
     if not c:
         return True
@@ -1722,38 +1686,450 @@ def _fit_text_rl(text: str, font_name: str, font_size: float, max_w_pt: float) -
     return (text[:lo] + ell) if lo > 0 else ""
 
 
-def _draw_construction_vector_pdf(c, geom: Optional[dict], x_pt: float, y_bot_pt: float, w_pt: float, h_pt: float, elem: dict):
-    """Рисует векторный чертёж конструкции (BASE7/8/6) прямо на ReportLab Canvas."""
+# ------------------ ПОМОЩНИКИ ДЛЯ УМЕНЬШЕННОГО ЧЕРТЕЖА КОНСТРУКЦИИ ------------------
+# Повторяют логику construction_preview.py (при наличии модуля — используют его напрямую)
+
+def _fb_parse_pts(geom_str) -> list[tuple[float, float]]:
+    if _cp_mod is not None:
+        return _cp_mod.parse_geometry_points(geom_str)
+    pts = []
+    for tok in clean_str(geom_str).split("|"):
+        if ";" in tok:
+            a, b = tok.split(";", 1)
+            try:
+                pts.append((float(a.replace(",", ".")), float(b.replace(",", "."))))
+            except Exception:
+                pass
+    return pts
+
+
+def _fb_resolve_pale_color(matcolor, fallback_color="") -> str:
+    if _cp_mod is not None:
+        return _cp_mod.resolve_profile_pale_color(matcolor, fallback_color)
+    s = (clean_str(matcolor) or clean_str(fallback_color)).lower()
+    if not s or "бел" in s or "white" in s:
+        return "#ffffff"
+    if any(k in s for k in ("антрац", "сер", "7016", "7024", "граф")):
+        return "#cbd5e1"
+    if any(k in s for k in ("зол", "дуб", "орех", "махаг", "корич", "венге", "шокол", "болот")):
+        return "#e6d5c3"
+    if any(k in s for k in ("черн", "black", "9005")):
+        return "#94a3b8"
+    return "#f1f5f9"
+
+
+def _fb_is_shpros_name(matname) -> bool:
+    m = clean_str(matname).lower()
+    return any(t in m for t in ("шпрос", "шпр ", "шпр.", "shpros", "раскладк", "фальш"))
+
+
+def _fb_is_shtulp_name(matname) -> bool:
+    m = clean_str(matname).lower()
+    return ("штульп" in m) or ("shtulp" in m)
+
+
+def _pdf_draw_poly(c, pts_pt: list[tuple[float, float]], fill_hex: Optional[str], stroke_hex: Optional[str], lw: float = 0.6):
+    if len(pts_pt) < 2:
+        return
     c.saveState()
+    if stroke_hex:
+        c.setStrokeColor(_parse_hex_color(stroke_hex))
+        c.setLineWidth(lw)
+    if fill_hex:
+        c.setFillColor(_parse_hex_color(fill_hex))
+    path = c.beginPath()
+    path.moveTo(pts_pt[0][0], pts_pt[0][1])
+    for px, py in pts_pt[1:]:
+        path.lineTo(px, py)
+    if len(pts_pt) >= 3:
+        path.close()
+        c.drawPath(path, stroke=1 if stroke_hex else 0, fill=1 if fill_hex else 0)
+    else:
+        c.drawPath(path, stroke=1, fill=0)
+    c.restoreState()
+
+
+def _pdf_draw_sandwich_hatch(c, x0: float, y0: float, x1: float, y1: float, fill_hex: str = "#f1f5f9"):
+    """Заливка и диагональная штриховка сэндвич-панели (как в construction_preview.py)."""
+    xa, xb = min(x0, x1), max(x0, x1)
+    ya, yb = min(y0, y1), max(y0, y1)
+    w, h = xb - xa, yb - ya
+    if w <= 2 or h <= 2:
+        return
+    c.saveState()
+    c.setFillColor(_parse_hex_color(fill_hex, rl_colors.HexColor("#f1f5f9")))
+    c.rect(xa, ya, w, h, stroke=0, fill=1)
+    # Clip & hatch
+    clip_p = c.beginPath()
+    clip_p.rect(xa, ya, w, h)
+    c.clipPath(clip_p, stroke=0, fill=0)
     c.setStrokeColor(rl_colors.HexColor("#94a3b8"))
-    c.setLineWidth(0.4)
+    c.setLineWidth(0.35)
+    step = 4.5
+    off = -h
+    while off < w + h:
+        c.line(xa + off, ya, xa + off + h, yb)
+        off += step
+    c.restoreState()
+
+
+def _pdf_draw_handle(c, px_h: float, py_h: float, scx: float, scy: float, is_horizontal: bool, is_door: bool, pt_per_mm: float):
+    """Рисует масштабируемую оконную или дверную ручку (+ замок) как в construction_preview.py."""
+    c.saveState()
+    c.setStrokeColor(rl_colors.HexColor("#0f172a"))
+    c.setFillColor(rl_colors.HexColor("#334155"))
+    c.setLineWidth(0.5)
+    rw = max(1.8, min(3.2, 26.0 * pt_per_mm))
+    rh = max(4.5, min(8.0, 64.0 * pt_per_mm))
+    lever = max(6.0, min(11.0, 105.0 * pt_per_mm))
+
+    if is_horizontal:
+        c.rect(px_h - rh / 2.0, py_h - rw / 2.0, rh, rw, stroke=1, fill=1)
+        c.setLineWidth(max(1.2, rw * 0.6))
+        c.line(px_h, py_h, px_h + lever, py_h)
+    else:
+        c.rect(px_h - rw / 2.0, py_h - rh / 2.0, rw, rh, stroke=1, fill=1)
+        c.setLineWidth(max(1.2, rw * 0.6))
+        if is_door:
+            dir_x = 1.0 if scx >= px_h else -1.0
+            c.line(px_h, py_h, px_h + dir_x * lever, py_h)
+            # Личинка замка ниже розетки (~92 мм)
+            lock_y = py_h - max(6.5, 92.0 * pt_per_mm)
+            c.setLineWidth(0.5)
+            c.setFillColor(rl_colors.white)
+            c.circle(px_h, lock_y, max(1.6, rw * 0.65), stroke=1, fill=1)
+            c.setFillColor(rl_colors.HexColor("#0f172a"))
+            c.circle(px_h, lock_y, max(0.7, rw * 0.25), stroke=0, fill=1)
+        else:
+            c.line(px_h, py_h, px_h, py_h - lever)
+    c.restoreState()
+
+
+def _pdf_draw_hinges(c, p1_pt: tuple[float, float], p2_pt: tuple[float, float], count: int, is_door: bool, pt_per_mm: float):
+    """Рисует петли вдоль петлевой стороны створки (2 оконные или 3+ дверные)."""
+    x1, y1 = p1_pt
+    x2, y2 = p2_pt
+    seg_l = math.hypot(x2 - x1, y2 - y1)
+    if seg_l < 6.0 or count <= 0:
+        return
+    ux, uy = (x2 - x1) / seg_l, (y2 - y1) / seg_l
+    if count == 2:
+        fracs = (0.14, 0.86)
+    elif count == 3:
+        fracs = (0.13, 0.50, 0.87)
+    else:
+        fracs = [0.12 + i * (0.76 / max(1, count - 1)) for i in range(count)]
+
+    hl = max(4.2, min(8.5, (85.0 if is_door else 62.0) * pt_per_mm))
+    hw = max(1.8, min(3.4, (28.0 if is_door else 18.0) * pt_per_mm))
+    nx, ny = -uy, ux
+
+    c.saveState()
+    c.setFillColor(rl_colors.HexColor("#475569") if is_door else rl_colors.HexColor("#334155"))
+    c.setStrokeColor(rl_colors.HexColor("#0f172a"))
+    c.setLineWidth(0.45)
+    for f in fracs:
+        cx, cy = x1 + (x2 - x1) * f, y1 + (y2 - y1) * f
+        pts = [
+            (cx - ux * hl / 2 - nx * hw / 2, cy - uy * hl / 2 - ny * hw / 2),
+            (cx + ux * hl / 2 - nx * hw / 2, cy + uy * hl / 2 - ny * hw / 2),
+            (cx + ux * hl / 2 + nx * hw / 2, cy + uy * hl / 2 + ny * hw / 2),
+            (cx - ux * hl / 2 + nx * hw / 2, cy - uy * hl / 2 + ny * hw / 2),
+        ]
+        _pdf_draw_poly(c, pts, "#475569" if is_door else "#334155", "#0f172a", lw=0.45)
+    c.restoreState()
+
+
+def _pdf_draw_dim_label(c, x_pt: float, y_pt: float, text: str, color_hex: str = "#0f172a", angle: float = 0.0, fs: float = 5.8):
+    fn = _pick_rl_font(bold=True)
+    tw = pdfmetrics.stringWidth(text, fn, fs) + 2.4
+    th = fs + 1.6
+    c.saveState()
+    c.translate(x_pt, y_pt)
+    if angle:
+        c.rotate(angle)
+    c.setFillColor(rl_colors.white)
+    c.rect(-tw / 2.0, -th / 2.0, tw, th, stroke=0, fill=1)
+    c.setFillColor(_parse_hex_color(color_hex))
+    c.setFont(fn, fs)
+    c.drawCentredString(0.0, -fs * 0.34, text)
+    c.restoreState()
+
+
+def _assign_dim_tiers(dims: list[dict]) -> tuple[list[dict], int]:
+    ordered = sorted(dims, key=lambda d: (d["dist"], d["origin"], 1 if d["kind"] == "frame" else 0))
+    tiers_intervals: list[list[tuple[float, float]]] = []
+    out: list[dict] = []
+    for item in ordered:
+        lo, hi = min(item["origin"], item["axis"]), max(item["origin"], item["axis"])
+        placed_tier = None
+        for t_idx, intervals in enumerate(tiers_intervals):
+            if all(hi <= a + 1.0 or lo >= b - 1.0 for a, b in intervals):
+                intervals.append((lo, hi))
+                placed_tier = t_idx
+                break
+        if placed_tier is None:
+            placed_tier = len(tiers_intervals)
+            tiers_intervals.append([(lo, hi)])
+        d_copy = dict(item)
+        d_copy["tier"] = placed_tier
+        out.append(d_copy)
+    return out, len(tiers_intervals)
+
+
+def _collect_external_dimensions(parsed, min_x: float, min_y: float, max_x: float, max_y: float):
+    """
+    Собирает ВСЕ размерные линии строго СНАРУЖИ чертежа (без размеров внутри):
+      - Горизонтальные импосты (рамные, створочные и стыки рам) распределяются
+        на ЛЕВУЮ и ПРАВУЮ стороны от чертежа для удобства чтения;
+      - Вертикальные импосты (рамные, створочные и стыки рам) распределяются
+        на НИЖНЮЮ (и при необходимости ВЕРХНЮЮ) стороны от чертежа;
+      - Шпросы (PROFILTYPE=3) полностью исключаются.
+    Возвращает:
+      (left_dims, left_tier_cnt, right_dims, right_tier_cnt,
+       bottom_dims, bottom_tier_cnt, top_dims, top_tier_cnt)
+    """
+    rama_boxes: dict[Any, list[float]] = {}
+    for p, poly, _base in parsed:
+        if _to_int(p.get("PROFILTYPE")) != 1:
+            continue
+        rid = p.get("RAMAID")
+        if rid is None:
+            continue
+        xs, ys = [pt[0] for pt in poly], [pt[1] for pt in poly]
+        if not xs or not ys:
+            continue
+        if rid not in rama_boxes:
+            rama_boxes[rid] = [min(xs), min(ys), max(xs), max(ys)]
+        else:
+            b = rama_boxes[rid]
+            b[0], b[1] = min(b[0], min(xs)), min(b[1], min(ys))
+            b[2], b[3] = max(b[2], max(xs)), max(b[3], max(ys))
+
+    sash_outer_boxes, sashes_by_key = [], {}
+    for p, poly, base in parsed:
+        if _to_int(p.get("PROFILTYPE")) == 2:
+            sashes_by_key.setdefault((p.get("RAMAID"), p.get("OBJID")), []).append((p, poly, base))
+    for (rid, oid), sbars in sashes_by_key.items():
+        xs = [pt[0] for _, poly, _ in sbars for pt in poly]
+        ys = [pt[1] for _, poly, _ in sbars for pt in poly]
+        if xs and ys:
+            sash_outer_boxes.append((rid, oid, min(xs), min(ys), max(xs), max(ys)))
+
+    horiz_raw: list[dict] = []  # измеряют по Y -> выносятся ВЛЕВО или ВПРАВО
+    vert_raw: list[dict] = []   # измеряют по X -> выносятся ВНИЗ или ВВЕРХ
+
+    # 1. Стыки нескольких рам (балконные блоки, составные конструкции)
+    if len(rama_boxes) > 1:
+        for _rid, (rx0, ry0, rx1, ry1) in rama_boxes.items():
+            if min_y + 1.0 < ry0 < max_y - 1.0:
+                horiz_raw.append({
+                    "origin": min_y, "axis": ry0, "dist": ry0 - min_y,
+                    "span_0": rx0, "span_1": rx1, "kind": "frame",
+                })
+            if min_x + 1.0 < rx0 < max_x - 1.0:
+                vert_raw.append({
+                    "origin": min_x, "axis": rx0, "dist": rx0 - min_x,
+                    "span_0": ry0, "span_1": ry1, "kind": "frame",
+                })
+
+    # 2. Импосты и штульпы (как рамные, так и створочные — ВСЕ выносим наружу!)
+    for p, poly, base in parsed:
+        if _to_int(p.get("PROFILTYPE")) != 3:
+            continue
+        mname = clean_str(p.get("MATNAME")).lower()
+        if "порог" in mname or _fb_is_shpros_name(mname):
+            continue
+        is_shtulp = _fb_is_shtulp_name(mname)
+
+        xs, ys = [pt[0] for pt in poly], [pt[1] for pt in poly]
+        if not xs or not ys:
+            continue
+
+        if len(base) >= 2:
+            b_dx, b_dy = abs(base[-1][0] - base[0][0]), abs(base[-1][1] - base[0][1])
+            if b_dx > 5.0 and b_dy > 5.0 and min(b_dx, b_dy) / max(b_dx, b_dy) > 0.12:
+                continue
+            is_h = b_dx >= b_dy
+        else:
+            is_h = (max(xs) - min(xs)) >= (max(ys) - min(ys))
+
+        bx, by = [pt[0] for pt in base], [pt[1] for pt in base]
+        if is_h:
+            axis_y = (by[0] + by[-1]) / 2.0 if len(by) >= 2 else (min(ys) + max(ys)) / 2.0
+            span_x0, span_x1 = min(xs), max(xs)
+            icx, icy = (span_x0 + span_x1) / 2.0, axis_y
+        else:
+            axis_x = (bx[0] + bx[-1]) / 2.0 if len(bx) >= 2 else (min(xs) + max(xs)) / 2.0
+            span_y0, span_y1 = min(ys), max(ys)
+            icx, icy = axis_x, (span_y0 + span_y1) / 2.0
+
+        p_rid, parent_sash = p.get("RAMAID"), None
+        if not is_shtulp:
+            for rid, oid, sx0, sy0, sx1, sy1 in sash_outer_boxes:
+                if rid == p_rid and (sx0 + 5.0 < icx < sx1 - 5.0) and (sy0 + 5.0 < icy < sy1 - 5.0):
+                    parent_sash = (rid, oid, sx0, sy0, sx1, sy1)
+                    break
+
+        if parent_sash is not None:
+            _rid, _oid, sx0, sy0, sx1, sy1 = parent_sash
+            if is_h and (axis_y - sy0) > 1.0:
+                horiz_raw.append({
+                    "origin": sy0, "axis": axis_y, "dist": axis_y - sy0,
+                    "span_0": sx0, "span_1": sx1, "kind": "sash_impost",
+                })
+            elif not is_h and (axis_x - sx0) > 1.0:
+                vert_raw.append({
+                    "origin": sx0, "axis": axis_x, "dist": axis_x - sx0,
+                    "span_0": sy0, "span_1": sy1, "kind": "sash_impost",
+                })
+        else:
+            rbox = rama_boxes.get(p_rid)
+            item_x0, item_y0 = (rbox[0], rbox[1]) if rbox else (min_x, min_y)
+            if is_h and (axis_y - item_y0) > 1.0:
+                horiz_raw.append({
+                    "origin": item_y0, "axis": axis_y, "dist": axis_y - item_y0,
+                    "span_0": span_x0, "span_1": span_x1, "kind": "impost",
+                })
+            elif not is_h and (axis_x - item_x0) > 1.0:
+                vert_raw.append({
+                    "origin": item_x0, "axis": axis_x, "dist": axis_x - item_x0,
+                    "span_0": span_y0, "span_1": span_y1, "kind": "impost",
+                })
+
+    def _dedup_spans(raw_list: list[dict]) -> list[dict]:
+        out: list[dict] = []
+        for item in sorted(
+            raw_list,
+            key=lambda d: (round(d["origin"], 0), round(d["axis"], 0), 0 if d["kind"] == "frame" else 1),
+        ):
+            if out and abs(item["origin"] - out[-1]["origin"]) <= 1.0 and abs(item["axis"] - out[-1]["axis"]) <= 1.0:
+                out[-1]["span_0"] = min(out[-1]["span_0"], item["span_0"])
+                out[-1]["span_1"] = max(out[-1]["span_1"], item["span_1"])
+                if item["kind"] == "frame":
+                    out[-1]["kind"] = "frame"
+            else:
+                out.append(dict(item))
+        return out
+
+    # Распределение горизонтальных размеров на ЛЕВО и ПРАВО
+    left_raw: list[dict] = []
+    right_raw: list[dict] = []
+    center_h: list[dict] = []
+    for item in _dedup_spans(horiz_raw):
+        dist_l = max(0.0, item["span_0"] - min_x)
+        dist_r = max(0.0, max_x - item["span_1"])
+        if dist_r < dist_l - 8.0:
+            right_raw.append(item)
+        elif dist_l < dist_r - 8.0:
+            left_raw.append(item)
+        else:
+            center_h.append(item)
+
+    # Полноширинные / центрированные размеры распределяем так, чтобы минимизировать ярусы
+    # (слева уже всегда идёт общий габарит высоты, поэтому при равенстве первый полноширинный удобно выносить вправо)
+    for item in sorted(center_h, key=lambda d: (d["dist"], d["origin"])):
+        _, l_tiers = _assign_dim_tiers(left_raw + [item])
+        _, r_tiers = _assign_dim_tiers(right_raw + [item])
+        if (r_tiers < l_tiers) or (r_tiers == l_tiers and len(right_raw) <= len(left_raw)):
+            right_raw.append(item)
+        else:
+            left_raw.append(item)
+
+    # Распределение вертикальных размеров на НИЗ и ВЕРХ (верхние фрамуги выносятся вверх)
+    bottom_raw: list[dict] = []
+    top_raw: list[dict] = []
+    for item in _dedup_spans(vert_raw):
+        dist_b = max(0.0, item["span_0"] - min_y)
+        dist_t = max(0.0, max_y - item["span_1"])
+        if dist_t < dist_b - 8.0:
+            top_raw.append(item)
+        else:
+            bottom_raw.append(item)
+
+    left_dims, left_tier_cnt = _assign_dim_tiers(left_raw)
+    right_dims, right_tier_cnt = _assign_dim_tiers(right_raw)
+    bottom_dims, bottom_tier_cnt = _assign_dim_tiers(bottom_raw)
+    top_dims, top_tier_cnt = _assign_dim_tiers(top_raw)
+    return (
+        left_dims, left_tier_cnt,
+        right_dims, right_tier_cnt,
+        bottom_dims, bottom_tier_cnt,
+        top_dims, top_tier_cnt,
+    )
+
+
+def _draw_construction_vector_pdf(c, geom: Optional[dict], x_pt: float, y_bot_pt: float, w_pt: float, h_pt: float, elem: dict):
+    """
+    Рисует уменьшенный векторный чертёж конструкции в PDF:
+      1) Стеклопакеты БЕЗ голубой заливки (чистый белый фон для чёткой печати);
+      2) Заливка и диагональная штриховка сэндвич-панелей;
+      3) Профили (рама/порог -> импост/штульп/шпрос -> створка) с пастельной заливкой цвета;
+      4) Штапики (PROFILTYPE=5) поверх стекла/сэндвича;
+      5) Линии открывания (#2563eb) из BASE8, масштабированные ручки (+ замок для дверей) и петли;
+      6) Подписи заполнения (формула, по умолчанию БЕЗ размеров СП внутри чертежа);
+      7) Все размерные линии строго СНАРУЖИ чертежа (слева, справа, снизу и сверху; без размеров внутри и без шпросов).
+    """
+    c.saveState()
     if not geom or not geom.get("parts"):
+        c.setStrokeColor(rl_colors.HexColor("#cbd5e1"))
+        c.setLineWidth(0.5)
+        c.setDash(2, 2)
         c.rect(x_pt, y_bot_pt, w_pt, h_pt, stroke=1, fill=0)
         c.setFont(_pick_rl_font(), 7.5)
         c.setFillColor(rl_colors.HexColor("#64748b"))
-        c.drawCentredString(x_pt + w_pt / 2.0, y_bot_pt + h_pt / 2.0, "Нет геометрии")
+        c.drawCentredString(x_pt + w_pt / 2.0, y_bot_pt + h_pt / 2.0, "Нет данных чертежа")
         c.restoreState()
         return
 
-    parsed = []
-    all_x, all_y = [], []
-    for p in geom.get("parts", []):
-        pt_type = _to_int(p.get("PROFILTYPE"))
-        if pt_type not in (1, 2, 3):
+    parts = geom.get("parts") or []
+    bead_parts = geom.get("beads") or []
+    openings = geom.get("openings") or {}
+    infill_rows = geom.get("infill") or []
+    kolvo_kon = int(geom.get("kolvo_kon") or 1)
+    door_hinges_base3 = int(geom.get("door_hinges_base3") or 0)
+    kon_color_fallback = clean_str((geom.get("meta") or {}).get("COLOR") or geom.get("color"))
+
+    parsed, all_x, all_y = [], [], []
+    for p in parts:
+        poly = _fb_parse_pts(p.get("GEOMETRY"))
+        base = _fb_parse_pts(p.get("GEOMETRYB"))
+        if not poly and len(base) >= 2:
+            poly = base
+        if not poly:
             continue
-        pts = []
-        for tok in clean_str(p.get("GEOMETRY")).split("|"):
-            if ";" in tok:
-                a, b = tok.split(";", 1)
-                x_v, y_v = _to_float(a), _to_float(b)
-                pts.append((x_v, y_v))
-                all_x.append(x_v); all_y.append(y_v)
-        if len(pts) >= 3:
-            parsed.append((p, pts))
+        for px, py in poly:
+            all_x.append(px); all_y.append(py)
+        parsed.append((p, poly, base))
 
     if not all_x or not all_y:
         c.restoreState()
         return
+
+    matched_infills = []
+    if infill_rows and _cp_mod is not None:
+        try:
+            cells = _cp_mod._extract_opening_cells(parsed, bead_parts)
+            matched_infills = _cp_mod._match_infill_to_cells(cells, infill_rows, kolvo_kon=kolvo_kon)
+        except Exception:
+            matched_infills = []
+
+    default_profile_fill = _fb_resolve_pale_color(kon_color_fallback)
+    rama_profile_colors: dict[Any, str] = {}
+    for p, _poly, _base in parsed:
+        if _to_int(p.get("PROFILTYPE")) not in (1, 2, 3):
+            continue
+        if "порог" in clean_str(p.get("MATNAME")).lower():
+            continue
+        col_hex = _fb_resolve_pale_color(p.get("MATCOLOR"), kon_color_fallback)
+        rid = p.get("RAMAID")
+        if col_hex != "#ffffff":
+            if rid is not None and rid not in rama_profile_colors:
+                rama_profile_colors[rid] = col_hex
+            if default_profile_fill == "#ffffff":
+                default_profile_fill = col_hex
+        elif rid is not None and rid not in rama_profile_colors:
+            rama_profile_colors[rid] = "#ffffff"
 
     min_x, max_x = min(all_x), max(all_x)
     min_y, max_y = min(all_y), max(all_y)
@@ -1761,142 +2137,364 @@ def _draw_construction_vector_pdf(c, geom: Optional[dict], x_pt: float, y_bot_pt
     span_y = max(1.0, max_y - min_y)
 
     show_dims = bool(elem.get("show_dims", True))
-    pad_l = 16.0 if show_dims else 4.0
-    pad_b = 14.0 if show_dims else 4.0
-    pad_r = 4.0
-    pad_t = 4.0
+    show_imp_dims = bool(elem.get("show_impost_dims", True))
+    left_dims, left_tier_cnt = [], 0
+    right_dims, right_tier_cnt = [], 0
+    bottom_dims, bottom_tier_cnt = [], 0
+    top_dims, top_tier_cnt = [], 0
+    if show_dims and show_imp_dims:
+        (
+            left_dims, left_tier_cnt,
+            right_dims, right_tier_cnt,
+            bottom_dims, bottom_tier_cnt,
+            top_dims, top_tier_cnt,
+        ) = _collect_external_dimensions(parsed, min_x, min_y, max_x, max_y)
 
-    draw_w = max(10.0, w_pt - pad_l - pad_r)
-    draw_h = max(10.0, h_pt - pad_b - pad_t)
-    scale_user = max(0.3, min(1.0, _to_float(elem.get("scale"), 0.92)))
-    sc = min(draw_w / span_x, draw_h / span_y) * scale_user
+    tier_step = 9.5
+    if show_dims:
+        pad_l = 16.0 + (left_tier_cnt + 1) * tier_step
+        pad_r = (14.0 + right_tier_cnt * tier_step) if right_tier_cnt > 0 else 5.0
+        pad_b = 14.0 + (bottom_tier_cnt + 1) * tier_step
+        pad_t = (13.0 + top_tier_cnt * tier_step) if top_tier_cnt > 0 else 5.0
+    else:
+        pad_l = pad_r = pad_t = pad_b = 3.0
 
-    ox = x_pt + pad_l + (draw_w - span_x * sc) / 2.0
-    oy = y_bot_pt + pad_b + (draw_h - span_y * sc) / 2.0
+    avail_w = max(14.0, w_pt - pad_l - pad_r)
+    avail_h = max(14.0, h_pt - pad_t - pad_b)
+    scale_user = max(0.3, min(1.0, _to_float(elem.get("scale"), 0.96)))
+    sc = min(avail_w / span_x, avail_h / span_y) * scale_user
+
+    draw_w = span_x * sc
+    draw_h = span_y * sc
+    ox = x_pt + pad_l + (avail_w - draw_w) / 2.0
+    oy = y_bot_pt + pad_b + (avail_h - draw_h) / 2.0
 
     def to_pt(xm, ym):
         return ox + (xm - min_x) * sc, oy + (ym - min_y) * sc
 
-    c.setFillColor(rl_colors.HexColor("#eff6ff"))
-    c.setStrokeColor(rl_colors.HexColor("#cbd5e1"))
-    c.rect(ox, oy, span_x * sc, span_y * sc, stroke=0, fill=1)
+    # 1. Фон стеклопакетов в печатных формах — БЕЗ голубой заливки (чисто белый)
+    # 1.5. Подготовка безопасных внутренних проёмов и подписей заполнений
+    show_sp_dims = bool(elem.get("show_sp_dims", False))
+    show_names = bool(elem.get("show_names", True))
 
-    sashes = {}
-    imposts_x, imposts_y = [], []
-    for target_pt in (1, 3, 2):
-        for p, pts in parsed:
-            pt_t = _to_int(p.get("PROFILTYPE"))
-            if pt_t != target_pt:
-                continue
-            mlow = clean_str(p.get("MATNAME")).lower()
-            is_shpr = any(t in mlow for t in ("шпрос", "shpros", "раскладк", "фальш"))
-            fill_c = rl_colors.HexColor("#e2e8f0") if pt_t == 1 else (
-                rl_colors.HexColor("#ffffff") if pt_t == 2 else rl_colors.HexColor("#cbd5e1")
+    def _safe_inner_box_pt(box_mm):
+        bx0, by0, bx1, by1 = box_mm
+        p0 = to_pt(bx0, by0)
+        p1 = to_pt(bx1, by1)
+        x_a, x_b = min(p0[0], p1[0]), max(p0[0], p1[0])
+        y_a, y_b = min(p0[1], p1[1]), max(p0[1], p1[1])
+        return x_a, y_a, x_b, y_b
+
+    # 2. Заливка и диагональная штриховка сэндвич-панелей + подготовка подложек строго ДО профилей/штапиков
+    sandwich_fills: dict[int, str] = {}
+    prepared_badges: list[dict[str, Any]] = []
+    for idx_inf, inf in enumerate(matched_infills):
+        x_a, y_a, x_b, y_b = _safe_inner_box_pt(inf["box"])
+        if inf.get("kind") == "sandwich":
+            sw_fill = (
+                _cp_mod._resolve_sandwich_fill_color(inf, rama_profile_colors, default_profile_fill)
+                if _cp_mod is not None else "#ffffff"
             )
-            c.setFillColor(fill_c)
-            c.setStrokeColor(rl_colors.black)
-            c.setLineWidth(0.45 if is_shpr else 0.7)
-            path = c.beginPath()
-            p0 = to_pt(*pts[0])
-            path.moveTo(p0[0], p0[1])
-            for vx, vy in pts[1:]:
-                px, py = to_pt(vx, vy)
-                path.lineTo(px, py)
-            path.close()
-            c.drawPath(path, stroke=1, fill=1)
+            if sw_fill.lower() == "#f1f5f9":
+                sw_fill = "#ffffff"
+            sandwich_fills[idx_inf] = sw_fill
+            _pdf_draw_sandwich_hatch(c, x_a, y_a, x_b, y_b, fill_hex=sw_fill)
 
-            if pt_t == 2:
-                sashes.setdefault((p.get("RAMAID"), p.get("OBJID")), []).append((p, pts))
-            elif pt_t == 3 and not is_shpr and "порог" not in mlow and "штульп" not in mlow:
-                xs_i = [v[0] for v in pts]; ys_i = [v[1] for v in pts]
-                if (max(xs_i) - min(xs_i)) >= (max(ys_i) - min(ys_i)):
-                    imposts_y.append((min(ys_i) + max(ys_i)) / 2.0)
-                else:
-                    imposts_x.append((min(xs_i) + max(xs_i)) / 2.0)
-
-    for _sk, sbars in sashes.items():
-        sxs = [v[0] for _, pts in sbars for v in pts]
-        sys_ = [v[1] for _, pts in sbars for v in pts]
-        sx0, sx1 = min(sxs) + 55.0, max(sxs) - 55.0
-        sy0, sy1 = min(sys_) + 55.0, max(sys_) - 55.0
-        if sx1 <= sx0 or sy1 <= sy0:
+        if not (show_names or show_sp_dims):
             continue
-        handle_side = "Л"
-        for p, _ in sbars:
-            if _to_int(p.get("RUCHKA")) != 0:
-                handle_side = clean_str(p.get("ORIENT")).upper() or "Л"
+        cell_w, cell_h = x_b - x_a, y_b - y_a
+        if cell_w < 16.0 or cell_h < 11.0:
+            continue
+
+        lines = []
+        if show_names:
+            sp_l = clean_str(inf.get("spname") or inf.get("label")).lstrip("*").strip()
+            if sp_l:
+                lines.append(sp_l)
+            col_l = clean_str(inf.get("colorname"))
+            if col_l and col_l.lower() not in sp_l.lower():
+                lines.append(col_l)
+        if show_sp_dims:
+            lv, hv = _to_float(inf.get("l_mm")), _to_float(inf.get("h_mm"))
+            if lv > 0 and hv > 0:
+                lines.append(f"{round(lv):.0f} × {round(hv):.0f}")
+        if not lines:
+            continue
+
+        fn_b = _pick_rl_font(bold=True)
+        # Подбираем размер шрифта так, чтобы текст целиком помещался внутри светового проёма
+        short_l = clean_str(inf.get("short_label"))
+        cand_lists = [lines]
+        if short_l and (len(lines) > 1 or len(lines[0]) > len(short_l)):
+            cand_lists.append([short_l])
+
+        chosen = None
+        for clines in cand_lists:
+            fs_try = min(6.0, cell_h / (len(clines) * 1.45))
+            while fs_try >= 3.6:
+                fitted = [_fit_text_rl(ln, fn_b, fs_try, cell_w - 4.0) for ln in clines]
+                max_tw = max((pdfmetrics.stringWidth(ln, fn_b, fs_try) for ln in fitted), default=0.0)
+                lh = fs_try * 1.22
+                tot_th = lh * len(fitted)
+                if max_tw <= cell_w - 3.5 and tot_th <= cell_h - 3.0 and all(fitted):
+                    chosen = (fs_try, fitted, max_tw, lh, tot_th)
+                    break
+                fs_try -= 0.4
+            if chosen is not None:
                 break
-        c.setStrokeColor(rl_colors.HexColor("#334155"))
-        c.setLineWidth(0.55)
-        c.setDash(3, 2)
-        p_bl = to_pt(sx0, sy0); p_br = to_pt(sx1, sy0)
-        p_tl = to_pt(sx0, sy1); p_tr = to_pt(sx1, sy1)
-        p_tm = to_pt((sx0 + sx1) / 2.0, sy1)
-        c.line(p_bl[0], p_bl[1], p_tm[0], p_tm[1])
-        c.line(p_br[0], p_br[1], p_tm[0], p_tm[1])
-        if handle_side == "П":
-            p_hm = to_pt(sx1, (sy0 + sy1) / 2.0)
-            c.line(p_tl[0], p_tl[1], p_hm[0], p_hm[1])
-            c.line(p_bl[0], p_bl[1], p_hm[0], p_hm[1])
-            hx, hy = to_pt(max(sxs) - 25.0, (sy0 + sy1) / 2.0)
-        else:
-            p_hm = to_pt(sx0, (sy0 + sy1) / 2.0)
-            c.line(p_tr[0], p_tr[1], p_hm[0], p_hm[1])
-            c.line(p_br[0], p_br[1], p_hm[0], p_hm[1])
-            hx, hy = to_pt(min(sxs) + 25.0, (sy0 + sy1) / 2.0)
-        c.setDash()
-        c.setFillColor(rl_colors.black)
-        c.rect(hx - 1.5, hy - 4.0, 3.0, 8.0, stroke=1, fill=1)
 
-    if elem.get("show_names", True) or elem.get("show_sp_dims", True):
-        infills = geom.get("infills") or []
-        if infills:
-            c.setFont(_pick_rl_font(bold=True), 6.2)
-            c.setFillColor(rl_colors.HexColor("#0f172a"))
-            n_inf = len(infills)
-            for i_inf, inf in enumerate(infills):
-                cx = ox + span_x * sc * ((i_inf + 0.5) / n_inf)
-                cy = oy + span_y * sc * 0.55
-                sp_txt = clean_str(inf.get("SPNAME")).lstrip("*").strip()
-                dim_txt = f"{_fmt_num(inf.get('L'), 0)}×{_fmt_num(inf.get('H'), 0)}"
-                if elem.get("show_names", True) and sp_txt:
-                    c.drawCentredString(cx, cy + 3.5, sp_txt[:18])
-                if elem.get("show_sp_dims", True) and _to_float(inf.get("L")) > 0:
-                    c.drawCentredString(cx, cy - 4.0, dim_txt)
+        if chosen is None:
+            continue
 
-    if show_dims:
-        c.setStrokeColor(rl_colors.HexColor("#334155"))
-        c.setFillColor(rl_colors.HexColor("#0f172a"))
-        c.setLineWidth(0.5)
-        c.setFont(_pick_rl_font(bold=True), 6.8)
-        dy = oy - 9.0
-        c.line(ox, dy, ox + span_x * sc, dy)
-        c.line(ox, oy - 1.5, ox, dy - 2.0)
-        c.line(ox + span_x * sc, oy - 1.5, ox + span_x * sc, dy - 2.0)
-        c.drawCentredString(ox + span_x * sc / 2.0, dy - 6.5, f"{round(span_x):.0f}")
-        dx = ox - 9.0
-        c.line(dx, oy, dx, oy + span_y * sc)
-        c.line(ox - 1.5, oy, dx - 2.0, oy)
-        c.line(ox - 1.5, oy + span_y * sc, dx - 2.0, oy + span_y * sc)
+        fs_b, fitted, max_tw, lh, tot_th = chosen
+        cx = (x_a + x_b) / 2.0
+        cy = (y_a + y_b) / 2.0
+        prepared_badges.append({
+            "cx": cx, "cy": cy, "fs": fs_b, "fitted": fitted, "lh": lh, "tot_th": tot_th,
+        })
+
+        # Подложку рисуем ТОЛЬКО для сэндвича и СТРОГО ДО профилей/штапиков (никогда не затирает штапик!)
+        if inf.get("kind") == "sandwich":
+            px0 = max(x_a + 1.0, cx - max_tw / 2.0 - 1.5)
+            py0 = max(y_a + 1.0, cy - tot_th / 2.0 - 1.0)
+            px1 = min(x_b - 1.0, cx + max_tw / 2.0 + 1.5)
+            py1 = min(y_b - 1.0, cy + tot_th / 2.0 + 1.0)
+            if px1 > px0 and py1 > py0:
+                c.saveState()
+                c.setFillColor(_parse_hex_color(sandwich_fills.get(idx_inf, "#ffffff"), rl_colors.white))
+                c.rect(px0, py0, px1 - px0, py1 - py0, stroke=0, fill=1)
+                c.restoreState()
+
+    # 3. Профили: рамы/пороги -> импосты/штульпы/шпросы -> створки
+    prof_lw = 0.55
+    for target_pt in (1, 3, 2):
+        for p, poly, _base in parsed:
+            if _to_int(p.get("PROFILTYPE")) != target_pt:
+                continue
+            mname = clean_str(p.get("MATNAME")).lower()
+            is_shpr = _fb_is_shpros_name(mname)
+            if target_pt == 1 and "порог" in mname:
+                fill_col = "#94a3b8"
+            else:
+                fill_col = _fb_resolve_pale_color(p.get("MATCOLOR"), kon_color_fallback)
+            pts_pt = [to_pt(*pt) for pt in poly]
+            _pdf_draw_poly(c, pts_pt, fill_col, "#1e293b", lw=0.38 if is_shpr else prof_lw)
+
+    # 3.1. Штапики (PROFILTYPE=5) поверх стекла/сэндвича
+    for bp in bead_parts:
+        poly = _fb_parse_pts(bp.get("GEOMETRY")) or _fb_parse_pts(bp.get("GEOMETRYB"))
+        if not poly:
+            continue
+        fill_col = _fb_resolve_pale_color(bp.get("MATCOLOR"), kon_color_fallback)
+        _pdf_draw_poly(c, [to_pt(*pt) for pt in poly], fill_col, "#1e293b", lw=0.4)
+
+    # 4. Створки: линии открывания (#2563eb), ручки, замки, петли
+    sashes: dict[tuple, list] = {}
+    for p, poly, base in parsed:
+        if _to_int(p.get("PROFILTYPE")) == 2:
+            sashes.setdefault((p.get("RAMAID"), p.get("OBJID")), []).append((p, poly, base))
+
+    sash_entries, door_sash_count = [], 0
+    for _skey, sash_bars in sashes.items():
+        open_info = handle_bar = fallback_open_type = None
+        for p, poly, base in sash_bars:
+            cd_base = clean_str(p.get("CODE_DETAL")).split()[0] if clean_str(p.get("CODE_DETAL")) else ""
+            if isinstance(openings, dict) and cd_base in openings:
+                open_info = openings[cd_base]
+            if clean_str(p.get("RUCHKA")) not in ("", "0", "0.0", "False"):
+                handle_bar = (p, poly, base)
+            if p.get("OPENTYPE") not in (None, "", "\\N"):
+                try:
+                    fallback_open_type = int(p.get("OPENTYPE"))
+                except Exception:
+                    pass
+        is_door = (
+            _cp_mod._is_door_sash(sash_bars, open_info)
+            if _cp_mod is not None
+            else any(any(tok in clean_str(p.get("MATNAME")).lower() for tok in ("двер", "т118", "t118", "т94", "t94")) for p, _, _ in sash_bars)
+        )
+        if is_door:
+            door_sash_count += 1
+        sash_entries.append((sash_bars, open_info, handle_bar, fallback_open_type, is_door))
+
+    base3_hinges_per_door = (
+        max(2, int(round(door_hinges_base3 / door_sash_count)))
+        if (door_sash_count > 0 and door_hinges_base3 > 0) else 0
+    )
+
+    for sash_bars, open_info, handle_bar, fallback_open_type, is_door in sash_entries:
+        s_xs = [pt[0] for _, poly, _ in sash_bars for pt in poly]
+        s_ys = [pt[1] for _, poly, _ in sash_bars for pt in poly]
+        if not s_xs or not s_ys:
+            continue
+        sx_min, sx_max, sy_min, sy_max = min(s_xs), max(s_xs), min(s_ys), max(s_ys)
+        ux, uy = sorted({round(x, 1) for x in s_xs}), sorted({round(y, 1) for y in s_ys})
+        ix0, ix1 = (ux[1], ux[-2]) if len(ux) >= 4 else (sx_min + 55.0, sx_max - 55.0)
+        iy0, iy1 = (uy[1], uy[-2]) if len(uy) >= 4 else (sy_min + 55.0, sy_max - 55.0)
+
+        tname = (open_info or {}).get("type", "")
+        napr = (open_info or {}).get("napr", "")
+        if not tname and (fallback_open_type or handle_bar):
+            if fallback_open_type == 4:
+                tname = "О"
+            else:
+                tname = "П"
+                if fallback_open_type == 2 or (handle_bar and clean_str(handle_bar[0].get("ORIENT")).upper() == "Л"):
+                    napr = "Пр"
+                elif fallback_open_type == 1 or (handle_bar and clean_str(handle_bar[0].get("ORIENT")).upper() == "П"):
+                    napr = "Лв"
+
         c.saveState()
-        c.translate(dx - 2.5, oy + span_y * sc / 2.0)
-        c.rotate(90)
-        c.drawCentredString(0, 0, f"{round(span_y):.0f}")
+        c.setStrokeColor(rl_colors.HexColor("#2563eb"))
+        c.setLineWidth(0.55)
+        if tname in ("П", "ПО", "П/О"):
+            if napr == "Пр":
+                a, b, d = to_pt(ix1, iy0), to_pt(ix0, (iy0 + iy1) / 2.0), to_pt(ix1, iy1)
+                c.line(a[0], a[1], b[0], b[1]); c.line(b[0], b[1], d[0], d[1])
+            elif napr == "Лв":
+                a, b, d = to_pt(ix0, iy0), to_pt(ix1, (iy0 + iy1) / 2.0), to_pt(ix0, iy1)
+                c.line(a[0], a[1], b[0], b[1]); c.line(b[0], b[1], d[0], d[1])
+        if tname in ("ПО", "П/О", "О"):
+            a, b, d = to_pt(ix0, iy0), to_pt((ix0 + ix1) / 2.0, iy1), to_pt(ix1, iy0)
+            c.line(a[0], a[1], b[0], b[1]); c.line(b[0], b[1], d[0], d[1])
         c.restoreState()
 
-        if elem.get("show_impost_dims", True):
-            c.setFont(_pick_rl_font(), 6.0)
-            c.setFillColor(rl_colors.HexColor("#0f766e"))
-            for ix in sorted(set(round(v) for v in imposts_x))[:3]:
-                ix_pt = ox + (ix - min_x) * sc
-                c.line(ix_pt, oy - 1.0, ix_pt, dy + 2.0)
-                c.drawCentredString((ox + ix_pt) / 2.0, oy - 5.5, f"{round(ix - min_x):.0f}")
+        if handle_bar:
+            hp, hpoly, _hb = handle_bar
+            px_h, py_h = to_pt(
+                sum(pt[0] for pt in hpoly) / len(hpoly),
+                sum(pt[1] for pt in hpoly) / len(hpoly),
+            )
+            scx_pt, scy_pt = to_pt((sx_min + sx_max) / 2.0, (sy_min + sy_max) / 2.0)
+            is_h_handle = clean_str(hp.get("ORIENT2")).upper() == "H"
+            _pdf_draw_handle(c, px_h, py_h, scx_pt, scy_pt, is_horizontal=is_h_handle, is_door=is_door, pt_per_mm=sc)
+
+        hinge_seg = None
+        if _cp_mod is not None:
+            try:
+                hinge_seg = _cp_mod._find_hinge_segment(sash_bars, handle_bar, tname, napr, sx_min, sx_max, sy_min, sy_max)
+            except Exception:
+                hinge_seg = None
+        if hinge_seg:
+            if is_door:
+                h_cnt = base3_hinges_per_door
+                if h_cnt <= 0 and open_info:
+                    m_h = re.search(r"(\d+)\s*шт", clean_str(open_info.get("name")).lower())
+                    if m_h:
+                        h_cnt = max(2, int(m_h.group(1)))
+                h_cnt = h_cnt if h_cnt > 0 else 3
+            else:
+                h_cnt = 2
+            _pdf_draw_hinges(c, to_pt(*hinge_seg[0]), to_pt(*hinge_seg[1]), h_cnt, is_door, pt_per_mm=sc)
+
+    # 5. Надписи заполнений (прозрачный текст без белой/цветной плашки — не затирает штапики и профили!)
+    if prepared_badges:
+        fn_b = _pick_rl_font(bold=True)
+        c.saveState()
+        c.setFillColor(rl_colors.HexColor("#0f172a"))
+        for bdg in prepared_badges:
+            c.setFont(fn_b, bdg["fs"])
+            cx, cy, lh, tot_th = bdg["cx"], bdg["cy"], bdg["lh"], bdg["tot_th"]
+            for li, ln in enumerate(bdg["fitted"]):
+                ly = cy + tot_th / 2.0 - (li + 0.82) * lh
+                c.drawCentredString(cx, ly, ln)
+        c.restoreState()
+
+    # 6. Все размерные линии строго СНАРУЖИ чертежа (слева, справа, снизу, сверху)
+    if show_dims:
+        x0_p, y0_p = to_pt(min_x, min_y)
+        x1_p, y1_p = to_pt(max_x, max_y)
+
+        c.saveState()
+        # 6.1. ЛЕВАЯ сторона (левые импосты + общий габарит высоты)
+        outer_x = x0_p - 8.5 - left_tier_cnt * tier_step
+        c.setStrokeColor(rl_colors.HexColor("#94a3b8"))
+        c.setLineWidth(0.4)
+        c.line(x0_p - 1.5, y0_p, outer_x - 2.0, y0_p)
+        c.line(x0_p - 1.5, y1_p, outer_x - 2.0, y1_p)
+
+        for item in left_dims:
+            dim_x = x0_p - 8.5 - item["tier"] * tier_step
+            _, ay_p = to_pt(min_x, item["axis"])
+            _, oy_p = to_pt(min_x, item["origin"])
+            col = "#1d4ed8" if item["kind"] == "frame" else "#0f766e"
+            c.setStrokeColor(rl_colors.HexColor("#94a3b8"))
+            c.setLineWidth(0.35)
+            c.line(x0_p - 1.2, ay_p, dim_x - 1.8, ay_p)
+            if abs(item["origin"] - min_y) > 1.0:
+                c.line(x0_p - 1.2, oy_p, dim_x - 1.8, oy_p)
+            c.setStrokeColor(_parse_hex_color(col))
+            c.setLineWidth(0.55)
+            c.line(dim_x, ay_p, dim_x, oy_p)
+            _pdf_draw_dim_label(c, dim_x, (oy_p + ay_p) / 2.0, f"{round(item['dist']):.0f}", color_hex=col, angle=90, fs=5.2)
+
+        c.setStrokeColor(rl_colors.HexColor("#334155"))
+        c.setLineWidth(0.65)
+        c.line(outer_x, y0_p, outer_x, y1_p)
+        _pdf_draw_dim_label(c, outer_x, (y0_p + y1_p) / 2.0, f"{round(span_y):.0f}", color_hex="#0f172a", angle=90, fs=5.8)
+
+        # 6.2. ПРАВАЯ сторона (правые и вынесенные импосты / створочные импосты)
+        for item in right_dims:
+            dim_x = x1_p + 8.5 + item["tier"] * tier_step
+            _, ay_p = to_pt(max_x, item["axis"])
+            _, oy_p = to_pt(max_x, item["origin"])
+            col = "#1d4ed8" if item["kind"] == "frame" else "#0f766e"
+            c.setStrokeColor(rl_colors.HexColor("#94a3b8"))
+            c.setLineWidth(0.35)
+            c.line(x1_p + 1.2, ay_p, dim_x + 1.8, ay_p)
+            c.line(x1_p + 1.2, oy_p, dim_x + 1.8, oy_p)
+            c.setStrokeColor(_parse_hex_color(col))
+            c.setLineWidth(0.55)
+            c.line(dim_x, ay_p, dim_x, oy_p)
+            _pdf_draw_dim_label(c, dim_x, (oy_p + ay_p) / 2.0, f"{round(item['dist']):.0f}", color_hex=col, angle=90, fs=5.2)
+
+        # 6.3. НИЖНЯЯ сторона (вертикальные импосты + общий габарит ширины)
+        outer_y = y0_p - 8.5 - bottom_tier_cnt * tier_step
+        c.setStrokeColor(rl_colors.HexColor("#94a3b8"))
+        c.setLineWidth(0.4)
+        c.line(x0_p, y0_p - 1.5, x0_p, outer_y - 2.0)
+        c.line(x1_p, y0_p - 1.5, x1_p, outer_y - 2.0)
+
+        for item in bottom_dims:
+            dim_y = y0_p - 8.5 - item["tier"] * tier_step
+            ax_p, _ = to_pt(item["axis"], min_y)
+            ox_p, _ = to_pt(item["origin"], min_y)
+            col = "#1d4ed8" if item["kind"] == "frame" else "#0f766e"
+            c.setStrokeColor(rl_colors.HexColor("#94a3b8"))
+            c.setLineWidth(0.35)
+            c.line(ax_p, y0_p - 1.2, ax_p, dim_y - 1.8)
+            if abs(item["origin"] - min_x) > 1.0:
+                c.line(ox_p, y0_p - 1.2, ox_p, dim_y - 1.8)
+            c.setStrokeColor(_parse_hex_color(col))
+            c.setLineWidth(0.55)
+            c.line(ox_p, dim_y, ax_p, dim_y)
+            _pdf_draw_dim_label(c, (ox_p + ax_p) / 2.0, dim_y, f"{round(item['dist']):.0f}", color_hex=col, angle=0, fs=5.2)
+
+        c.setStrokeColor(rl_colors.HexColor("#334155"))
+        c.setLineWidth(0.65)
+        c.line(x0_p, outer_y, x1_p, outer_y)
+        _pdf_draw_dim_label(c, (x0_p + x1_p) / 2.0, outer_y, f"{round(span_x):.0f}", color_hex="#0f172a", angle=0, fs=5.8)
+
+        # 6.4. ВЕРХНЯЯ сторона (вертикальные импосты в верхней зоне / фрамугах)
+        for item in top_dims:
+            dim_y = y1_p + 8.5 + item["tier"] * tier_step
+            ax_p, _ = to_pt(item["axis"], max_y)
+            ox_p, _ = to_pt(item["origin"], max_y)
+            col = "#1d4ed8" if item["kind"] == "frame" else "#0f766e"
+            c.setStrokeColor(rl_colors.HexColor("#94a3b8"))
+            c.setLineWidth(0.35)
+            c.line(ax_p, y1_p + 1.2, ax_p, dim_y + 1.8)
+            c.line(ox_p, y1_p + 1.2, ox_p, dim_y + 1.8)
+            c.setStrokeColor(_parse_hex_color(col))
+            c.setLineWidth(0.55)
+            c.line(ox_p, dim_y, ax_p, dim_y)
+            _pdf_draw_dim_label(c, (ox_p + ax_p) / 2.0, dim_y, f"{round(item['dist']):.0f}", color_hex=col, angle=0, fs=5.2)
+        c.restoreState()
 
     c.restoreState()
 
 
 def _draw_glass_sheet_vector_pdf(c, sheet: Optional[dict], x_pt: float, y_bot_pt: float, w_pt: float, h_pt: float):
-    """Рисует векторную карту раскроя листа стекла с заготовками и арфой."""
     c.saveState()
     if not sheet:
         c.setStrokeColor(rl_colors.HexColor("#94a3b8"))
@@ -1938,10 +2536,16 @@ def _draw_glass_sheet_vector_pdf(c, sheet: Optional[dict], x_pt: float, y_bot_pt
     c.restoreState()
 
 
-def render_form_to_pdf(form_def: dict[str, Any], context: dict[str, Any], out_pdf_path: str) -> int:
+def render_form_to_pdf(
+    form_def: dict[str, Any],
+    context: dict[str, Any],
+    out_pdf_path: str,
+    layout_boxes_out: Optional[list[dict[str, Any]]] = None,
+) -> int:
     """
     Рендерит печатную форму (form_def) в векторный PDF по данным context.
-    Возвращает количество сгенерированных страниц.
+    Если передан список `layout_boxes_out`, заполняет его координатами (в мм от края страницы)
+    каждого отрисованного элемента для интерактивного выделения и перемещения мышью.
     """
     if not HAS_REPORTLAB:
         raise RuntimeError("Для генерации PDF требуется библиотека reportlab.")
@@ -1964,6 +2568,9 @@ def render_form_to_pdf(form_def: dict[str, Any], context: dict[str, Any], out_pd
     usable_h_mm = max(10.0, h_mm - mt - mb)
     usable_w_mm = max(10.0, w_mm - ml - mr)
 
+    if layout_boxes_out is not None:
+        layout_boxes_out.clear()
+
     c = rl_canvas.Canvas(str(out_pdf_path), pagesize=(page_w_pt, page_h_pt))
     c.setTitle(clean_str(form_def.get("name")) or "Печатная форма")
 
@@ -1979,6 +2586,22 @@ def render_form_to_pdf(form_def: dict[str, Any], context: dict[str, Any], out_pd
         "counter": 0,
         "block_stack": [],
     }
+
+    def _record_box(elem_idx: int, etype: str, x_mm: float, y_mm: float, bw_mm: float, bh_mm: float):
+        if layout_boxes_out is None:
+            return
+        layout_boxes_out.append({
+            "elem_idx": elem_idx,
+            "page": state["page_num"] - 1,
+            "page_w_mm": w_mm,
+            "page_h_mm": h_mm,
+            "x_mm": ml + x_mm,
+            "y_mm": mt + y_mm,
+            "w_mm": max(4.0, bw_mm),
+            "h_mm": max(3.0, bh_mm),
+            "etype": etype,
+            "resizable": etype in ("label", "drawable", "image", "line"),
+        })
 
     def _draw_page_header():
         if show_page_nums and mt >= 6.0:
@@ -2014,7 +2637,7 @@ def render_form_to_pdf(form_def: dict[str, Any], context: dict[str, Any], out_pd
         y_mm = (state["cur_y"] + ey) if ym == "cur" else (state["origin_y"] + ey)
         return x_mm, y_mm
 
-    def _get_table_rows(source: str, scope_vars: dict[str, Any], cur_item: Optional[dict]) -> list[dict]:
+    def _get_table_rows(source: str, cur_item: Optional[dict]) -> list[dict]:
         cycles = context.get("cycles") or {}
         if source == "KON_FURN_INFILL":
             if cur_item and "_furn_infill_rows" in cur_item:
@@ -2052,11 +2675,11 @@ def render_form_to_pdf(form_def: dict[str, Any], context: dict[str, Any], out_pd
             ]
         return []
 
-    def _render_sequence(elems: list[dict], scope_vars: dict[str, Any], cur_item: Optional[dict] = None):
+    def _render_sequence(indexed_elems: list[tuple[int, dict]], scope_vars: dict[str, Any], cur_item: Optional[dict] = None):
         i = 0
-        n = len(elems)
+        n = len(indexed_elems)
         while i < n:
-            elem = elems[i]
+            orig_idx, elem = indexed_elems[i]
             etype = elem.get("type", "")
 
             if etype == "cycle_start":
@@ -2065,16 +2688,16 @@ def render_form_to_pdf(form_def: dict[str, Any], context: dict[str, Any], out_pd
                 j = i + 1
                 end_elem = {}
                 while j < n:
-                    t_j = elems[j].get("type")
+                    t_j = indexed_elems[j][1].get("type")
                     if t_j == "cycle_start":
                         depth += 1
                     elif t_j == "cycle_end":
                         depth -= 1
                         if depth == 0:
-                            end_elem = elems[j]
+                            end_elem = indexed_elems[j][1]
                             break
                     j += 1
-                body = elems[i + 1:j]
+                body = indexed_elems[i + 1:j]
                 items = list((context.get("cycles") or {}).get(cycle_code) or [])
 
                 grid_h = bool(elem.get("grid_h"))
@@ -2175,6 +2798,7 @@ def render_form_to_pdf(form_def: dict[str, Any], context: dict[str, Any], out_pd
                 py = _top_mm_to_pdf_y(y_mm + h_line / 2.0)
                 c.line((ml + x_mm) * RL_MM, py, (ml + x_mm + w_line) * RL_MM, py)
                 c.restoreState()
+                _record_box(orig_idx, etype, x_mm, y_mm, w_line, max(2.5, h_line))
                 if elem.get("advance_y", True):
                     state["cur_y"] = max(state["cur_y"], y_mm + h_line)
 
@@ -2208,6 +2832,7 @@ def render_form_to_pdf(form_def: dict[str, Any], context: dict[str, Any], out_pd
                     c.drawString(x_left_pt, y_base, txt_fit)
                 c.restoreState()
 
+                _record_box(orig_idx, etype, x_mm, y_mm, w_box, h_box)
                 if elem.get("advance_y", True):
                     state["cur_y"] = max(state["cur_y"], y_mm + h_box)
                 if elem.get("advance_x", False):
@@ -2234,13 +2859,14 @@ def render_form_to_pdf(form_def: dict[str, Any], context: dict[str, Any], out_pd
                     c.setFont(_pick_rl_font(), 7.0)
                     c.drawCentredString(x_pt + w_box * RL_MM / 2.0, y_bot + h_box * RL_MM / 2.0, "Рисунок")
                     c.restoreState()
+                _record_box(orig_idx, etype, x_mm, y_mm, w_box, h_box)
                 if elem.get("advance_y", True):
                     state["cur_y"] = max(state["cur_y"], y_mm + h_box)
 
             elif etype == "drawable":
                 dvar = clean_str(elem.get("var_name", "IZDCUR")).upper()
-                w_box = max(12.0, _to_float(elem.get("width"), 75.0))
-                h_box = max(8.0, _to_float(elem.get("height"), 55.0))
+                w_box = max(12.0, _to_float(elem.get("width"), 84.0))
+                h_box = max(8.0, _to_float(elem.get("height"), 68.0))
                 _ensure_space(h_box)
                 x_mm, y_mm = _resolve_xy(elem)
                 x_pt = (ml + x_mm) * RL_MM
@@ -2267,18 +2893,20 @@ def render_form_to_pdf(form_def: dict[str, Any], context: dict[str, Any], out_pd
                         c.setFont(_pick_rl_font(), 7.5)
                         c.drawString(x_pt, y_bot + 2.0, f"||{bc_val}||")
 
+                _record_box(orig_idx, etype, x_mm, y_mm, w_box, h_box)
                 if elem.get("advance_y", True):
                     state["cur_y"] = max(state["cur_y"], y_mm + h_box)
 
             elif etype == "table":
                 src_code = elem.get("source", "KON_FURN_INFILL")
                 cols = elem.get("columns") or DEFAULT_TABLE_COLUMNS.get(src_code) or []
-                t_rows = _get_table_rows(src_code, scope_vars, cur_item)
+                t_rows = _get_table_rows(src_code, cur_item)
                 if cols and t_rows:
                     row_h = max(3.6, _to_float(elem.get("row_height"), 4.8))
                     fs = max(6.0, _to_float(elem.get("font_size"), 8.0))
                     show_hdr = bool(elem.get("show_header", True))
                     x_mm, y_mm = _resolve_xy(elem)
+                    tot_w_tbl = sum(max(6.0, _to_float(col.get("width_mm"), 20.0)) for col in cols)
 
                     def _draw_tbl_header(y_cur_mm: float) -> float:
                         if not show_hdr:
@@ -2305,6 +2933,8 @@ def render_form_to_pdf(form_def: dict[str, Any], context: dict[str, Any], out_pd
                         _new_page()
                         x_mm, y_mm = _resolve_xy(elem)
 
+                    tbl_start_page = state["page_num"]
+                    tbl_start_y = y_mm
                     y_run = _draw_tbl_header(y_mm)
                     fn_r = _pick_rl_font(bold=False)
                     for idx_r, r_data in enumerate(t_rows, start=1):
@@ -2341,6 +2971,11 @@ def render_form_to_pdf(form_def: dict[str, Any], context: dict[str, Any], out_pd
                             cx += cw
                         y_run += row_h
 
+                    if state["page_num"] == tbl_start_page:
+                        _record_box(orig_idx, etype, x_mm, tbl_start_y, tot_w_tbl, max(row_h, y_run - tbl_start_y))
+                    else:
+                        _record_box(orig_idx, etype, x_mm, 0.0, tot_w_tbl, max(row_h, y_run))
+
                     if elem.get("advance_y", True):
                         state["cur_y"] = max(state["cur_y"], y_run)
 
@@ -2351,7 +2986,9 @@ def render_form_to_pdf(form_def: dict[str, Any], context: dict[str, Any], out_pd
     root_vars.setdefault("Counter", "0")
     root_vars.setdefault("CycleCounter", "1")
     root_vars["PageNum"] = "1"
-    _render_sequence(form_def.get("elements") or [], root_vars, cur_item=None)
+
+    indexed = list(enumerate(form_def.get("elements") or []))
+    _render_sequence(indexed, root_vars, cur_item=None)
 
     c.save()
     return state["page_num"]

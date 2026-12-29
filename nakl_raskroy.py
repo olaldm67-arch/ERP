@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Модуль 12: nakl_raskroy.py (v7.8 / NAKL7.8-ERP — шпросы исключены из этикеток раскроя ПВХ)
+Модуль 12: nakl_raskroy.py (v7.9 / NAKL7.9-ERP — шпросы исключены из этикеток раскроя ПВХ)
 Движок термоэтикеток (100x35 мм, HPRT LPG4) с чистой векторной генерацией эскизов
 из MySQL (`CCALC`.`BASE7`, `BASE8`, `BASE3`, `BASE6`) и прямой GDI-печатью:
   - контуры рам, порогов, импостов, штульпов, створок и арок (GEOMETRY);
@@ -68,7 +68,7 @@ except ImportError:
     MISSING_DEPS.append("pypdfium2")
 
 
-VERSION = 'NAKL7.8-ERP'
+VERSION = 'NAKL7.9-ERP'
 DEFAULT_PRINTER = 'HPRT LPG4'
 FIXED_WIN_ERP_DIR = Path(r'C:\ERP')
 
@@ -1208,8 +1208,14 @@ def _extract_opening_cells(parsed, bead_parts):
     for (rid, _oid), pts in sorted(beads_by_rama_obj.items(), key=lambda x: (str(x[0][0]), int(x[0][1] or 0))):
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
-        if max(xs) - min(xs) > 40 and max(ys) - min(ys) > 40:
-            cells_by_rama.setdefault(rid, []).append((min(xs), min(ys), max(xs), max(ys)))
+        ox0, ox1, oy0, oy1 = min(xs), max(xs), min(ys), max(ys)
+        w, h = ox1 - ox0, oy1 - oy0
+        if w > 40 and h > 40:
+            ux = sorted({round(x, 1) for x in xs})
+            uy = sorted({round(y, 1) for y in ys})
+            ix0, ix1 = (ux[1], ux[-2]) if (len(ux) >= 4 and 6.0 <= (ux[1] - ux[0]) <= 36.0 and 6.0 <= (ux[-1] - ux[-2]) <= 36.0) else (ox0 + min(18.0, w * 0.14), ox1 - min(18.0, w * 0.14))
+            iy0, iy1 = (uy[1], uy[-2]) if (len(uy) >= 4 and 6.0 <= (uy[1] - uy[0]) <= 36.0 and 6.0 <= (uy[-1] - uy[-2]) <= 36.0) else (oy0 + min(18.0, h * 0.14), oy1 - min(18.0, h * 0.14))
+            cells_by_rama.setdefault(rid, []).append((ix0, iy0, ix1, iy1) if (ix1 - ix0 > 24 and iy1 - iy0 > 24) else (ox0, oy0, ox1, oy1))
 
     rama_ids = sorted({p.get('RAMAID') for p, _, _ in parsed if p.get('RAMAID') is not None}, key=str)
     for rid in rama_ids:
@@ -1784,9 +1790,10 @@ def _pdf_draw_infill_badge(c, x0, y0, x1, y1, kind, label, vert_threshold=4.0):
         try:
             c.translate(cx, text_cy)
             c.rotate(90)
-            c.setFillColor(white)
-            c.setStrokeColor(white)
-            c.rect(-pill_len / 2.0, -pill_thk / 2.0, pill_len, pill_thk, stroke=0, fill=1)
+            if kind == 'sandwich':
+                c.setFillColor(white)
+                c.setStrokeColor(white)
+                c.rect(-pill_len / 2.0, -pill_thk / 2.0, pill_len, pill_thk, stroke=0, fill=1)
             c.setFillColor(black)
             c.setFont(FONT_BOLD, font_sz)
             c.drawCentredString(0.0, -font_sz * 0.33, label)
@@ -1810,9 +1817,10 @@ def _pdf_draw_infill_badge(c, x0, y0, x1, y1, kind, label, vert_threshold=4.0):
     pill_h = txt_h + 0.7 * mm
     c.saveState()
     try:
-        c.setFillColor(white)
-        c.setStrokeColor(white)
-        c.rect(cx - pill_w / 2.0, text_cy - pill_h / 2.0, pill_w, pill_h, stroke=0, fill=1)
+        if kind == 'sandwich':
+            c.setFillColor(white)
+            c.setStrokeColor(white)
+            c.rect(cx - pill_w / 2.0, text_cy - pill_h / 2.0, pill_w, pill_h, stroke=0, fill=1)
         c.setFillColor(black)
         c.setFont(FONT_BOLD, font_sz)
         c.drawCentredString(cx, text_cy - font_sz * 0.33, label)

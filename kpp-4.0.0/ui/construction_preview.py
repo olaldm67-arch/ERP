@@ -275,6 +275,33 @@ def _split_cells_by_imposts(cells, impost_boxes):
     return cur
 
 
+def _compute_bead_inner_box(pts):
+    """Вычисляет чистый внутренний световой проём по точкам штапика (без захода на сам штапик)."""
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    if not xs or not ys:
+        return None
+    ox0, ox1, oy0, oy1 = min(xs), max(xs), min(ys), max(ys)
+    w, h = ox1 - ox0, oy1 - oy0
+    if w <= 40.0 or h <= 40.0:
+        return None
+    ux = sorted({round(x, 1) for x in xs})
+    uy = sorted({round(y, 1) for y in ys})
+    if len(ux) >= 4 and 6.0 <= (ux[1] - ux[0]) <= 36.0 and 6.0 <= (ux[-1] - ux[-2]) <= 36.0:
+        ix0, ix1 = ux[1], ux[-2]
+    else:
+        ins_x = min(18.0, w * 0.14)
+        ix0, ix1 = ox0 + ins_x, ox1 - ins_x
+    if len(uy) >= 4 and 6.0 <= (uy[1] - uy[0]) <= 36.0 and 6.0 <= (uy[-1] - uy[-2]) <= 36.0:
+        iy0, iy1 = uy[1], uy[-2]
+    else:
+        ins_y = min(18.0, h * 0.14)
+        iy0, iy1 = oy0 + ins_y, oy1 - ins_y
+    if ix1 - ix0 <= 24.0 or iy1 - iy0 <= 24.0:
+        return (ox0, oy0, ox1, oy1)
+    return (ix0, iy0, ix1, iy1)
+
+
 def _extract_opening_cells(parsed, bead_parts):
     cells_by_rama, beads_by_rama_obj = {}, {}
     for bp in (bead_parts or []):
@@ -283,9 +310,9 @@ def _extract_opening_cells(parsed, bead_parts):
             beads_by_rama_obj.setdefault((bp.get("RAMAID"), bp.get("OBJID")), []).extend(pts)
 
     for (rid, _oid), pts in sorted(beads_by_rama_obj.items(), key=lambda x: (str(x[0][0]), int(x[0][1] or 0))):
-        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-        if max(xs) - min(xs) > 40 and max(ys) - min(ys) > 40:
-            cells_by_rama.setdefault(rid, []).append((min(xs), min(ys), max(xs), max(ys)))
+        inner = _compute_bead_inner_box(pts)
+        if inner is not None:
+            cells_by_rama.setdefault(rid, []).append(inner)
 
     for rid in sorted({p.get("RAMAID") for p, _, _ in parsed if p.get("RAMAID") is not None}, key=str):
         if cells_by_rama.get(rid):
@@ -367,8 +394,16 @@ def _match_infill_to_cells(cells_by_rama, infill_rows, kolvo_kon=1):
             return 1e6
         if bl <= 0 or bh <= 0:
             return 1e5
-        d_norm = min(abs((cw - 10.0) - bl) + abs((ch - 10.0) - bh), abs(cw - bl) + abs(ch - bh))
-        d_rot = min(abs((cw - 10.0) - bh) + abs((ch - 10.0) - bl), abs(cw - bh) + abs(ch - bl)) + 25.0
+        d_norm = min(
+            abs((cw - 10.0) - bl) + abs((ch - 10.0) - bh),
+            abs(cw - bl) + abs(ch - bh),
+            abs((cw + 26.0) - bl) + abs((ch + 26.0) - bh),
+        )
+        d_rot = min(
+            abs((cw - 10.0) - bh) + abs((ch - 10.0) - bl),
+            abs(cw - bh) + abs(ch - bl),
+            abs((cw + 26.0) - bh) + abs((ch + 26.0) - bl),
+        ) + 25.0
         return min(d_norm, d_rot)
 
     def _assign_group(boxes_with_rid, rows):
@@ -442,6 +477,13 @@ def _assign_dimension_tiers(dims):
 
 
 def _collect_large_dimensions(parsed, min_x, min_y, max_x, max_y):
+    """
+    Собирает все размерные линии строго СНАРУЖИ чертежа (без размеров внутри):
+      - горизонтальные импосты (рамные, створочные и стыки рам) распределяются
+        на ЛЕВУЮ и ПРАВУЮ стороны от чертежа для удобства чтения;
+      - вертикальные импосты (рамные, створочные и стыки рам) — на НИЖНЮЮ (и ВЕРХНЮЮ для фрамуг);
+      - шпросы полностью исключаются.
+    """
     rama_boxes = {}
     for p, poly, _base in parsed:
         if int(p.get("PROFILTYPE") or 0) != 1:
@@ -459,20 +501,6 @@ def _collect_large_dimensions(parsed, min_x, min_y, max_x, max_y):
             b[0], b[1] = min(b[0], min(xs)), min(b[1], min(ys))
             b[2], b[3] = max(b[2], max(xs)), max(b[3], max(ys))
 
-    left_raw, bottom_raw = [], []
-    if len(rama_boxes) > 1:
-        for _rid, (rx0, ry0, _rx1, _ry1) in rama_boxes.items():
-            if min_y + 1.0 < ry0 < max_y - 1.0:
-                left_raw.append({
-                    "origin": min_y, "axis": ry0, "dist": ry0 - min_y,
-                    "origin_x": min_x, "start_x": rx0, "kind": "frame",
-                })
-            if min_x + 1.0 < rx0 < max_x - 1.0:
-                bottom_raw.append({
-                    "origin": min_x, "axis": rx0, "dist": rx0 - min_x,
-                    "origin_y": min_y, "start_y": ry0, "kind": "frame",
-                })
-
     sash_outer_boxes, sashes_by_key = [], {}
     for p, poly, base in parsed:
         if int(p.get("PROFILTYPE") or 0) == 2:
@@ -483,7 +511,20 @@ def _collect_large_dimensions(parsed, min_x, min_y, max_x, max_y):
         if xs and ys:
             sash_outer_boxes.append((rid, oid, min(xs), min(ys), max(xs), max(ys)))
 
-    sash_dims = []
+    horiz_raw, vert_raw = [], []
+    if len(rama_boxes) > 1:
+        for _rid, (rx0, ry0, rx1, ry1) in rama_boxes.items():
+            if min_y + 1.0 < ry0 < max_y - 1.0:
+                horiz_raw.append({
+                    "origin": min_y, "axis": ry0, "dist": ry0 - min_y,
+                    "span_0": rx0, "span_1": rx1, "kind": "frame",
+                })
+            if min_x + 1.0 < rx0 < max_x - 1.0:
+                vert_raw.append({
+                    "origin": min_x, "axis": rx0, "dist": rx0 - min_x,
+                    "span_0": ry0, "span_1": ry1, "kind": "frame",
+                })
+
     for p, poly, base in parsed:
         if int(p.get("PROFILTYPE") or 0) != 3:
             continue
@@ -522,59 +563,84 @@ def _collect_large_dimensions(parsed, min_x, min_y, max_x, max_y):
                     break
 
         if parent_sash is not None:
-            rid, oid, sx0, sy0, sx1, sy1 = parent_sash
+            _rid, _oid, sx0, sy0, sx1, sy1 = parent_sash
             if is_h and (axis_y - sy0) > 1.0:
-                sash_dims.append({
-                    "sash_key": (rid, oid), "orient": "H",
-                    "axis": axis_y, "dist": axis_y - sy0, "sash_box": (sx0, sy0, sx1, sy1),
+                horiz_raw.append({
+                    "origin": sy0, "axis": axis_y, "dist": axis_y - sy0,
+                    "span_0": sx0, "span_1": sx1, "kind": "sash_impost",
                 })
             elif not is_h and (axis_x - sx0) > 1.0:
-                sash_dims.append({
-                    "sash_key": (rid, oid), "orient": "V",
-                    "axis": axis_x, "dist": axis_x - sx0, "sash_box": (sx0, sy0, sx1, sy1),
+                vert_raw.append({
+                    "origin": sx0, "axis": axis_x, "dist": axis_x - sx0,
+                    "span_0": sy0, "span_1": sy1, "kind": "sash_impost",
                 })
         else:
             rbox = rama_boxes.get(p_rid)
             item_x0, item_y0 = (rbox[0], rbox[1]) if rbox else (min_x, min_y)
             if is_h and (axis_y - item_y0) > 1.0:
-                left_raw.append({
+                horiz_raw.append({
                     "origin": item_y0, "axis": axis_y, "dist": axis_y - item_y0,
-                    "origin_x": item_x0, "start_x": span_x0, "kind": "impost",
+                    "span_0": span_x0, "span_1": span_x1, "kind": "impost",
                 })
             elif not is_h and (axis_x - item_x0) > 1.0:
-                bottom_raw.append({
+                vert_raw.append({
                     "origin": item_x0, "axis": axis_x, "dist": axis_x - item_x0,
-                    "origin_y": item_y0, "start_y": span_y0, "kind": "impost",
+                    "span_0": span_y0, "span_1": span_y1, "kind": "impost",
                 })
 
-    def _dedup(raw_list, start_key, orig_perp_key):
+    def _dedup(raw_list):
         out = []
         for item in sorted(
             raw_list,
-            key=lambda d: (round(d["origin"], 0), round(d["axis"], 0), 0 if d["kind"] == "frame" else 1, d[start_key]),
+            key=lambda d: (round(d["origin"], 0), round(d["axis"], 0), 0 if d["kind"] == "frame" else 1),
         ):
             if out and abs(item["origin"] - out[-1]["origin"]) <= 1.0 and abs(item["axis"] - out[-1]["axis"]) <= 1.0:
-                out[-1][start_key] = min(out[-1][start_key], item[start_key])
-                out[-1][orig_perp_key] = min(out[-1][orig_perp_key], item[orig_perp_key])
+                out[-1]["span_0"] = min(out[-1]["span_0"], item["span_0"])
+                out[-1]["span_1"] = max(out[-1]["span_1"], item["span_1"])
                 if item["kind"] == "frame":
                     out[-1]["kind"] = "frame"
             else:
                 out.append(dict(item))
         return out
 
-    left_dims, left_tier_cnt = _assign_dimension_tiers(_dedup(left_raw, "start_x", "origin_x"))
-    bottom_dims, bottom_tier_cnt = _assign_dimension_tiers(_dedup(bottom_raw, "start_y", "origin_y"))
+    left_raw, right_raw, center_h = [], [], []
+    for item in _dedup(horiz_raw):
+        dist_l = max(0.0, item["span_0"] - min_x)
+        dist_r = max(0.0, max_x - item["span_1"])
+        if dist_r < dist_l - 8.0:
+            right_raw.append(item)
+        elif dist_l < dist_r - 8.0:
+            left_raw.append(item)
+        else:
+            center_h.append(item)
 
-    sash_dims.sort(key=lambda d: (str(d["sash_key"]), d["orient"], d["axis"]))
-    dedup_sash = []
-    for item in sash_dims:
-        if (dedup_sash and dedup_sash[-1]["sash_key"] == item["sash_key"]
-                and dedup_sash[-1]["orient"] == item["orient"]
-                and abs(dedup_sash[-1]["axis"] - item["axis"]) <= 1.0):
-            continue
-        dedup_sash.append(item)
+    for item in sorted(center_h, key=lambda d: (d["dist"], d["origin"])):
+        _, l_tiers = _assign_dimension_tiers(left_raw + [item])
+        _, r_tiers = _assign_dimension_tiers(right_raw + [item])
+        if (r_tiers < l_tiers) or (r_tiers == l_tiers and len(right_raw) <= len(left_raw)):
+            right_raw.append(item)
+        else:
+            left_raw.append(item)
 
-    return left_dims, left_tier_cnt, bottom_dims, bottom_tier_cnt, dedup_sash
+    bottom_raw, top_raw = [], []
+    for item in _dedup(vert_raw):
+        dist_b = max(0.0, item["span_0"] - min_y)
+        dist_t = max(0.0, max_y - item["span_1"])
+        if dist_t < dist_b - 8.0:
+            top_raw.append(item)
+        else:
+            bottom_raw.append(item)
+
+    left_dims, left_tier_cnt = _assign_dimension_tiers(left_raw)
+    right_dims, right_tier_cnt = _assign_dimension_tiers(right_raw)
+    bottom_dims, bottom_tier_cnt = _assign_dimension_tiers(bottom_raw)
+    top_dims, top_tier_cnt = _assign_dimension_tiers(top_raw)
+    return (
+        left_dims, left_tier_cnt,
+        right_dims, right_tier_cnt,
+        bottom_dims, bottom_tier_cnt,
+        top_dims, top_tier_cnt,
+    )
 
 
 # ================== ЗАГРУЗКА ДАННЫХ ИЗ MYSQL (PYMYSQL) ==================
@@ -1035,54 +1101,107 @@ def _canvas_draw_sandwich_hatch(canvas, x0, y0, x1, y1, fill_color="#f1f5f9"):
         s += step
 
 
+def _compact_sp_short_label(spname: str, kind: Optional[str]) -> str:
+    s = clean_str(spname).lstrip("*").strip()
+    s_low = s.lower()
+    if kind == "sandwich":
+        m_th = re.search(r"\b(10|16|20|24|28|32|36|40|44)\b", s_low)
+        return f"СД{m_th.group(1)}" if m_th else "СД"
+    m_k = re.search(r"-?\s*([123])\s*к\b", s_low)
+    kam = f"{m_k.group(1)}К" if m_k else ("2К" if s.count("-") >= 4 else "1К")
+    m_th = re.match(r"(\d{2})\b", s)
+    prefix = f"{m_th.group(1)}-" if m_th else ""
+    suf = ""
+    if re.search(r"(?:солар|solar|(?:\d|\s)сол(?:\.|[^а-яё]|$))", s_low):
+        suf += "-S"
+    if re.search(r"(?:энерго|low-?e|\d+i\b)", s_low):
+        suf += "-I"
+    return f"{prefix}{kam}{suf}"
+
+
 def _canvas_draw_infill_badge(canvas, x0, y0, x1, y1, infill_info, sandwich_bg="#ffffff"):
+    """
+    Отрисовка наименования СП / сэндвича строго внутри светового проёма:
+      - для стеклопакетов (kind == 'glass') НЕ рисуется непрозрачная подложка,
+        чтобы текст никогда не затирал штапики, арочные рамы, импосты и шпросы;
+      - для сэндвича подложка ограничена проёмом и опускается строго под слой 'struct_fg';
+      - на узких/арочных проёмах шрифт уменьшается до 5 pt и при необходимости переходит
+        к краткому виду, не выходя на штапики.
+    """
     bw, bh = x1 - x0, y1 - y0
     kind = infill_info.get("kind")
     large_lines = infill_info.get("large_lines") or []
-    if bw < 28 or bh < 22 or not large_lines:
+    if bw < 26 or bh < 20 or not large_lines:
         return
 
     cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
-    max_txt_w = max(24, int(bw - 10))
-    max_txt_h = max(18, int(bh - 8))
-    full_text = "\n".join(large_lines)
+    max_txt_w = max(20, int(bw - 10))
+    max_txt_h = max(16, int(bh - 8))
 
-    font_sz = 9
-    txt_id = canvas.create_text(
-        cx, cy, text=full_text, width=max_txt_w, justify=tk.CENTER,
-        font=("Segoe UI", font_sz, "bold"), fill="#0f172a",
-    )
-    bbox = canvas.bbox(txt_id)
-    while bbox and font_sz > 6:
-        if (bbox[2] - bbox[0]) <= max_txt_w + 2 and (bbox[3] - bbox[1]) <= max_txt_h:
-            break
-        font_sz -= 1
-        canvas.itemconfigure(txt_id, font=("Segoe UI", font_sz, "bold"))
+    short_lbl = _compact_sp_short_label(infill_info.get("spname") or large_lines[0], kind)
+    dim_line = large_lines[-1] if (len(large_lines) >= 2 and "×" in large_lines[-1]) else ""
+    candidates = ["\n".join(large_lines)]
+    if short_lbl and dim_line:
+        candidates.append(f"{short_lbl}\n{dim_line}")
+    if short_lbl:
+        candidates.append(short_lbl)
+
+    txt_id = None
+    bbox = None
+    fitted = False
+    for cand_idx, cand_text in enumerate(candidates):
+        start_fs = 9 if cand_idx == 0 else 7
+        if txt_id is not None:
+            canvas.delete(txt_id)
+        font_sz = start_fs
+        txt_id = canvas.create_text(
+            cx, cy, text=cand_text, width=max_txt_w, justify=tk.CENTER,
+            font=("Segoe UI", font_sz, "bold"), fill="#0f172a",
+        )
         bbox = canvas.bbox(txt_id)
+        while bbox and font_sz > 5:
+            if (bbox[2] - bbox[0]) <= max_txt_w + 1 and (bbox[3] - bbox[1]) <= max_txt_h:
+                break
+            font_sz -= 1
+            canvas.itemconfigure(txt_id, font=("Segoe UI", font_sz, "bold"))
+            bbox = canvas.bbox(txt_id)
+        if bbox and (bbox[2] - bbox[0]) <= bw - 4 and (bbox[3] - bbox[1]) <= bh - 4:
+            fitted = True
+            break
 
-    if not bbox:
+    if not bbox or not fitted:
+        if txt_id is not None:
+            canvas.delete(txt_id)
         return
 
     th = bbox[3] - bbox[1]
-    if kind == "glass" and bh >= th + 26 and bw >= 26:
-        canvas.move(txt_id, 0, 8.0)
-        bbox = canvas.bbox(txt_id)
-        slash_cy = bbox[1] - 8.0
+    if kind == "glass" and bh >= th + 28 and bw >= 28:
         mid_len = min(13.0, max(6.5, min(bw, bh) * 0.14))
-        side_len, gap, inv_sq2 = mid_len * 0.62, max(2.6, mid_len * 0.34), 0.70710678
-        for idx_line, length in ((-1, side_len), (0, mid_len), (1, side_len)):
-            ox = cx + idx_line * gap * inv_sq2
-            oy = slash_cy + idx_line * gap * inv_sq2
-            half = length * 0.5 * inv_sq2
-            canvas.create_line(ox - half, oy + half, ox + half, oy - half, fill="#0f172a", width=1.1)
+        new_top = bbox[1] + 7.0
+        new_bot = bbox[3] + 7.0
+        slash_cy = new_top - 8.0
+        if new_bot <= y1 - 3.0 and (slash_cy - mid_len * 0.5) >= y0 + 3.0:
+            canvas.move(txt_id, 0, 7.0)
+            bbox = canvas.bbox(txt_id)
+            side_len, gap, inv_sq2 = mid_len * 0.62, max(2.6, mid_len * 0.34), 0.70710678
+            for idx_line, length in ((-1, side_len), (0, mid_len), (1, side_len)):
+                ox = cx + idx_line * gap * inv_sq2
+                oy = slash_cy + idx_line * gap * inv_sq2
+                half = length * 0.5 * inv_sq2
+                canvas.create_line(ox - half, oy + half, ox + half, oy - half, fill="#0f172a", width=1.1)
 
-    bg_col = sandwich_bg if kind == "sandwich" else "#e0f2fe"
-    bg_id = canvas.create_rectangle(
-        max(x0 + 2, bbox[0] - 4), max(y0 + 2, bbox[1] - 2),
-        min(x1 - 2, bbox[2] + 4), min(y1 - 2, bbox[3] + 2),
-        fill=bg_col, outline="",
-    )
-    canvas.tag_lower(bg_id, txt_id)
+    if kind == "sandwich" and bbox:
+        bx0 = max(x0 + 2.0, bbox[0] - 3.0)
+        by0 = max(y0 + 2.0, bbox[1] - 2.0)
+        bx1 = min(x1 - 2.0, bbox[2] + 3.0)
+        by1 = min(y1 - 2.0, bbox[3] + 2.0)
+        if bx1 > bx0 and by1 > by0:
+            bg_id = canvas.create_rectangle(bx0, by0, bx1, by1, fill=sandwich_bg, outline="")
+            canvas.tag_lower(bg_id, txt_id)
+            try:
+                canvas.tag_lower(bg_id, "struct_fg")
+            except Exception:
+                pass
 
 
 def _canvas_draw_dim_label(canvas, x, y, text, color="#0f172a", bg="#ffffff", angle=0, font_size=9):
@@ -1099,30 +1218,26 @@ def _canvas_draw_dim_label(canvas, x, y, text, color="#0f172a", bg="#ffffff", an
 
 
 def _draw_large_dimensions(canvas, to_px, min_x, min_y, max_x, max_y,
-                           left_dims, left_tier_cnt, bottom_dims, bottom_tier_cnt,
-                           sash_dims, tier_step=24):
+                           left_dims, left_tier_cnt, right_dims, right_tier_cnt,
+                           bottom_dims, bottom_tier_cnt, top_dims, top_tier_cnt,
+                           tier_step=24):
     x0_px, y0_px = to_px(min_x, min_y)
     x1_px, y1_px = to_px(max_x, max_y)
 
-    # 1. Левая сторона
+    # 1. ЛЕВАЯ сторона (левые импосты + общий габарит высоты)
     outer_dim_x = x0_px - 20 - left_tier_cnt * tier_step
     canvas.create_line(x0_px - 3, y0_px, outer_dim_x - 4, y0_px, fill="#94a3b8", width=1.0)
     canvas.create_line(x0_px - 3, y1_px, outer_dim_x - 4, y1_px, fill="#94a3b8", width=1.0)
 
     for item in left_dims:
         dim_x = x0_px - 20 - item["tier"] * tier_step
-        ax_px, ay_px = to_px(item["start_x"], item["axis"])
-        ox_px, oy_px = to_px(item["origin_x"], item["origin"])
+        _, ay_px = to_px(min_x, item["axis"])
+        _, oy_px = to_px(min_x, item["origin"])
         col = "#1d4ed8" if item["kind"] == "frame" else "#0f766e"
 
-        if ax_px > x0_px + 4:
-            canvas.create_line(ax_px, ay_px, x0_px, ay_px, fill="#cbd5e1", width=1.0, dash=(3, 3))
-        canvas.create_line(x0_px, ay_px, dim_x - 4, ay_px, fill="#94a3b8", width=1.0)
-
+        canvas.create_line(x0_px - 3, ay_px, dim_x - 4, ay_px, fill="#94a3b8", width=1.0)
         if abs(item["origin"] - min_y) > 1.0:
-            if ox_px > x0_px + 4:
-                canvas.create_line(ox_px, oy_px, x0_px, oy_px, fill="#cbd5e1", width=1.0, dash=(3, 3))
-            canvas.create_line(x0_px, oy_px, dim_x - 4, oy_px, fill="#94a3b8", width=1.0)
+            canvas.create_line(x0_px - 3, oy_px, dim_x - 4, oy_px, fill="#94a3b8", width=1.0)
 
         canvas.create_line(dim_x, ay_px, dim_x, oy_px, fill=col, arrow=tk.BOTH, width=1.2)
         _canvas_draw_dim_label(canvas, dim_x, (oy_px + ay_px) / 2.0, f"{round(item['dist']):.0f}", color=col, angle=90, font_size=8)
@@ -1130,25 +1245,32 @@ def _draw_large_dimensions(canvas, to_px, min_x, min_y, max_x, max_y,
     canvas.create_line(outer_dim_x, y1_px, outer_dim_x, y0_px, fill="#334155", arrow=tk.BOTH, width=1.3)
     _canvas_draw_dim_label(canvas, outer_dim_x, (y0_px + y1_px) / 2.0, f"{round(max_y - min_y):.0f}", color="#0f172a", angle=90, font_size=9)
 
-    # 2. Нижняя сторона
+    # 2. ПРАВАЯ сторона (правые и вынесенные импосты / створочные импосты)
+    for item in right_dims:
+        dim_x = x1_px + 20 + item["tier"] * tier_step
+        _, ay_px = to_px(max_x, item["axis"])
+        _, oy_px = to_px(max_x, item["origin"])
+        col = "#1d4ed8" if item["kind"] == "frame" else "#0f766e"
+
+        canvas.create_line(x1_px + 3, ay_px, dim_x + 4, ay_px, fill="#94a3b8", width=1.0)
+        canvas.create_line(x1_px + 3, oy_px, dim_x + 4, oy_px, fill="#94a3b8", width=1.0)
+        canvas.create_line(dim_x, ay_px, dim_x, oy_px, fill=col, arrow=tk.BOTH, width=1.2)
+        _canvas_draw_dim_label(canvas, dim_x, (oy_px + ay_px) / 2.0, f"{round(item['dist']):.0f}", color=col, angle=90, font_size=8)
+
+    # 3. НИЖНЯЯ сторона (вертикальные импосты + общий габарит ширины)
     outer_dim_y = y0_px + 20 + bottom_tier_cnt * tier_step
     canvas.create_line(x0_px, y0_px + 3, x0_px, outer_dim_y + 4, fill="#94a3b8", width=1.0)
     canvas.create_line(x1_px, y0_px + 3, x1_px, outer_dim_y + 4, fill="#94a3b8", width=1.0)
 
     for item in bottom_dims:
         dim_y = y0_px + 20 + item["tier"] * tier_step
-        ax_px, ay_px = to_px(item["axis"], item["start_y"])
-        ox_px, oy_px = to_px(item["origin"], item["origin_y"])
+        ax_px, _ = to_px(item["axis"], min_y)
+        ox_px, _ = to_px(item["origin"], min_y)
         col = "#1d4ed8" if item["kind"] == "frame" else "#0f766e"
 
-        if ay_px < y0_px - 4:
-            canvas.create_line(ax_px, ay_px, ax_px, y0_px, fill="#cbd5e1", width=1.0, dash=(3, 3))
-        canvas.create_line(ax_px, y0_px, ax_px, dim_y + 4, fill="#94a3b8", width=1.0)
-
+        canvas.create_line(ax_px, y0_px + 3, ax_px, dim_y + 4, fill="#94a3b8", width=1.0)
         if abs(item["origin"] - min_x) > 1.0:
-            if oy_px < y0_px - 4:
-                canvas.create_line(ox_px, oy_px, ox_px, y0_px, fill="#cbd5e1", width=1.0, dash=(3, 3))
-            canvas.create_line(ox_px, y0_px, ox_px, dim_y + 4, fill="#94a3b8", width=1.0)
+            canvas.create_line(ox_px, y0_px + 3, ox_px, dim_y + 4, fill="#94a3b8", width=1.0)
 
         canvas.create_line(ox_px, dim_y, ax_px, dim_y, fill=col, arrow=tk.BOTH, width=1.2)
         _canvas_draw_dim_label(canvas, (ox_px + ax_px) / 2.0, dim_y, f"{round(item['dist']):.0f}", color=col, angle=0, font_size=8)
@@ -1156,36 +1278,17 @@ def _draw_large_dimensions(canvas, to_px, min_x, min_y, max_x, max_y,
     canvas.create_line(x0_px, outer_dim_y, x1_px, outer_dim_y, fill="#334155", arrow=tk.BOTH, width=1.3)
     _canvas_draw_dim_label(canvas, (x0_px + x1_px) / 2.0, outer_dim_y, f"{round(max_x - min_x):.0f} мм", color="#0f172a", angle=0, font_size=9)
 
-    # 3. Створочные импосты
-    sash_h_cnt, sash_v_cnt = {}, {}
-    for item in sash_dims:
-        skey = item["sash_key"]
-        sx0, sy0, sx1, sy1 = item["sash_box"]
-        s_left_px, s_bot_px = to_px(sx0, sy0)
-        s_right_px, s_top_px = to_px(sx1, sy1)
+    # 4. ВЕРХНЯЯ сторона (вертикальные импосты в верхней зоне / фрамугах)
+    for item in top_dims:
+        dim_y = y1_px - 20 - item["tier"] * tier_step
+        ax_px, _ = to_px(item["axis"], max_y)
+        ox_px, _ = to_px(item["origin"], max_y)
+        col = "#1d4ed8" if item["kind"] == "frame" else "#0f766e"
 
-        if item["orient"] == "H":
-            k_idx = sash_h_cnt.get(skey, 0)
-            sash_h_cnt[skey] = k_idx + 1
-            _, ay_px = to_px(sx0, item["axis"])
-            sash_w_px = max(s_right_px - s_left_px, 40.0)
-            dim_x = s_left_px + min(sash_w_px * 0.28 + k_idx * 24, sash_w_px - 22)
-
-            canvas.create_line(s_left_px, s_bot_px, dim_x + 5, s_bot_px, fill="#0f766e", width=1.0, dash=(2, 2))
-            canvas.create_line(s_left_px, ay_px, dim_x + 5, ay_px, fill="#0f766e", width=1.0, dash=(2, 2))
-            canvas.create_line(dim_x, ay_px, dim_x, s_bot_px, fill="#0f766e", arrow=tk.BOTH, width=1.3)
-            _canvas_draw_dim_label(canvas, dim_x, (s_bot_px + ay_px) / 2.0, f"{round(item['dist']):.0f}", color="#0f766e", angle=90, font_size=8)
-        else:
-            k_idx = sash_v_cnt.get(skey, 0)
-            sash_v_cnt[skey] = k_idx + 1
-            ax_px, _ = to_px(item["axis"], sy0)
-            sash_h_px = max(s_bot_px - s_top_px, 40.0)
-            dim_y = s_bot_px - min(sash_h_px * 0.22 + k_idx * 22, sash_h_px - 20)
-
-            canvas.create_line(s_left_px, s_bot_px, s_left_px, dim_y - 5, fill="#0f766e", width=1.0, dash=(2, 2))
-            canvas.create_line(ax_px, s_bot_px, ax_px, dim_y - 5, fill="#0f766e", width=1.0, dash=(2, 2))
-            canvas.create_line(s_left_px, dim_y, ax_px, dim_y, fill="#0f766e", arrow=tk.BOTH, width=1.3)
-            _canvas_draw_dim_label(canvas, (s_left_px + ax_px) / 2.0, dim_y, f"{round(item['dist']):.0f}", color="#0f766e", angle=0, font_size=8)
+        canvas.create_line(ax_px, y1_px - 3, ax_px, dim_y - 4, fill="#94a3b8", width=1.0)
+        canvas.create_line(ox_px, y1_px - 3, ox_px, dim_y - 4, fill="#94a3b8", width=1.0)
+        canvas.create_line(ox_px, dim_y, ax_px, dim_y, fill=col, arrow=tk.BOTH, width=1.2)
+        _canvas_draw_dim_label(canvas, (ox_px + ax_px) / 2.0, dim_y, f"{round(item['dist']):.0f}", color=col, angle=0, font_size=8)
 
 
 def draw_construction_on_canvas(canvas, data, active_barcode=None):
@@ -1234,7 +1337,12 @@ def draw_construction_on_canvas(canvas, data, active_barcode=None):
     w_mm, h_mm = max(max_x - min_x, 1.0), max(max_y - min_y, 1.0)
 
     tier_step = 24
-    left_dims, left_tier_cnt, bottom_dims, bottom_tier_cnt, sash_dims = _collect_large_dimensions(
+    (
+        left_dims, left_tier_cnt,
+        right_dims, right_tier_cnt,
+        bottom_dims, bottom_tier_cnt,
+        top_dims, top_tier_cnt,
+    ) = _collect_large_dimensions(
         parsed, min_x, min_y, max_x, max_y
     )
 
@@ -1245,8 +1353,9 @@ def draw_construction_on_canvas(canvas, data, active_barcode=None):
         ch = int(float(canvas.cget("height") or 480))
 
     pad_l = 42 + (left_tier_cnt + 1) * tier_step
+    pad_r = (42 + right_tier_cnt * tier_step) if right_tier_cnt > 0 else 28
     pad_b = 34 + (bottom_tier_cnt + 1) * tier_step
-    pad_r, pad_t = 28, 24
+    pad_t = (34 + top_tier_cnt * tier_step) if top_tier_cnt > 0 else 24
 
     avail_w, avail_h = max(cw - pad_l - pad_r, 30), max(ch - pad_t - pad_b, 30)
     scale = min(avail_w / w_mm, avail_h / h_mm)
@@ -1303,9 +1412,9 @@ def draw_construction_on_canvas(canvas, data, active_barcode=None):
             line_w = 1.8 if is_active_bead else 1.2
 
             if len(poly) >= 3:
-                canvas.create_polygon(flat_px(poly), fill=fill_col, outline=outline_col, width=line_w)
+                canvas.create_polygon(flat_px(poly), fill=fill_col, outline=outline_col, width=line_w, tags=("struct_fg",))
             elif len(poly) == 2:
-                canvas.create_line(flat_px(poly), fill=outline_col, width=2.5 if is_active_bead else 1.2)
+                canvas.create_line(flat_px(poly), fill=outline_col, width=2.5 if is_active_bead else 1.2, tags=("struct_fg",))
     for target_ptype in (1, 3, 2):
         for idx, (p, poly, _base) in enumerate(parsed):
             if int(p.get("PROFILTYPE") or 0) != target_ptype:
@@ -1324,9 +1433,9 @@ def draw_construction_on_canvas(canvas, data, active_barcode=None):
             line_w = 1.8 if is_active_detail else 1.2
 
             if len(poly) >= 3:
-                canvas.create_polygon(flat_px(poly), fill=fill_col, outline=outline_col, width=line_w)
+                canvas.create_polygon(flat_px(poly), fill=fill_col, outline=outline_col, width=line_w, tags=("struct_fg",))
             elif len(poly) == 2:
-                canvas.create_line(flat_px(poly), fill=outline_col, width=2.5 if is_active_detail else 2.0)
+                canvas.create_line(flat_px(poly), fill=outline_col, width=2.5 if is_active_detail else 2.0, tags=("struct_fg",))
 
     # 3.5. Зелёный контур активного изделия поверх профилей
     if active_item_indices:
@@ -1449,11 +1558,12 @@ def draw_construction_on_canvas(canvas, data, active_barcode=None):
         sw_badge_bg = "#ffffff" if sw_fill == "#f1f5f9" else sw_fill
         _canvas_draw_infill_badge(canvas, x0_p, y0_p, x1_p, y1_p, inf, sandwich_bg=sw_badge_bg)
 
-    # 6. Размерные линии
+    # 6. Размерные линии (строго снаружи: слева, справа, снизу, сверху)
     _draw_large_dimensions(
         canvas, to_px, min_x, min_y, max_x, max_y,
-        left_dims, left_tier_cnt, bottom_dims, bottom_tier_cnt,
-        sash_dims, tier_step=tier_step,
+        left_dims, left_tier_cnt, right_dims, right_tier_cnt,
+        bottom_dims, bottom_tier_cnt, top_dims, top_tier_cnt,
+        tier_step=tier_step,
     )
 
 
